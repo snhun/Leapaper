@@ -29,6 +29,7 @@ static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
 static constexpr UINT_PTR TIMER_STARTUP_TRIM = 6;
 static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
+static constexpr UINT_PTR TIMER_PREWARM_PLAYER = 8;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -123,11 +124,14 @@ public:
         auto active = ResolvePortablePath(_settings.activeWallpaper);
         if (!active.empty() && fs::exists(active)) {
             _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
-            AttachWallpaperWithRetry(false);
+            // Start async MF demux/decode in parallel with Explorer desktop attachment.
             _player.LoadFile(active.wstring());
+            AttachWallpaperWithRetry(false);
         } else {
-            // First launch with no wallpaper yet: show Settings UI immediately before initializing MF/D3D11
+            // First launch with no wallpaper yet: show Settings UI immediately, then pre-warm D3D11/MF
+            // while the user browses for a video so first playback starts immediately.
             _settingsWnd->ShowOrActivate();
+            SetTimer(_trayHwnd, TIMER_PREWARM_PLAYER, 200, nullptr);
         }
 
         _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
@@ -138,8 +142,7 @@ public:
         SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
 
         EvaluateAutoPause();
-        // Lower process priority and schedule a one-shot working-set trim once Frame 0 is settled
-        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        // Keep NORMAL priority during first-frame decode; drop to BELOW_NORMAL once Frame 0 is settled
         SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
         return true;
     }
@@ -151,10 +154,12 @@ public:
 
     void ApplyWallpaper(const fs::path& fullPath) override {
         if (!fs::exists(fullPath)) return;
+        if (_trayHwnd) KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
         _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
         _settings.activeWallpaper = ToPortablePath(fullPath);
-        AttachWallpaperWithRetry(false);
+        // Kick off async MF source open/decode before desktop attachment and settings save.
         _player.LoadFile(fullPath.wstring());
+        AttachWallpaperWithRetry(false);
         _manualPaused = false;
         ApplyPauseState(false);
         SaveSettings(_settings);
@@ -215,6 +220,7 @@ public:
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
             KillTimer(_trayHwnd, TIMER_STARTUP_TRIM);
             KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
+            KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
             WTSUnRegisterSessionNotification(_trayHwnd);
             if (_trayIconAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &_nid);
@@ -480,7 +486,8 @@ private:
                 g_instance->_player.OnMetadataReady();
                 return 0;
             case WM_MF_BIND_SURFACE:
-                g_instance->_player.BindDirectCompositionSurface(wParam != 0);
+                if (wParam == 0) g_instance->_player.OnFirstFrameReady();
+                else g_instance->_player.BindDirectCompositionSurface(true);
                 return 0;
             case WM_MF_LOOP_SEEK:
                 g_instance->_player.OnLoopMarker();
@@ -573,8 +580,14 @@ private:
                 g_instance->EvaluateAutoPause();
             } else if (wParam == TIMER_RESUME_POLL) {
                 g_instance->EvaluateAutoPause();
+            } else if (wParam == TIMER_PREWARM_PLAYER) {
+                KillTimer(hwnd, TIMER_PREWARM_PLAYER);
+                if (!g_instance->HasActiveWallpaper() && g_instance->_hostHwnd) {
+                    g_instance->_player.Initialize(g_instance->_hostHwnd, g_instance->_settings.mute, g_instance->_settings.volume);
+                }
             } else if (wParam == TIMER_STARTUP_TRIM) {
                 KillTimer(hwnd, TIMER_STARTUP_TRIM);
+                SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
                 TrimWorkingSet();
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
@@ -629,6 +642,7 @@ private:
                 KillTimer(hwnd, TIMER_TASKBAR_KEEPALIVE);
                 KillTimer(hwnd, TIMER_STARTUP_TRIM);
                 KillTimer(hwnd, TIMER_REATTACH_RETRY);
+                KillTimer(hwnd, TIMER_PREWARM_PLAYER);
                 g_instance->_currentKeepAliveMs = 0;
                 g_instance->_evalPending = false;
                 g_instance->_reattachRetries = 0;

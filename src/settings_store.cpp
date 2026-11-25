@@ -161,7 +161,7 @@ void SaveSettings(const AppSettings& s) {
             return;
         }
     }
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         std::error_code ec;
         fs::remove(tmp, ec);
     }

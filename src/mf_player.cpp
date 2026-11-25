@@ -641,6 +641,10 @@ void MediaFoundationPlayer::OnMetadataReady() {
     _duration = _engineEx->GetDuration();
     ArmPreEosLoopMarker();
     BindDirectCompositionSurface(true);
+}
+
+void MediaFoundationPlayer::OnFirstFrameReady() {
+    BindDirectCompositionSurface(false);
     const uint32_t gen = _loadGeneration.load();
     if (_probedGeneration != gen && !_currentPath.empty()) {
         _probedGeneration = gen;

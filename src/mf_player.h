@@ -31,6 +31,7 @@ public:
     bool RecreateDCompTarget();
     bool LoadFile(const std::wstring& path, bool startPaused = false);
     void OnMetadataReady();
+    void OnFirstFrameReady();
     void OnPlaybackEnded();
     void OnLoopMarker();
     void OnSeekCompleted();

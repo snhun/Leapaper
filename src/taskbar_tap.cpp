@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v3";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v4";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -300,16 +300,22 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     return outBrush;
 }
 
-static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor) {
+static ComPtr<WUC::ICompositionBrush> CreateColorBrush(WUC::ICompositor* compositor, ABI::Windows::UI::Color col) {
     if (!compositor) return nullptr;
-    ABI::Windows::UI::Color col{ 255, 32, 32, 32 };
-
     ComPtr<WUC::ICompositionColorBrush> colorBrush;
     if (FAILED(compositor->CreateColorBrushWithColor(col, &colorBrush)) || !colorBrush) return nullptr;
 
     ComPtr<WUC::ICompositionBrush> brush;
     colorBrush.As(&brush);
     return brush;
+}
+
+static ComPtr<WUC::ICompositionBrush> CreateClearBrush(WUC::ICompositor* compositor) {
+    return CreateColorBrush(compositor, ABI::Windows::UI::Color{ 0, 0, 0, 0 });
+}
+
+static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor) {
+    return CreateColorBrush(compositor, ABI::Windows::UI::Color{ 255, 32, 32, 32 });
 }
 
 static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
@@ -563,6 +569,7 @@ private:
         ComPtr<WUC::ICompositionBrush> sharedBackdrop;
         ComPtr<WUC::ISpriteVisual> sprite;
         ComPtr<WUC::IVisual> spriteVisual;
+        ComPtr<WUC::ICompositionBrush> cachedClearBrush;
         ComPtr<WUC::ICompositionBrush> cachedBlurBrush;
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
         ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
@@ -864,6 +871,7 @@ private:
         if (entry.hostUi) {
             SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr);
         }
+        entry.cachedClearBrush.Reset();
         entry.cachedBlurBrush.Reset();
         entry.cachedAcrylicBrush.Reset();
         entry.cachedOpaqueBrush.Reset();
@@ -912,24 +920,21 @@ private:
             return !IsDeadObjectHr(hr);
         }
 
-        if (effStyle == leapaper::TAP_STYLE_CLEAR) {
-            HideSprite(entry);
-            HRESULT hr = entry.fillUi->put_Opacity(0.0);
-            return !IsDeadObjectHr(hr);
-        }
-
-        // Always re-assert child visual, brush, and visibility on update, with automatic recovery
-        // if DWM/Explorer invalidated the Compositor or SpriteVisual.
+        // Handle all 4 custom styles (Clear/Blur/Acrylic/Opaque) through the same persistent
+        // SpriteVisual brush-swap path so Blur/Opaque -> Clear commits immediately in DWM.
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureSpriteAndCompositor(entry)) {
                 ResetFillResources(entry);
                 continue;
             }
 
-            // Taskbar icons are forced to ElementTheme_Dark (white) while custom styles are active,
-            // so dark-tinted Acrylic/Opaque always provides crisp contrast.
             ComPtr<WUC::ICompositionBrush> targetBrush;
-            if (effStyle == leapaper::TAP_STYLE_BLUR) {
+            if (effStyle == leapaper::TAP_STYLE_CLEAR) {
+                if (!entry.cachedClearBrush) {
+                    entry.cachedClearBrush = CreateClearBrush(entry.compositor.Get());
+                }
+                targetBrush = entry.cachedClearBrush;
+            } else if (effStyle == leapaper::TAP_STYLE_BLUR) {
                 if (!entry.cachedBlurBrush) {
                     entry.cachedBlurBrush = CreateBackdropEffectBrush(
                         entry.compositor.Get(), entry.sharedBackdrop.Get(), false);

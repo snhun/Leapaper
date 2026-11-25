@@ -471,6 +471,8 @@ struct AsyncCopyArgs {
 static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
     std::unique_ptr<AsyncCopyArgs> args(reinterpret_cast<AsyncCopyArgs*>(param));
     if (!args) return 0;
+    // Let Media Foundation decode and present Frame 0 with uncontended disk I/O first.
+    Sleep(1500);
     std::error_code ec;
     fs::path tmp = args->dest;
     tmp += L".tmp";
