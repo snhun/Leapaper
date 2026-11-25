@@ -422,6 +422,9 @@ private:
             case WM_MF_ENDED:
                 g_instance->_player.OnPlaybackEnded();
                 return 0;
+            case WM_MF_CROP_READY:
+                g_instance->_player.OnCropReady(static_cast<uint32_t>(wParam));
+                return 0;
             case WM_DISPLAYCHANGE:
                 if (IsWindowVisible(hwnd)) {
                     g_instance->EnsureHostAttached(true);

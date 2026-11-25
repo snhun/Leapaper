@@ -86,6 +86,7 @@ target_link_libraries(Leapaper PRIVATE
     psapi
     wtsapi32
     mfplat
+    mfreadwrite
     mfuuid
     d3d11
     dxgi

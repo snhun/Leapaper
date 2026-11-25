@@ -1,8 +1,11 @@
 #include "mf_player.h"
 #include "settings_store.h"
 #include <dxgi1_3.h>
+#include <mfreadwrite.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
@@ -89,6 +92,218 @@ public:
         return S_OK;
     }
 };
+
+struct MediaFoundationPlayer::SharedCropResult {
+    std::mutex mtx;
+    uint32_t generation = 0;
+    MFVideoNormalizedRect rect{ 0.0f, 0.0f, 1.0f, 1.0f };
+};
+
+namespace {
+
+// Classify a BGRA32 pixel as solid black or solid white letterbox/pillarbox bar
+static inline bool IsBlackBarPixel(const BYTE* px) {
+    return px[0] <= 18 && px[1] <= 18 && px[2] <= 18;
+}
+
+static inline bool IsWhiteBarPixel(const BYTE* px) {
+    return px[0] >= 238 && px[1] >= 238 && px[2] >= 238;
+}
+
+static bool IsRowBar(const BYTE* row, UINT32 w, bool checkWhite) {
+    const UINT32 step = std::max<UINT32>(1u, w / 160u);
+    UINT32 total = 0, barCount = 0;
+    for (UINT32 x = 0; x < w; x += step) {
+        const BYTE* px = row + static_cast<size_t>(x) * 4u;
+        ++total;
+        if (checkWhite ? IsWhiteBarPixel(px) : IsBlackBarPixel(px)) ++barCount;
+    }
+    return total > 0 && (barCount * 100u >= total * 98u);
+}
+
+static bool IsColBar(const BYTE* base, ptrdiff_t pitch, UINT32 h, UINT32 x, bool checkWhite) {
+    const UINT32 step = std::max<UINT32>(1u, h / 120u);
+    UINT32 total = 0, barCount = 0;
+    const size_t xOff = static_cast<size_t>(x) * 4u;
+    for (UINT32 y = 0; y < h; y += step) {
+        const BYTE* px = base + static_cast<ptrdiff_t>(y) * pitch + xOff;
+        ++total;
+        if (checkWhite ? IsWhiteBarPixel(px) : IsBlackBarPixel(px)) ++barCount;
+    }
+    return total > 0 && (barCount * 100u >= total * 98u);
+}
+
+static void MeasureFrameBars(const BYTE* base, ptrdiff_t pitch, UINT32 w, UINT32 h,
+                             UINT32& outL, UINT32& outT, UINT32& outR, UINT32& outB) {
+    const UINT32 maxX = (w * 28u) / 100u;
+    const UINT32 maxY = (h * 28u) / 100u;
+
+    auto scanEdge = [&](bool white) {
+        UINT32 t = 0, b = 0, l = 0, r = 0;
+        while (t < maxY && IsRowBar(base + static_cast<ptrdiff_t>(t) * pitch, w, white)) ++t;
+        while (b < maxY && IsRowBar(base + static_cast<ptrdiff_t>(h - 1u - b) * pitch, w, white)) ++b;
+        while (l < maxX && IsColBar(base, pitch, h, l, white)) ++l;
+        while (r < maxX && IsColBar(base, pitch, h, w - 1u - r, white)) ++r;
+        outL = std::max(outL, l);
+        outT = std::max(outT, t);
+        outR = std::max(outR, r);
+        outB = std::max(outB, b);
+    };
+
+    outL = outT = outR = outB = 0;
+    scanEdge(false); // black bars
+    scanEdge(true);  // white bars
+}
+
+struct CropProbeArgs {
+    std::wstring path;
+    HWND notifyHwnd = nullptr;
+    uint32_t generation = 0;
+    std::shared_ptr<MediaFoundationPlayer::SharedCropResult> result;
+};
+
+static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
+    std::unique_ptr<CropProbeArgs> args(reinterpret_cast<CropProbeArgs*>(param));
+    if (!args || !args->result || args->path.empty()) return 0;
+
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    ComPtr<IMFAttributes> attrs;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 2)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+
+    ComPtr<IMFSourceReader> reader;
+    if (SUCCEEDED(MFCreateSourceReaderFromURL(args->path.c_str(), attrs.Get(), &reader)) && reader) {
+        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+        ComPtr<IMFMediaType> outType;
+        if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
+            outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get());
+        }
+
+        LONGLONG dur100ns = 0;
+        PROPVARIANT durVar{};
+        PropVariantInit(&durVar);
+        if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durVar))) {
+            if (durVar.vt == VT_UI8) dur100ns = static_cast<LONGLONG>(durVar.uhVal.QuadPart);
+            else if (durVar.vt == VT_I8) dur100ns = durVar.hVal.QuadPart;
+            PropVariantClear(&durVar);
+        }
+
+        const double fracs[3] = { 0.15, 0.45, 0.75 };
+        const int numSamples = (dur100ns > 10000000LL) ? 3 : 1;
+
+        UINT32 minL = UINT32_MAX, minT = UINT32_MAX, minR = UINT32_MAX, minB = UINT32_MAX;
+        UINT32 sampledW = 0, sampledH = 0;
+        int validFrames = 0;
+
+        for (int sIdx = 0; sIdx < numSamples; ++sIdx) {
+            if (numSamples > 1) {
+                PROPVARIANT pos{};
+                PropVariantInit(&pos);
+                pos.vt = VT_I8;
+                pos.hVal.QuadPart = static_cast<LONGLONG>(dur100ns * fracs[sIdx]);
+                reader->SetCurrentPosition(GUID_NULL, pos);
+            }
+
+            ComPtr<IMFSample> sample;
+            for (int tries = 0; tries < 8; ++tries) {
+                DWORD flags = 0;
+                ComPtr<IMFSample> cur;
+                HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &cur);
+                if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+                if (cur) {
+                    sample = cur;
+                    break;
+                }
+            }
+            if (!sample) continue;
+
+            ComPtr<IMFMediaType> curType;
+            UINT32 w = 0, h = 0;
+            if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
+                FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
+                continue;
+            }
+
+            ComPtr<IMFMediaBuffer> buf;
+            if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
+
+            UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
+            bool measured = false;
+
+            ComPtr<IMF2DBuffer> buf2d;
+            if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
+                BYTE* scan0 = nullptr;
+                LONG pitch = 0;
+                if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch != 0) {
+                    MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, fL, fT, fR, fB);
+                    buf2d->Unlock2D();
+                    measured = true;
+                }
+            }
+            if (!measured) {
+                BYTE* data = nullptr;
+                DWORD maxLen = 0, curLen = 0;
+                if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen)) && data && curLen >= w * h * 4u) {
+                    LONG stride = static_cast<LONG>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, w * 4u));
+                    if (stride == 0) stride = static_cast<LONG>(w * 4u);
+                    const BYTE* topRow = (stride > 0)
+                        ? data
+                        : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
+                    MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, fL, fT, fR, fB);
+                    buf->Unlock();
+                    measured = true;
+                }
+            }
+
+            if (measured) {
+                sampledW = w;
+                sampledH = h;
+                minL = std::min(minL, fL);
+                minT = std::min(minT, fT);
+                minR = std::min(minR, fR);
+                minB = std::min(minB, fB);
+                ++validFrames;
+            }
+        }
+
+        if (validFrames > 0 && sampledW >= 64 && sampledH >= 64) {
+            // Ignore tiny <4px noise; add +2px safety shave to remove compressed gray edge seam
+            const UINT32 cropL = (minL >= 4u) ? (minL + 2u) : 0u;
+            const UINT32 cropR = (minR >= 4u) ? (minR + 2u) : 0u;
+            const UINT32 cropT = (minT >= 4u) ? (minT + 2u) : 0u;
+            const UINT32 cropB = (minB >= 4u) ? (minB + 2u) : 0u;
+
+            if ((cropL > 0 || cropR > 0 || cropT > 0 || cropB > 0) &&
+                (cropL + cropR) * 2u < sampledW && (cropT + cropB) * 2u < sampledH) {
+                MFVideoNormalizedRect nr{};
+                nr.left   = static_cast<float>(cropL) / static_cast<float>(sampledW);
+                nr.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
+                nr.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
+                nr.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
+
+                {
+                    std::lock_guard<std::mutex> lock(args->result->mtx);
+                    args->result->generation = args->generation;
+                    args->result->rect = nr;
+                }
+                if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
+                    PostMessageW(args->notifyHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(args->generation), 0);
+                }
+            }
+        }
+    }
+
+    CoUninitialize();
+    return 0;
+}
+
+} // namespace
 
 MediaFoundationPlayer::MediaFoundationPlayer() = default;
 
@@ -190,6 +405,8 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     _engineEx->SetMuted(_muted ? TRUE : FALSE);
     _engineEx->SetVolume(_volume / 100.0);
 
+    _shuttingDown.store(false);
+    if (!_cropState) _cropState = std::make_shared<SharedCropResult>();
     _initialized = true;
     return true;
 }
@@ -221,6 +438,8 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path) {
     _lastVideoW = 0;
     _lastVideoH = 0;
     _duration = 0.0;
+    _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
+    const uint32_t gen = ++_loadGeneration;
     _engineEx->CancelTimelineMarkerTimer();
 
     BSTR bstr = SysAllocString(path.c_str());
@@ -237,7 +456,32 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path) {
     _engineEx->SetLoop(TRUE);
     _engineEx->Play();
     BindDirectCompositionSurface(true);
+    StartBorderCropProbe(path, gen);
     return true;
+}
+
+void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint32_t generation) {
+    if (_shuttingDown.load() || !_cropState || path.empty()) return;
+    auto* args = new CropProbeArgs{ path, _hostHwnd, generation, _cropState };
+    HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, args, 0, nullptr);
+    if (hThread) {
+        SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(hThread);
+    } else {
+        delete args;
+    }
+}
+
+void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
+    if (_shuttingDown.load() || !_cropState || generation != _loadGeneration.load()) return;
+    MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
+    {
+        std::lock_guard<std::mutex> lock(_cropState->mtx);
+        if (_cropState->generation != generation) return;
+        nr = _cropState->rect;
+    }
+    _contentCrop = nr;
+    BindDirectCompositionSurface(true);
 }
 
 void MediaFoundationPlayer::ArmPreEosLoopMarker() {
@@ -297,22 +541,26 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
         return;
     }
 
-    // Center-crop ("cover") normalized source rect so any video aspect ratio fills the
-    // monitor edge-to-edge without black pillarbox/letterbox bars or distortion.
-    MFVideoNormalizedRect srcRect{ 0.0f, 0.0f, 1.0f, 1.0f };
-    if (vidW > 0 && vidH > 0) {
-        const double videoAspect = static_cast<double>(vidW) / static_cast<double>(vidH);
+    // Start from auto-detected content rect (with baked-in black/white bars stripped),
+    // then center-crop ("cover") inside it so any video fills the display edge-to-edge without distortion.
+    MFVideoNormalizedRect srcRect = _contentCrop;
+    const float cw = srcRect.right - srcRect.left;
+    const float ch = srcRect.bottom - srcRect.top;
+    if (vidW > 0 && vidH > 0 && cw > 0.1f && ch > 0.1f) {
+        const double effW = static_cast<double>(vidW) * static_cast<double>(cw);
+        const double effH = static_cast<double>(vidH) * static_cast<double>(ch);
+        const double videoAspect = effW / effH;
         const double screenAspect = static_cast<double>(dstW) / static_cast<double>(dstH);
         if (videoAspect > screenAspect * 1.001) {
-            const float keepW = static_cast<float>(screenAspect / videoAspect);
-            const float margin = (1.0f - keepW) * 0.5f;
-            srcRect.left = margin;
-            srcRect.right = 1.0f - margin;
+            const float keepW = cw * static_cast<float>(screenAspect / videoAspect);
+            const float margin = (cw - keepW) * 0.5f;
+            srcRect.left += margin;
+            srcRect.right -= margin;
         } else if (screenAspect > videoAspect * 1.001) {
-            const float keepH = static_cast<float>(videoAspect / screenAspect);
-            const float margin = (1.0f - keepH) * 0.5f;
-            srcRect.top = margin;
-            srcRect.bottom = 1.0f - margin;
+            const float keepH = ch * static_cast<float>(videoAspect / screenAspect);
+            const float margin = (ch - keepH) * 0.5f;
+            srcRect.top += margin;
+            srcRect.bottom -= margin;
         }
     }
 
@@ -382,6 +630,8 @@ void MediaFoundationPlayer::OnResize() {
 }
 
 void MediaFoundationPlayer::Shutdown() {
+    _shuttingDown.store(true);
+    ++_loadGeneration;
     _hasVideo.store(false);
     _paused.store(true);
     if (_notify) {
