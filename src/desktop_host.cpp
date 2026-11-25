@@ -120,15 +120,23 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
         ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
     }
-    if (!ctx.defView) {
-        // Legacy Win10 / Win11 <=23H2 path: spawn WorkerW only when Raised Desktop is not active
+    // Note: On a freshly restarted Win11 24H2/25H2 explorer.exe, Progman has SHELLDLL_DefView
+    // but has NOT spawned its child WorkerW wallpaper layer yet until 0x052C is sent!
+    if (!ctx.defView || !ctx.workerW) {
         DWORD_PTR result = 0;
         SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &result);
-        EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
-        if (!ctx.workerW) {
+        progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+        if (progmanRaised) {
             ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
             ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
-            progmanRaised = (ctx.defView != nullptr);
+        }
+        if (!ctx.defView) {
+            EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+            if (!ctx.workerW) {
+                ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+                ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+                progmanRaised = (ctx.defView != nullptr);
+            }
         }
     }
 
@@ -218,6 +226,14 @@ void RefreshDesktopAfterDetach() {
     if (g_cachedWorkerW && IsWindow(g_cachedWorkerW)) {
         RedrawWindow(g_cachedWorkerW, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
+}
+
+void ResetDesktopHostCache() {
+    g_cachedProgman = nullptr;
+    g_cachedDefView = nullptr;
+    g_cachedWorkerW = nullptr;
+    g_isRaisedDesktop = false;
+    g_slideshowSuspended = false;
 }
 
 bool IsOnBatteryPower() {

@@ -9,6 +9,7 @@ HWND GetCachedProgman();
 void SuspendSystemSlideshowIfActive();
 void RestoreSystemSlideshow();
 void RefreshDesktopAfterDetach();
+void ResetDesktopHostCache();
 bool IsOnBatteryPower();
 bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd);
 bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd);

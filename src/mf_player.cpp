@@ -492,6 +492,22 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     return true;
 }
 
+bool MediaFoundationPlayer::RebindHost(HWND newHostHwnd) {
+    if (!newHostHwnd || !IsWindow(newHostHwnd)) return false;
+    std::wstring savedPath = _currentPath;
+    bool savedMuted = _muted;
+    int savedVol = _volume;
+    bool savedPaused = _paused.load();
+
+    Shutdown();
+    if (!Initialize(newHostHwnd, savedMuted, savedVol)) return false;
+    if (!savedPath.empty()) {
+        LoadFile(savedPath);
+        if (savedPaused) SetPaused(true);
+    }
+    return true;
+}
+
 bool MediaFoundationPlayer::RecoverIfDeviceLost() {
     if (!_d3dDevice || _d3dDevice->GetDeviceRemovedReason() == S_OK) {
         return false;

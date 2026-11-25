@@ -88,14 +88,7 @@ public:
         wc.lpszClassName = L"LeapaperDesktopHostClass";
         RegisterClassExW(&wc);
 
-        _hostHwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            L"LeapaperDesktopHostClass",
-            L"LeapaperHost",
-            WS_POPUP,
-            0, 0, GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            nullptr, nullptr, _hInst, this);
-        if (!_hostHwnd) return false;
+        if (!CreateHostWindow()) return false;
 
         WNDCLASSEXW twc{};
         twc.cbSize = sizeof(twc);
@@ -291,14 +284,36 @@ private:
         }
     }
 
+    bool CreateHostWindow() {
+        _hostHwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            L"LeapaperDesktopHostClass",
+            L"LeapaperHost",
+            WS_POPUP,
+            0, 0, GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            nullptr, nullptr, _hInst, this);
+        return _hostHwnd != nullptr;
+    }
+
     void EnsureHostAttached(bool forceReattach = false) {
+        bool recreated = false;
+        if (!_hostHwnd || !IsWindow(_hostHwnd)) {
+            if (!CreateHostWindow()) return;
+            recreated = true;
+            _hostAttached = false;
+            forceReattach = true;
+        }
         if (!forceReattach && _hostAttached && IsWindowVisible(_hostHwnd)) return;
         ShowWindow(_hostHwnd, SW_SHOWNOACTIVATE);
         _hostAttached = AttachWindowToDesktop(_hostHwnd);
         SuspendSystemSlideshowIfActive();
         EnsureDesktopZOrder(_hostHwnd);
         InstallProgmanReorderHook();
-        _player.OnResize();
+        if (recreated) {
+            _player.RebindHost(_hostHwnd);
+        } else {
+            _player.OnResize();
+        }
     }
 
     void UpdateTrayIconAndTip() {
@@ -465,10 +480,14 @@ private:
 
     static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_instance && g_instance->_wmTaskbarCreated && msg == g_instance->_wmTaskbarCreated) {
-            Shell_NotifyIconW(NIM_ADD, &g_instance->_nid);
-            if (IsWindowVisible(g_instance->_hostHwnd)) {
+            g_instance->_trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &g_instance->_nid) != FALSE);
+            ResetDesktopHostCache();
+            if (g_instance->HasActiveWallpaper()) {
                 g_instance->EnsureHostAttached(true);
                 g_instance->_player.BindDirectCompositionSurface(true);
+                if (!g_instance->IsEffectivelyPaused()) {
+                    g_instance->_player.SetPaused(false);
+                }
             }
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
@@ -522,8 +541,13 @@ private:
                 g_instance->_taskbar.TickKeepAlive();
                 g_instance->SyncTaskbarKeepAliveTimer();
             } else if (wParam == TIMER_WATCHDOG) {
-                if (!g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
-                    if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
+                if (!g_instance->IsEffectivelyPaused() && g_instance->HasActiveWallpaper()) {
+                    if (!g_instance->_hostHwnd || !IsWindow(g_instance->_hostHwnd)) {
+                        ResetDesktopHostCache();
+                        g_instance->EnsureHostAttached(true);
+                    } else if (IsWindowVisible(g_instance->_hostHwnd)) {
+                        if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
+                    }
                 }
                 if (++g_instance->_watchdogTicks >= 20) {
                     g_instance->_watchdogTicks = 0;

@@ -27,6 +27,7 @@ public:
     ~MediaFoundationPlayer();
 
     bool Initialize(HWND hostHwnd, bool muted, int volume);
+    bool RebindHost(HWND newHostHwnd);
     bool LoadFile(const std::wstring& path);
     void OnMetadataReady();
     void OnPlaybackEnded();
