@@ -28,7 +28,8 @@ public:
 
     bool Initialize(HWND hostHwnd, bool muted, int volume);
     bool RebindHost(HWND newHostHwnd);
-    bool LoadFile(const std::wstring& path);
+    bool RecreateDCompTarget();
+    bool LoadFile(const std::wstring& path, bool startPaused = false);
     void OnMetadataReady();
     void OnPlaybackEnded();
     void OnLoopMarker();

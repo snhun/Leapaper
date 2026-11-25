@@ -42,9 +42,13 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v2";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
+
+constexpr WPARAM kApplyNormal        = 0;
+constexpr WPARAM kApplyRestore       = 1;
+constexpr WPARAM kApplyRestoreAndAck = 2;
 
 using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
     LPCWSTR endPointName,
@@ -66,6 +70,13 @@ public:
 private:
     HSTRING _h = nullptr;
 };
+
+static bool IsDeadObjectHr(HRESULT hr) {
+    return hr == RO_E_CLOSED ||
+           hr == RPC_E_DISCONNECTED ||
+           hr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) ||
+           hr == E_HANDLE;
+}
 
 static ComPtr<WF::IPropertyValueStatics> GetPropertyValueStatics() {
     HStringRef cls(RuntimeClass_Windows_Foundation_PropertyValue);
@@ -223,13 +234,13 @@ static ComPtr<WUC::ICompositor> GetCompositorForElement(WUX::IUIElement* ui) {
     return compositor;
 }
 
-static void SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisual* visual) {
-    if (!hostUi) return;
+static HRESULT SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisual* visual) {
+    if (!hostUi) return E_INVALIDARG;
     HStringRef previewCls(RuntimeClass_Windows_UI_Xaml_Hosting_ElementCompositionPreview);
     ComPtr<WUXH::IElementCompositionPreviewStatics> preview;
-    if (SUCCEEDED(RoGetActivationFactory(previewCls.Get(), IID_PPV_ARGS(&preview))) && preview) {
-        preview->SetElementChildVisual(hostUi, visual);
-    }
+    HRESULT hr = RoGetActivationFactory(previewCls.Get(), IID_PPV_ARGS(&preview));
+    if (FAILED(hr) || !preview) return FAILED(hr) ? hr : E_FAIL;
+    return preview->SetElementChildVisual(hostUi, visual);
 }
 
 static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
@@ -356,6 +367,7 @@ public:
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override {
         if (!pUnkSite) {
             g_siteReady.store(false);
+            g_initStarted.store(false);
             StopWatcher();
             CloseSharedState();
             DestroyUiWindows();
@@ -450,10 +462,11 @@ public:
         return S_OK;
     }
 
-    void ApplyCurrentOnUiThread(DWORD tid, bool forceRestore) {
+    void ApplyCurrentOnUiThread(DWORD tid, WPARAM mode) {
+        const bool forceRestore = (mode != kApplyNormal);
         leapaper::TapSharedState st{};
         bool valid = !forceRestore && ReadSharedState(st);
-        if (!valid || st.restoreAll || !st.enabled) {
+        if (!valid || st.restoreAll || st.hostExiting || !st.enabled) {
             st.enabled = 0;
             st.style = leapaper::TAP_STYLE_NORMAL;
             st.showBorder = 1;
@@ -476,26 +489,40 @@ public:
             }
         }
 
+        std::vector<InstanceHandle> deadRoots;
         for (const auto& entry : rootsCopy) {
-            ApplyThemeRootOnUiThread(entry, st);
-        }
-        for (auto& entry : fillsCopy) {
-            ApplyFillOnUiThread(entry, st);
-        }
-        for (auto& entry : strokesCopy) {
-            ApplyStrokeOnUiThread(entry, st);
+            if (!ApplyThemeRootOnUiThread(entry, st)) {
+                deadRoots.push_back(entry.key);
+            }
         }
 
-        if (!fillsCopy.empty() || !strokesCopy.empty()) {
+        std::vector<InstanceHandle> deadFills;
+        for (auto& entry : fillsCopy) {
+            if (!ApplyFillOnUiThread(entry, st)) {
+                deadFills.push_back(entry.key);
+            }
+        }
+
+        std::vector<InstanceHandle> deadStrokes;
+        for (auto& entry : strokesCopy) {
+            if (!ApplyStrokeOnUiThread(entry, st)) {
+                deadStrokes.push_back(entry.key);
+            }
+        }
+
+        if (!fillsCopy.empty() || !deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
             std::lock_guard<std::mutex> lock(_mtx);
             for (const auto& updated : fillsCopy) {
                 auto it = _fills.find(updated.key);
                 if (it != _fills.end()) it->second = updated;
             }
-            for (const auto& updated : strokesCopy) {
-                auto it = _strokes.find(updated.key);
-                if (it != _strokes.end()) it->second = updated;
-            }
+            for (InstanceHandle k : deadRoots) _themeRoots.erase(k);
+            for (InstanceHandle k : deadFills) _fills.erase(k);
+            for (InstanceHandle k : deadStrokes) _strokes.erase(k);
+        }
+
+        if (mode == kApplyRestoreAndAck) {
+            SignalRestoredEvent();
         }
     }
 
@@ -503,6 +530,13 @@ public:
         if (HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, leapaper::kTapReadyEvtName)) {
             SetEvent(ready);
             CloseHandle(ready);
+        }
+    }
+
+    static void SignalRestoredEvent() {
+        if (HANDLE restored = OpenEventW(EVENT_MODIFY_STATE, FALSE, leapaper::kTapRestoredEvtName)) {
+            SetEvent(restored);
+            CloseHandle(restored);
         }
     }
 
@@ -528,7 +562,6 @@ private:
         InstanceHandle key = 0;
         ComPtr<WUX::IUIElement> ui;
         DWORD uiThreadId = 0;
-        int lastShowBorder = -1;
     };
 
     struct ThemeRootEntry {
@@ -549,7 +582,7 @@ private:
         }
         auto* site = reinterpret_cast<LeapaperTapSite*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == kMsgApplyTapState) {
-            if (site) site->ApplyCurrentOnUiThread(GetCurrentThreadId(), wParam != 0);
+            if (site) site->ApplyCurrentOnUiThread(GetCurrentThreadId(), wParam);
             return 0;
         }
         if (msg == kMsgDestroyDispatch) {
@@ -749,9 +782,6 @@ private:
             }
             if (hasState) {
                 ApplyStrokeOnUiThread(entry, st);
-                std::lock_guard<std::mutex> lock(_mtx);
-                auto it = _strokes.find(key);
-                if (it != _strokes.end()) it->second = entry;
             }
         }
     }
@@ -775,7 +805,7 @@ private:
             }
         }
         const auto* shared = reinterpret_cast<const leapaper::TapSharedState*>(_ipcView);
-        uint32_t gen = shared->generation;
+        const uint32_t gen = shared->generation;
         std::atomic_thread_fence(std::memory_order_acquire);
         out = *shared;
         out.generation = gen;
@@ -805,11 +835,15 @@ private:
                 visual2->put_RelativeSizeAdjustment(relSize);
             }
         }
-        if (!entry.spriteAttached && entry.spriteVisual) {
-            SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get());
-            entry.spriteAttached = true;
+        if (!entry.sprite || !entry.spriteVisual) return false;
+
+        // Always re-assert SetElementChildVisual so style switches recover even if Explorer
+        // detached the child visual during a theme/DPI/taskbar refresh.
+        if (FAILED(SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get()))) {
+            return false;
         }
-        return entry.sprite != nullptr && entry.spriteVisual != nullptr;
+        entry.spriteAttached = true;
+        return true;
     }
 
     static void ResetFillResources(FillEntry& entry) {
@@ -836,34 +870,37 @@ private:
         }
     }
 
-    static void ApplyThemeRootOnUiThread(const ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
-        if (!entry.fe2) return;
-        const bool wantDark = (st.enabled && !st.restoreAll && st.style != leapaper::TAP_STYLE_NORMAL);
-        entry.fe2->put_RequestedTheme(wantDark ? WUX::ElementTheme_Dark : WUX::ElementTheme_Default);
+    static bool ApplyThemeRootOnUiThread(const ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
+        if (!entry.fe2) return false;
+        const bool wantDark = (st.enabled && !st.restoreAll && !st.hostExiting && st.style != leapaper::TAP_STYLE_NORMAL);
+        HRESULT hr = entry.fe2->put_RequestedTheme(wantDark ? WUX::ElementTheme_Dark : WUX::ElementTheme_Default);
+        return !IsDeadObjectHr(hr);
     }
 
-    static void ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st) {
-        if (!entry.fillUi || !entry.hostUi) return;
+    static bool ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st) {
+        if (!entry.fillUi || !entry.hostUi) return false;
 
-        const uint32_t effStyle = (!st.enabled || st.restoreAll) ? leapaper::TAP_STYLE_NORMAL : st.style;
+        const uint32_t effStyle = (!st.enabled || st.restoreAll || st.hostExiting)
+            ? leapaper::TAP_STYLE_NORMAL
+            : st.style;
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
             HideSprite(entry);
-            if (!st.enabled || st.restoreAll) {
+            if (!st.enabled || st.restoreAll || st.hostExiting) {
                 // Disabled or host exited: release all cached Composition/D2D GPU resources in explorer.exe
                 ResetFillResources(entry);
             }
-            entry.fillUi->put_Opacity(1.0);
-            return;
+            HRESULT hr = entry.fillUi->put_Opacity(1.0);
+            return !IsDeadObjectHr(hr);
         }
 
         if (effStyle == leapaper::TAP_STYLE_CLEAR) {
             HideSprite(entry);
-            entry.fillUi->put_Opacity(0.0);
-            return;
+            HRESULT hr = entry.fillUi->put_Opacity(0.0);
+            return !IsDeadObjectHr(hr);
         }
 
-        // Always re-assert brush/visibility on generation update, with automatic recovery
+        // Always re-assert child visual, brush, and visibility on update, with automatic recovery
         // if DWM/Explorer invalidated the Compositor or SpriteVisual.
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureSpriteAndCompositor(entry)) {
@@ -902,21 +939,25 @@ private:
             HRESULT hr2 = entry.sprite->put_Brush(targetBrush.Get());
             HRESULT hr3 = entry.spriteVisual->put_IsVisible(TRUE);
             if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3)) {
-                return;
+                return true;
+            }
+            if (IsDeadObjectHr(hr1)) {
+                ResetFillResources(entry);
+                return false;
             }
             ResetFillResources(entry);
         }
+        return true;
     }
 
-    static void ApplyStrokeOnUiThread(StrokeEntry& entry, const leapaper::TapSharedState& st) {
-        if (!entry.ui) return;
-        const int wantShow = (!st.enabled || st.restoreAll || st.showBorder) ? 1 : 0;
-        if (entry.lastShowBorder == wantShow) return;
-        entry.lastShowBorder = wantShow;
-        entry.ui->put_Opacity(wantShow ? 1.0 : 0.0);
+    static bool ApplyStrokeOnUiThread(StrokeEntry& entry, const leapaper::TapSharedState& st) {
+        if (!entry.ui) return false;
+        const bool wantShow = (!st.enabled || st.restoreAll || st.hostExiting || st.showBorder != 0);
+        HRESULT hr = entry.ui->put_Opacity(wantShow ? 1.0 : 0.0);
+        return !IsDeadObjectHr(hr);
     }
 
-    bool DispatchUpdate(bool restore) {
+    bool DispatchUpdate(WPARAM mode) {
         std::vector<HWND> targets;
         {
             std::lock_guard<std::mutex> lock(_mtx);
@@ -926,7 +967,7 @@ private:
             }
         }
         for (HWND hwnd : targets) {
-            PostMessageW(hwnd, kMsgApplyTapState, restore ? 1 : 0, 0);
+            PostMessageW(hwnd, kMsgApplyTapState, mode, 0);
         }
         return !targets.empty();
     }
@@ -959,6 +1000,7 @@ private:
         HANDLE updateEvt = CreateEventW(nullptr, FALSE, FALSE, leapaper::kTapUpdateEvtName);
         HANDLE hostProc = nullptr;
         uint32_t trackedPid = 0;
+        uint64_t trackedSessionId = 0;
         uint32_t lastAppliedGen = 0;
         bool restoredAfterExit = false;
 
@@ -966,25 +1008,46 @@ private:
             bool pendingUiAttach = false;
             leapaper::TapSharedState st{};
             if (self->ReadSharedState(st)) {
-                restoredAfterExit = false;
-                if (st.hostPid != 0 && st.hostPid != trackedPid) {
+                if (st.hostExiting != 0) {
+                    // Host is shutting down cleanly: restore stock brushes, ack host, and release IPC handles
+                    // immediately so no stale mapping lingers for the next Leapaper launch.
+                    if (!self->DispatchUpdate(kApplyRestoreAndAck)) {
+                        SignalRestoredEvent();
+                    }
+                    self->CloseSharedState();
                     if (hostProc) { CloseHandle(hostProc); hostProc = nullptr; }
-                    hostProc = OpenProcess(SYNCHRONIZE, FALSE, st.hostPid);
-                    trackedPid = st.hostPid;
-                }
-                if (st.generation != lastAppliedGen) {
-                    if (self->DispatchUpdate(st.restoreAll != 0 || !st.enabled)) {
-                        lastAppliedGen = st.generation;
-                    } else {
-                        pendingUiAttach = true;
+                    trackedPid = 0;
+                    trackedSessionId = 0;
+                    lastAppliedGen = 0;
+                    restoredAfterExit = true;
+                } else {
+                    restoredAfterExit = false;
+                    if (st.hostPid != trackedPid || st.sessionId != trackedSessionId) {
+                        if (hostProc) { CloseHandle(hostProc); hostProc = nullptr; }
+                        if (st.hostPid != 0) {
+                            hostProc = OpenProcess(SYNCHRONIZE, FALSE, st.hostPid);
+                        }
+                        trackedPid = st.hostPid;
+                        trackedSessionId = st.sessionId;
+                        lastAppliedGen = 0; // Always force apply for a new host instance/session
+                    }
+                    if (st.generation != lastAppliedGen) {
+                        const WPARAM mode = (st.restoreAll != 0 || !st.enabled) ? kApplyRestore : kApplyNormal;
+                        if (self->DispatchUpdate(mode)) {
+                            lastAppliedGen = st.generation;
+                        } else {
+                            pendingUiAttach = true;
+                        }
                     }
                 }
             } else if (!restoredAfterExit) {
-                if (self->DispatchUpdate(true)) {
+                if (self->DispatchUpdate(kApplyRestore)) {
                     restoredAfterExit = true;
                 }
                 if (hostProc) { CloseHandle(hostProc); hostProc = nullptr; }
                 trackedPid = 0;
+                trackedSessionId = 0;
+                lastAppliedGen = 0;
             }
 
             HANDLE handles[3]{};
@@ -1000,14 +1063,22 @@ private:
                 break;
             }
             if (hostProc && waitRes == WAIT_OBJECT_0 + (updateEvt ? 2u : 1u)) {
-                self->CloseSharedState();
-                if (self->DispatchUpdate(true)) restoredAfterExit = true;
+                // Host process terminated (possibly crashed/killed). Only restore & close if no newer
+                // host instance has already taken over the shared mapping.
+                leapaper::TapSharedState latest{};
+                const bool superseded = self->ReadSharedState(latest) &&
+                                        latest.hostExiting == 0 &&
+                                        (latest.hostPid != trackedPid || latest.sessionId != trackedSessionId);
                 CloseHandle(hostProc);
                 hostProc = nullptr;
                 trackedPid = 0;
+                trackedSessionId = 0;
                 lastAppliedGen = 0;
+                if (!superseded) {
+                    self->CloseSharedState();
+                    if (self->DispatchUpdate(kApplyRestore)) restoredAfterExit = true;
+                }
             }
-            // If updateEvt signaled, the top of the loop reads the cached mapping and dispatches immediately.
         }
 
         if (hostProc) CloseHandle(hostProc);
@@ -1101,14 +1172,21 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
 
     HMODULE xamlMod = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!xamlMod) xamlMod = GetModuleHandleW(L"Windows.UI.Xaml.dll");
-    if (!xamlMod) return 0;
+    if (!xamlMod) {
+        g_initStarted.store(false);
+        return 0;
+    }
 
     auto initDiag = reinterpret_cast<PFN_InitializeXamlDiagnosticsEx>(
         GetProcAddress(xamlMod, "InitializeXamlDiagnosticsEx"));
-    if (!initDiag) return 0;
+    if (!initDiag) {
+        g_initStarted.store(false);
+        return 0;
+    }
 
     DWORD selfPid = GetCurrentProcessId();
     for (int attempt = 1; attempt <= 60; ++attempt) {
+        if (g_siteReady.load()) break;
         auto ctx = std::make_shared<DiagAttemptCtx>();
         ctx->fn = initDiag;
         swprintf_s(ctx->endpoint, L"VisualDiagConnection%d", attempt);
@@ -1123,8 +1201,13 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         } else {
             delete threadArg;
         }
-        if (SUCCEEDED(ctx->hr.load())) break;
+        if (SUCCEEDED(ctx->hr.load()) || g_siteReady.load()) break;
         Sleep(200);
+    }
+
+    // Allow future attach retries if XAML diagnostics failed to initialize this time.
+    if (!g_siteReady.load()) {
+        g_initStarted.store(false);
     }
     return 0;
 }
@@ -1142,6 +1225,8 @@ static void StartTapInitOnce() {
         &hPinned);
     if (HANDLE hThread = CreateThread(nullptr, 0, InitXamlDiagnosticsCoordinatorProc, nullptr, 0, nullptr)) {
         CloseHandle(hThread);
+    } else {
+        g_initStarted.store(false);
     }
 }
 

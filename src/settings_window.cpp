@@ -184,7 +184,7 @@ void SettingsWindow::CreateControls() {
     const int x      = margin + padX;
     const int cw     = cardW - padX * 2; // 568
 
-    // Compact top status & language bar (no big title)
+    // Compact top status & language bar
     int y = S(10);
     const int langComboW = S(92);
     const int langGap    = S(4);
@@ -233,8 +233,6 @@ void SettingsWindow::CreateControls() {
     _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
 
     // Card 1: Taskbar Transparency
-    // Left: Enable + Hide Line (Row 1), Desktop style (Row 2)
-    // Right: Maximized style (Row 1) & Start Menu style (Row 2) stacked with identical 6px text-to-combo gap
     int c1Top = c0Bot + S(10);
     y = c1Top + S(12);
     _lblSecTaskbar = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
@@ -321,7 +319,7 @@ void SettingsWindow::CreateControls() {
     int c3Bot = y + S(28);
     _cardRects[3] = { margin, c3Top, margin + cardW, c3Bot };
 
-    // Card 4: General (standalone AutoStart card)
+    // Card 4: General (AutoStart)
     int c4Top = c3Bot + S(10);
     y = c4Top + S(12);
     _lblSecGeneral = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
@@ -470,8 +468,6 @@ struct AsyncCopyArgs {
     HWND notifyHwnd = nullptr;
 };
 
-static constexpr UINT WM_IMPORT_COPY_DONE = WM_APP + 40;
-
 static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
     std::unique_ptr<AsyncCopyArgs> args(reinterpret_cast<AsyncCopyArgs*>(param));
     if (!args) return 0;
@@ -528,9 +524,10 @@ void SettingsWindow::OnChooseVideo() {
         return;
     }
 
-    // Start playback immediately from source (zero UI freeze), then copy to portable library in background
+    // Start playback immediately from source (zero UI freeze), then copy to portable library in background.
+    // Notify the persistent tray window so closing Settings mid-copy still updates the portable path.
     _app->ApplyWallpaper(src);
-    auto* args = new AsyncCopyArgs{ src, dest, _hwnd };
+    auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle() };
     HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
     if (hThread) {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
@@ -580,6 +577,10 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         self->_hwnd = hwnd;
     } else {
         self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     return self ? self->HandleMessage(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -724,7 +725,6 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbDesktop, CB_GETCURSEL, 0, 0);
                 _app->Settings().taskbarDesktopStyle = std::clamp(sel, 0, 4);
-                UpdateTaskbarControlStates();
                 _app->ApplySettingsChanged();
             }
             break;
@@ -787,20 +787,6 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 _app->ApplySettingsChanged(true);
             }
             break;
-        }
-        return 0;
-    }
-
-    case WM_IMPORT_COPY_DONE: {
-        std::unique_ptr<fs::path> copiedPath(reinterpret_cast<fs::path*>(lParam));
-        if (copiedPath && _app && fs::exists(*copiedPath)) {
-            const std::wstring cur = _app->Settings().activeWallpaper;
-            if (!cur.empty() && _wcsicmp(fs::path(cur).filename().c_str(), copiedPath->filename().c_str()) == 0) {
-                _app->Settings().activeWallpaper = ToPortablePath(*copiedPath);
-                SaveSettings(_app->Settings());
-                SetWindowTextW(_lblCurWp, _app->Settings().activeWallpaper.c_str());
-            }
-            RefreshLibrary();
         }
         return 0;
     }

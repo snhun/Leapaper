@@ -62,29 +62,34 @@ static bool IsIgnoredOverlayOrShellProcess(HWND hwnd, const wchar_t* cls) {
     return ignored;
 }
 
-static bool IsShellOrDesktopWindow(HWND hwnd) {
+static bool IsShellOrDesktopClass(const wchar_t* cls) {
+    if (!cls || !*cls) return false;
+    return wcscmp(cls, L"Progman") == 0 ||
+           wcscmp(cls, L"WorkerW") == 0 ||
+           wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
+           wcscmp(cls, L"SysListView32") == 0 ||
+           wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+           wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+           wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
+           wcscmp(cls, L"ForegroundStaging") == 0 ||
+           wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
+           wcscmp(cls, L"CEF-OSC-WIDGET") == 0;
+}
+
+static bool IsShellOrDesktopWindow(HWND hwnd, wchar_t* outCls = nullptr, int outClsCap = 0) {
     if (!hwnd) return true;
     if (hwnd == g_cachedProgman || hwnd == g_cachedWorkerW || hwnd == g_cachedDefView ||
         hwnd == GetShellWindow() || hwnd == GetDesktopWindow()) {
         return true;
     }
-    wchar_t cls[64]{};
-    if (GetClassNameW(hwnd, cls, 64) > 0) {
-        if (wcscmp(cls, L"Progman") == 0 ||
-            wcscmp(cls, L"WorkerW") == 0 ||
-            wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
-            wcscmp(cls, L"SysListView32") == 0 ||
-            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-            wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-            wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
-            wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
-            wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
-            wcscmp(cls, L"ForegroundStaging") == 0 ||
-            wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
-            wcscmp(cls, L"CEF-OSC-WIDGET") == 0) {
-            return true;
-        }
+    wchar_t localBuf[64]{};
+    wchar_t* buf = (outCls && outClsCap > 0) ? outCls : localBuf;
+    int cap = (outCls && outClsCap > 0) ? outClsCap : 64;
+    if (GetClassNameW(hwnd, buf, cap) > 0) {
+        return IsShellOrDesktopClass(buf);
     }
     return false;
 }
@@ -109,6 +114,8 @@ static double ComputeOverlapRatio(const RECT& winRc, const RECT& refRc) {
 }
 
 bool AttachWindowToDesktop(HWND wallpaperHwnd) {
+    if (!wallpaperHwnd || !IsWindow(wallpaperHwnd)) return false;
+
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (!progman) return false;
     g_cachedProgman = progman;
@@ -120,8 +127,8 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
         ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
     }
-    // Note: On a freshly restarted Win11 24H2/25H2 explorer.exe, Progman has SHELLDLL_DefView
-    // but has NOT spawned its child WorkerW wallpaper layer yet until 0x052C is sent!
+    // On a freshly restarted Win11 24H2/25H2 explorer.exe, Progman may not have spawned its
+    // child WorkerW wallpaper layer yet until 0x052C is sent.
     if (!ctx.defView || !ctx.workerW) {
         DWORD_PTR result = 0;
         SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &result);
@@ -140,36 +147,47 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         }
     }
 
+    const bool canAttachRaised = progmanRaised && (ctx.defView != nullptr);
+    const bool canAttachClassic = !canAttachRaised && (ctx.workerW != nullptr);
+    if (!canAttachRaised && !canAttachClassic) {
+        // Explorer is still initializing Progman/SHELLDLL_DefView/WorkerW; let caller retry shortly.
+        return false;
+    }
+
     g_cachedDefView = ctx.defView;
     g_cachedWorkerW = ctx.workerW;
-    g_isRaisedDesktop = progmanRaised && (ctx.defView != nullptr);
+    g_isRaisedDesktop = canAttachRaised;
 
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
+    // Configure child style and reparent BEFORE showing so the host never flashes as a top-level popup.
     LONG_PTR exStyle = GetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE);
     exStyle = (exStyle & ~(WS_EX_LAYERED | WS_EX_APPWINDOW)) | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
     SetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE, exStyle);
 
     LONG_PTR style = GetWindowLongPtrW(wallpaperHwnd, GWL_STYLE);
     SetWindowLongPtrW(wallpaperHwnd, GWL_STYLE,
-        (style & ~WS_POPUP) | WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+        (style & ~WS_POPUP) | WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
 
     if (g_isRaisedDesktop) {
         SetParent(wallpaperHwnd, progman);
         SetWindowPos(wallpaperHwnd, ctx.defView, 0, 0, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        return true;
+        return GetParent(wallpaperHwnd) == progman;
     }
 
-    if (ctx.workerW) {
-        SetParent(wallpaperHwnd, ctx.workerW);
-        SetWindowPos(wallpaperHwnd, nullptr, 0, 0, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        return true;
-    }
-
-    SetParent(wallpaperHwnd, progman);
+    SetParent(wallpaperHwnd, ctx.workerW);
     SetWindowPos(wallpaperHwnd, nullptr, 0, 0, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-    return true;
+    return GetParent(wallpaperHwnd) == ctx.workerW;
+}
+
+bool IsWallpaperProperlyAttached(HWND wallpaperHwnd) {
+    if (!wallpaperHwnd || !IsWindow(wallpaperHwnd) || !IsWindowVisible(wallpaperHwnd)) return false;
+    if (!g_cachedProgman || !IsWindow(g_cachedProgman)) return false;
+    if (g_isRaisedDesktop) {
+        return g_cachedDefView && IsWindow(g_cachedDefView) && GetParent(wallpaperHwnd) == g_cachedProgman;
+    }
+    return g_cachedWorkerW && IsWindow(g_cachedWorkerW) && GetParent(wallpaperHwnd) == g_cachedWorkerW;
 }
 
 bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
@@ -233,7 +251,7 @@ void ResetDesktopHostCache() {
     g_cachedDefView = nullptr;
     g_cachedWorkerW = nullptr;
     g_isRaisedDesktop = false;
-    g_slideshowSuspended = false;
+    // Preserve g_slideshowSuspended so RestoreSystemSlideshow() still restores user's slideshow on exit.
 }
 
 bool IsOnBatteryPower() {
@@ -248,7 +266,9 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     HWND rootFg = GetAncestor(fg, GA_ROOT);
     if (!rootFg) rootFg = fg;
     if (rootFg == hostHwnd || rootFg == settingsHwnd) return false;
-    if (IsShellOrDesktopWindow(fg) || IsShellOrDesktopWindow(rootFg)) return false;
+
+    wchar_t rootCls[64]{};
+    if (IsShellOrDesktopWindow(fg) || IsShellOrDesktopWindow(rootFg, rootCls, 64)) return false;
     if (!IsWindowVisible(rootFg) || IsIconic(rootFg)) return false;
 
     LONG_PTR fgEx = GetWindowLongPtrW(rootFg, GWL_EXSTYLE);
@@ -276,9 +296,7 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     }
     if (!isFullscreen) return false;
 
-    wchar_t cls[64]{};
-    GetClassNameW(rootFg, cls, 64);
-    return !IsIgnoredOverlayOrShellProcess(rootFg, cls);
+    return !IsIgnoredOverlayOrShellProcess(rootFg, rootCls);
 }
 
 struct OcclusionCtx {
@@ -306,9 +324,8 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
 
     // Fast local checks BEFORE any monitor or DWM IPC
     if (IsZoomed(hwnd) != FALSE) {
-        if (IsShellOrDesktopWindow(hwnd) || IsWindowCloaked(hwnd)) return TRUE;
         wchar_t cls[64]{};
-        GetClassNameW(hwnd, cls, 64);
+        if (IsShellOrDesktopWindow(hwnd, cls, 64) || IsWindowCloaked(hwnd)) return TRUE;
         if (IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
         ctx->covered = true;
         return FALSE;
@@ -320,12 +337,11 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
     MONITORINFO mi{ sizeof(mi) };
     if (!GetMonitorInfoW(mon, &mi) || ComputeOverlapRatio(rawRc, mi.rcWork) < 0.90) return TRUE;
 
-    if (IsShellOrDesktopWindow(hwnd) || IsWindowCloaked(hwnd)) return TRUE;
+    wchar_t cls[64]{};
+    if (IsShellOrDesktopWindow(hwnd, cls, 64) || IsWindowCloaked(hwnd)) return TRUE;
 
     RECT winRc = GetVisualWindowRect(hwnd);
     if (ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95) {
-        wchar_t cls[64]{};
-        GetClassNameW(hwnd, cls, 64);
         if (IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
         ctx->covered = true;
         return FALSE;

@@ -21,12 +21,14 @@ namespace leapaper {
 static constexpr UINT WM_TRAYICON = WM_APP + 1;
 static constexpr UINT WM_WAKE_SETTINGS = WM_APP + 2;
 static constexpr UINT WM_START_VISIBILITY = WM_APP + 3;
+static constexpr UINT WM_TAP_ATTACHED = WM_APP + 4;
 static constexpr UINT_PTR TIMER_WATCHDOG = 1;
 static constexpr UINT_PTR TIMER_EVAL_DEBOUNCE = 2;
 static constexpr UINT_PTR TIMER_IDLE_TRIM = 3;
 static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
 static constexpr UINT_PTR TIMER_STARTUP_TRIM = 6;
+static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -41,15 +43,13 @@ enum TrayMenuId : UINT {
     IDM_EXIT
 };
 
-// Opt out of Windows 11 background EcoQoS & timer-resolution throttling while playing
-// so Media Foundation loop markers fire with <1ms precision even when focus is in other windows.
-static void ApplyBackgroundPowerThrottling(bool enableEcoMode) {
+// Opt out of Windows 11 background EcoQoS & timer-resolution throttling so Media Foundation
+// loop markers and WinEvent/Taskbar callbacks execute without background throttling lag.
+static void DisableBackgroundPowerThrottling() {
     PROCESS_POWER_THROTTLING_STATE pts{};
     pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-    pts.StateMask = enableEcoMode
-        ? (PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
-        : 0;
+    pts.StateMask = 0;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
 }
 
@@ -72,7 +72,7 @@ public:
     bool Initialize() {
         // Request early WM_ENDSESSION notification before explorer.exe exits on shutdown/restart
         SetProcessShutdownParameters(0x3FF, 0);
-        ApplyBackgroundPowerThrottling(false);
+        DisableBackgroundPowerThrottling();
         _settings = LoadSettings();
         SyncAutoStartRegistry(_settings.autoStart);
 
@@ -116,14 +116,14 @@ public:
         auto active = ResolvePortablePath(_settings.activeWallpaper);
         if (!active.empty() && fs::exists(active)) {
             _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
-            EnsureHostAttached();
+            AttachWallpaperWithRetry(false);
             _player.LoadFile(active.wstring());
         } else {
             // First launch with no wallpaper yet: show Settings UI immediately before initializing MF/D3D11
             _settingsWnd->ShowOrActivate();
         }
 
-        _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, BuildTaskbarConfig(_settings));
+        _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
         SyncTaskbarKeepAliveTimer();
 
         g_instance = this;
@@ -139,6 +139,7 @@ public:
     }
 
     AppSettings& Settings() override { return _settings; }
+    HWND TrayHandle() const override { return _trayHwnd; }
     bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked; }
     bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
 
@@ -146,7 +147,7 @@ public:
         if (!fs::exists(fullPath)) return;
         _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
         _settings.activeWallpaper = ToPortablePath(fullPath);
-        EnsureHostAttached();
+        AttachWallpaperWithRetry(false);
         _player.LoadFile(fullPath.wstring());
         _manualPaused = false;
         ApplyPauseState(false);
@@ -200,7 +201,6 @@ public:
         if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
         if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
         if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
-        _taskbar.Shutdown();
         if (_trayHwnd) {
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
@@ -208,12 +208,14 @@ public:
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
             KillTimer(_trayHwnd, TIMER_STARTUP_TRIM);
+            KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
             WTSUnRegisterSessionNotification(_trayHwnd);
             if (_trayIconAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &_nid);
                 _trayIconAdded = false;
             }
         }
+        _taskbar.Shutdown();
         _settingsWnd.reset();
         _player.Shutdown();
         if (_hostHwnd) {
@@ -295,24 +297,51 @@ private:
         return _hostHwnd != nullptr;
     }
 
-    void EnsureHostAttached(bool forceReattach = false) {
+    bool EnsureHostAttached(bool forceReattach = false, bool recreateDCompTarget = false) {
         bool recreated = false;
         if (!_hostHwnd || !IsWindow(_hostHwnd)) {
-            if (!CreateHostWindow()) return;
+            if (!CreateHostWindow()) return false;
             recreated = true;
             _hostAttached = false;
             forceReattach = true;
         }
-        if (!forceReattach && _hostAttached && IsWindowVisible(_hostHwnd)) return;
-        ShowWindow(_hostHwnd, SW_SHOWNOACTIVATE);
+        if (!forceReattach && _hostAttached && IsWallpaperProperlyAttached(_hostHwnd)) {
+            return true;
+        }
+
         _hostAttached = AttachWindowToDesktop(_hostHwnd);
+        if (!_hostAttached) {
+            return false;
+        }
+
         SuspendSystemSlideshowIfActive();
         EnsureDesktopZOrder(_hostHwnd);
         InstallProgmanReorderHook();
         if (recreated) {
             _player.RebindHost(_hostHwnd);
+        } else if (recreateDCompTarget) {
+            _player.RecreateDCompTarget();
         } else {
             _player.OnResize();
+        }
+        return true;
+    }
+
+    void AttachWallpaperWithRetry(bool recreateDCompTarget) {
+        if (!HasActiveWallpaper()) return;
+        if (EnsureHostAttached(true, recreateDCompTarget)) {
+            if (_trayHwnd) KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
+            _reattachRetries = 0;
+            _pendingRecreateDComp = false;
+            if (!IsEffectivelyPaused()) {
+                _player.SetPaused(false);
+            }
+            return;
+        }
+        _pendingRecreateDComp = _pendingRecreateDComp || recreateDCompTarget;
+        _reattachRetries = 0;
+        if (_trayHwnd) {
+            SetTimer(_trayHwnd, TIMER_REATTACH_RETRY, 500, nullptr);
         }
     }
 
@@ -324,12 +353,12 @@ private:
 
     void ApplyPauseState(bool immediateTrim) {
         bool paused = IsEffectivelyPaused();
-        // Keep EcoQoS off even when paused: IMFMediaEngine::Pause() already drops GPU/CPU to 0%,
-        // while EcoQoS throttles WinEvent/StartMenu/Taskbar switching latency by ~0.5-1s.
-        ApplyBackgroundPowerThrottling(false);
         if (!paused && HasActiveWallpaper()) {
-            EnsureHostAttached(false);
-            EnsureDesktopZOrder(_hostHwnd);
+            if (!EnsureHostAttached(false, false)) {
+                AttachWallpaperWithRetry(true);
+            } else {
+                EnsureDesktopZOrder(_hostHwnd);
+            }
         }
         _player.SetPaused(paused);
         if (paused) {
@@ -458,14 +487,6 @@ private:
             case WM_MF_CROP_READY:
                 g_instance->_player.OnCropReady(static_cast<uint32_t>(wParam));
                 return 0;
-            case WM_DISPLAYCHANGE:
-                if (IsWindowVisible(hwnd)) {
-                    g_instance->EnsureHostAttached(true);
-                    g_instance->_player.BindDirectCompositionSurface(true);
-                }
-                g_instance->_taskbar.OnDisplayChange();
-                g_instance->SyncTaskbarKeepAliveTimer();
-                break;
             case WM_SIZE:
                 if (IsWindowVisible(hwnd)) {
                     g_instance->_player.OnResize();
@@ -483,11 +504,7 @@ private:
             g_instance->_trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &g_instance->_nid) != FALSE);
             ResetDesktopHostCache();
             if (g_instance->HasActiveWallpaper()) {
-                g_instance->EnsureHostAttached(true);
-                g_instance->_player.BindDirectCompositionSurface(true);
-                if (!g_instance->IsEffectivelyPaused()) {
-                    g_instance->_player.SetPaused(false);
-                }
+                g_instance->AttachWallpaperWithRetry(true);
             }
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
@@ -511,6 +528,24 @@ private:
         case WM_START_VISIBILITY:
             g_instance->_taskbar.OnStartMenuVisibilityChanged(wParam != 0);
             return 0;
+        case WM_TAP_ATTACHED:
+            g_instance->_taskbar.OnTapAttached();
+            g_instance->SyncTaskbarKeepAliveTimer();
+            return 0;
+        case WM_IMPORT_COPY_DONE: {
+            std::unique_ptr<fs::path> copiedPath(reinterpret_cast<fs::path*>(lParam));
+            if (copiedPath && fs::exists(*copiedPath)) {
+                const std::wstring cur = g_instance->_settings.activeWallpaper;
+                if (!cur.empty() && _wcsicmp(fs::path(cur).filename().c_str(), copiedPath->filename().c_str()) == 0) {
+                    g_instance->_settings.activeWallpaper = ToPortablePath(*copiedPath);
+                    SaveSettings(g_instance->_settings);
+                }
+                if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
+                    g_instance->_settingsWnd->SyncFromController(true);
+                }
+            }
+            return 0;
+        }
         case WM_SETTINGCHANGE:
             if (wParam == SPI_SETDESKWALLPAPER && !g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
                 if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
@@ -518,6 +553,9 @@ private:
             g_instance->_taskbar.OnSettingChange(static_cast<UINT>(wParam), lParam);
             return 0;
         case WM_DISPLAYCHANGE:
+            if (g_instance->HasActiveWallpaper()) {
+                g_instance->AttachWallpaperWithRetry(true);
+            }
             g_instance->_taskbar.OnDisplayChange();
             g_instance->SyncTaskbarKeepAliveTimer();
             return 0;
@@ -540,15 +578,32 @@ private:
             } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
                 g_instance->_taskbar.TickKeepAlive();
                 g_instance->SyncTaskbarKeepAliveTimer();
+            } else if (wParam == TIMER_REATTACH_RETRY) {
+                if (!g_instance->HasActiveWallpaper() ||
+                    g_instance->EnsureHostAttached(true, g_instance->_pendingRecreateDComp)) {
+                    KillTimer(hwnd, TIMER_REATTACH_RETRY);
+                    g_instance->_reattachRetries = 0;
+                    g_instance->_pendingRecreateDComp = false;
+                    if (g_instance->HasActiveWallpaper() && !g_instance->IsEffectivelyPaused()) {
+                        g_instance->_player.SetPaused(false);
+                    }
+                } else if (++g_instance->_reattachRetries >= 20) {
+                    KillTimer(hwnd, TIMER_REATTACH_RETRY);
+                    g_instance->_reattachRetries = 0;
+                    g_instance->_pendingRecreateDComp = false;
+                    AppendLog(L"Timed out re-attaching wallpaper host after Explorer/display change.");
+                }
             } else if (wParam == TIMER_WATCHDOG) {
                 if (!g_instance->IsEffectivelyPaused() && g_instance->HasActiveWallpaper()) {
-                    if (!g_instance->_hostHwnd || !IsWindow(g_instance->_hostHwnd)) {
+                    if (!IsWallpaperProperlyAttached(g_instance->_hostHwnd)) {
                         ResetDesktopHostCache();
-                        g_instance->EnsureHostAttached(true);
-                    } else if (IsWindowVisible(g_instance->_hostHwnd)) {
-                        if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
+                        g_instance->AttachWallpaperWithRetry(true);
+                    } else if (EnsureDesktopZOrder(g_instance->_hostHwnd)) {
+                        g_instance->_player.CommitSurface();
                     }
                 }
+                g_instance->_taskbar.CheckExplorerAlive();
+                g_instance->SyncTaskbarKeepAliveTimer();
                 if (++g_instance->_watchdogTicks >= 20) {
                     g_instance->_watchdogTicks = 0;
                     TrimWorkingSetIfAboveMb(48);
@@ -566,14 +621,16 @@ private:
                 KillTimer(hwnd, TIMER_RESUME_POLL);
                 KillTimer(hwnd, TIMER_TASKBAR_KEEPALIVE);
                 KillTimer(hwnd, TIMER_STARTUP_TRIM);
+                KillTimer(hwnd, TIMER_REATTACH_RETRY);
                 g_instance->_currentKeepAliveMs = 0;
                 g_instance->_evalPending = false;
+                g_instance->_reattachRetries = 0;
                 g_instance->_taskbar.OnSessionLockChanged(true);
                 g_instance->ApplyPauseState(true);
             } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT) {
                 g_instance->_sessionLocked = false;
                 if (g_instance->HasActiveWallpaper()) {
-                    g_instance->EnsureHostAttached(true);
+                    g_instance->AttachWallpaperWithRetry(true);
                 }
                 g_instance->_taskbar.OnSessionLockChanged(false);
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -628,6 +685,7 @@ private:
     TaskbarManager _taskbar;
     std::unique_ptr<SettingsWindow> _settingsWnd;
     bool _hostAttached = false;
+    bool _pendingRecreateDComp = false;
     bool _manualPaused = false;
     bool _autoPaused = false;
     bool _sessionLocked = false;
@@ -636,6 +694,7 @@ private:
     bool _shutdownDone = false;
     uint8_t _lastAutoPauseMask = 0;
     uint8_t _watchdogTicks = 0;
+    uint8_t _reattachRetries = 0;
 };
 
 } // namespace leapaper

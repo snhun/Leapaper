@@ -36,15 +36,17 @@ public:
     TaskbarManager(const TaskbarManager&) = delete;
     TaskbarManager& operator=(const TaskbarManager&) = delete;
 
-    bool Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, const TaskbarConfig& config);
+    bool Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config);
     void Shutdown();
 
     void ApplyConfig(const TaskbarConfig& config);
     void OnTaskbarCreated();
+    void OnTapAttached();
     void OnDisplayChange();
     void OnSettingChange(UINT uiAction, LPARAM lParam);
     void OnSessionLockChanged(bool locked);
     void OnStartMenuVisibilityChanged(bool visible);
+    void CheckExplorerAlive();
     void TickKeepAlive();
     bool NeedsKeepAliveTimer() const;
     UINT KeepAliveIntervalMs() const;
@@ -102,7 +104,7 @@ private:
     class StartVisibilitySink;
 
     void ResetState();
-    void ReturnToStock();
+    void ReturnToStock(bool hostExiting = false);
     void RefreshAllAttributes(bool force = false);
     void RefreshAttribute(HMONITOR mon, MonitorInfo& info, bool force);
     Appearance ResolveAppearance(HMONITOR mon, const MonitorInfo& info) const;
@@ -115,7 +117,7 @@ private:
     void ShutdownTapIpc();
     bool EnsureXamlTapAttached(DWORD explorerPid);
     void RunTapAttachWorker(DWORD explorerPid);
-    void PushTapState(const Appearance& app, bool restoreAll, bool force = false);
+    void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false);
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
     void InsertTaskbar(HMONITOR mon, HWND hwnd);
@@ -143,6 +145,7 @@ private:
     HWND _ownerHwnd = nullptr;
     HWND _ignoreWallpaperHwnd = nullptr;
     UINT _startVisibilityMsg = 0;
+    UINT _tapAttachedMsg = 0;
     TaskbarConfig _config{};
 
     bool _initialized = false;
@@ -154,9 +157,9 @@ private:
     std::atomic<bool> _xamlTapActive{ false };
     std::atomic<bool> _tapAttachInProgress{ false };
     std::atomic<bool> _tapShuttingDown{ false };
-    std::atomic<bool> _needsDwmRefresh{ false };
     std::atomic<DWORD> _tapExplorerPid{ 0 };
-    std::atomic<uint32_t> _tapGeneration{ 0 };
+    uint64_t _tapSessionId = 0;
+    uint32_t _tapGeneration = 0;
     ULONGLONG _lastTapRetryTick = 0;
     TaskbarType _taskbarType = TaskbarType::Unknown;
 
@@ -164,6 +167,8 @@ private:
     void* _tapView = nullptr;
     HANDLE _tapUpdateEvt = nullptr;
     HANDLE _tapReadyEvt = nullptr;
+    HANDLE _tapRestoredEvt = nullptr;
+    HANDLE _tapStopEvt = nullptr;
     HANDLE _tapAttachThread = nullptr;
 
     HMONITOR _startMonitor = nullptr;

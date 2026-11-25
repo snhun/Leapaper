@@ -4,10 +4,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
 namespace leapaper {
+
+static std::mutex g_logMtx;
 
 static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -123,23 +126,39 @@ AppSettings LoadSettings() {
 }
 
 void SaveSettings(const AppSettings& s) {
-    std::ofstream out(GetConfigFile(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return;
-    out << "language=" << WideToUtf8(s.language) << "\n";
-    out << "autoStart=" << (s.autoStart ? "1" : "0") << "\n";
-    out << "mute=" << (s.mute ? "1" : "0") << "\n";
-    out << "volume=" << s.volume << "\n";
-    out << "pauseOnFullscreen=" << (s.pauseOnFullscreen ? "1" : "0") << "\n";
-    out << "pauseOnMaximized=" << (s.pauseOnMaximized ? "1" : "0") << "\n";
-    out << "pauseOnBattery=" << (s.pauseOnBattery ? "1" : "0") << "\n";
-    out << "activeWallpaper=" << WideToUtf8(s.activeWallpaper) << "\n";
-    out << "taskbarEnabled=" << (s.taskbarEnabled ? "1" : "0") << "\n";
-    out << "taskbarDesktopStyle=" << s.taskbarDesktopStyle << "\n";
-    out << "taskbarMaximizedStyle=" << s.taskbarMaximizedStyle << "\n";
-    out << "taskbarStartStyle=" << s.taskbarStartStyle << "\n";
-    out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
-    out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
-    out << "taskbarHideLine=" << (s.taskbarHideLine ? "1" : "0") << "\n";
+    const fs::path dst = GetConfigFile();
+    fs::path tmp = dst;
+    tmp += L".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return;
+        out << "language=" << WideToUtf8(s.language) << "\n";
+        out << "autoStart=" << (s.autoStart ? "1" : "0") << "\n";
+        out << "mute=" << (s.mute ? "1" : "0") << "\n";
+        out << "volume=" << s.volume << "\n";
+        out << "pauseOnFullscreen=" << (s.pauseOnFullscreen ? "1" : "0") << "\n";
+        out << "pauseOnMaximized=" << (s.pauseOnMaximized ? "1" : "0") << "\n";
+        out << "pauseOnBattery=" << (s.pauseOnBattery ? "1" : "0") << "\n";
+        out << "activeWallpaper=" << WideToUtf8(s.activeWallpaper) << "\n";
+        out << "taskbarEnabled=" << (s.taskbarEnabled ? "1" : "0") << "\n";
+        out << "taskbarDesktopStyle=" << s.taskbarDesktopStyle << "\n";
+        out << "taskbarMaximizedStyle=" << s.taskbarMaximizedStyle << "\n";
+        out << "taskbarStartStyle=" << s.taskbarStartStyle << "\n";
+        out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
+        out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
+        out << "taskbarHideLine=" << (s.taskbarHideLine ? "1" : "0") << "\n";
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            return;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+    }
 }
 
 void SyncAutoStartRegistry(bool enabled) {
@@ -147,7 +166,7 @@ void SyncAutoStartRegistry(bool enabled) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
         return;
 
-    wchar_t curVal[MAX_PATH + 8]{};
+    wchar_t curVal[1024]{};
     DWORD curBytes = sizeof(curVal);
     DWORD curType = 0;
     const bool exists = (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType,
@@ -155,12 +174,14 @@ void SyncAutoStartRegistry(bool enabled) {
                          curType == REG_SZ);
 
     if (enabled) {
-        wchar_t exePath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring cmd = std::wstring(L"\"") + exePath + L"\"";
-        if (!exists || _wcsicmp(curVal, cmd.c_str()) != 0) {
-            RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
-                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+        wchar_t exePath[1024]{};
+        DWORD len = GetModuleFileNameW(nullptr, exePath, 1024);
+        if (len > 0 && len < 1024) {
+            std::wstring cmd = std::wstring(L"\"") + exePath + L"\"";
+            if (!exists || _wcsicmp(curVal, cmd.c_str()) != 0) {
+                RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                               static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+            }
         }
     } else if (exists) {
         RegDeleteValueW(hKey, L"Leapaper");
@@ -169,6 +190,7 @@ void SyncAutoStartRegistry(bool enabled) {
 }
 
 void AppendLog(const std::wstring& msg) {
+    std::lock_guard<std::mutex> lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
     std::error_code ec;
     auto mode = std::ios::binary | std::ios::app;

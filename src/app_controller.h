@@ -1,13 +1,17 @@
 #pragma once
 #include "settings_store.h"
+#include <windows.h>
 #include <filesystem>
 
 namespace leapaper {
+
+static constexpr UINT WM_IMPORT_COPY_DONE = WM_APP + 40;
 
 class IAppController {
 public:
     virtual ~IAppController() = default;
     virtual AppSettings& Settings() = 0;
+    virtual HWND TrayHandle() const = 0;
     virtual bool IsEffectivelyPaused() const = 0;
     virtual bool HasActiveWallpaper() const = 0;
     virtual void ApplyWallpaper(const std::filesystem::path& fullPath) = 0;
