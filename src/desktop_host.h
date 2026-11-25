@@ -8,10 +8,12 @@ bool EnsureDesktopZOrder(HWND wallpaperHwnd);
 HWND GetCachedProgman();
 void SuspendSystemSlideshowIfActive();
 void RestoreSystemSlideshow();
+void RefreshDesktopAfterDetach();
 bool IsOnBatteryPower();
 bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd);
 bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd);
 void TrimWorkingSet();
+void TrimWorkingSetIfAboveMb(size_t thresholdMb);
 bool IsWindowsDarkTheme();
 
 } // namespace leapaper

@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <memory>
 #include <cwchar>
 #include <sstream>
 
@@ -463,6 +464,44 @@ void SettingsWindow::RefreshLibrary() {
     if (activeIdx >= 0) SendMessageW(_listLib, LB_SETCURSEL, activeIdx, 0);
 }
 
+struct AsyncCopyArgs {
+    fs::path src;
+    fs::path dest;
+    HWND notifyHwnd = nullptr;
+};
+
+static constexpr UINT WM_IMPORT_COPY_DONE = WM_APP + 40;
+
+static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
+    std::unique_ptr<AsyncCopyArgs> args(reinterpret_cast<AsyncCopyArgs*>(param));
+    if (!args) return 0;
+    std::error_code ec;
+    fs::path tmp = args->dest;
+    tmp += L".tmp";
+    if (fs::copy_file(args->src, tmp, fs::copy_options::overwrite_existing, ec)) {
+        ec.clear();
+        fs::rename(tmp, args->dest, ec);
+        if (ec) {
+            ec.clear();
+            fs::remove(args->dest, ec);
+            ec.clear();
+            fs::rename(tmp, args->dest, ec);
+        }
+        if (!ec) {
+            if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
+                auto* donePath = new fs::path(args->dest);
+                if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(donePath))) {
+                    delete donePath;
+                }
+            }
+            return 0;
+        }
+    }
+    ec.clear();
+    fs::remove(tmp, ec);
+    return 0;
+}
+
 void SettingsWindow::OnChooseVideo() {
     wchar_t fileBuf[MAX_PATH]{};
     OPENFILENAMEW ofn{};
@@ -479,14 +518,26 @@ void SettingsWindow::OnChooseVideo() {
     fs::path src(fileBuf);
     fs::path dest = GetWallpapersDir() / src.filename();
     std::error_code ec;
-    if (!fs::equivalent(src, dest, ec)) {
-        ec.clear();
-        if (!fs::copy_file(src, dest, fs::copy_options::overwrite_existing, ec)) {
-            _app->ApplyWallpaper(src);
-            return;
-        }
+    if (fs::equivalent(src, dest, ec)) {
+        _app->ApplyWallpaper(dest);
+        return;
     }
-    _app->ApplyWallpaper(dest);
+    ec.clear();
+    if (fs::exists(dest, ec) && fs::file_size(src, ec) == fs::file_size(dest, ec) && !ec) {
+        _app->ApplyWallpaper(dest);
+        return;
+    }
+
+    // Start playback immediately from source (zero UI freeze), then copy to portable library in background
+    _app->ApplyWallpaper(src);
+    auto* args = new AsyncCopyArgs{ src, dest, _hwnd };
+    HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
+    if (hThread) {
+        SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(hThread);
+    } else {
+        delete args;
+    }
 }
 
 void SettingsWindow::OnCheckCodecs() {
@@ -740,10 +791,26 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_IMPORT_COPY_DONE: {
+        std::unique_ptr<fs::path> copiedPath(reinterpret_cast<fs::path*>(lParam));
+        if (copiedPath && _app && fs::exists(*copiedPath)) {
+            const std::wstring cur = _app->Settings().activeWallpaper;
+            if (!cur.empty() && _wcsicmp(fs::path(cur).filename().c_str(), copiedPath->filename().c_str()) == 0) {
+                _app->Settings().activeWallpaper = ToPortablePath(*copiedPath);
+                SaveSettings(_app->Settings());
+                SetWindowTextW(_lblCurWp, _app->Settings().activeWallpaper.c_str());
+            }
+            RefreshLibrary();
+        }
+        return 0;
+    }
+
     case WM_DESTROY:
         _hwnd = nullptr;
         _libraryFiles.clear();
         _libraryFiles.shrink_to_fit();
+        _lastCodecResult.codecs.clear();
+        _lastCodecResult.codecs.shrink_to_fit();
         ReleaseGdiObjects();
         TrimWorkingSet();
         return 0;

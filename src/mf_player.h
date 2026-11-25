@@ -61,6 +61,7 @@ private:
     DWORD _lastVideoW = 0;
     DWORD _lastVideoH = 0;
     std::atomic<uint32_t> _loadGeneration{ 0 };
+    uint32_t _probedGeneration = 0;
     std::atomic<bool> _shuttingDown{ false };
     MFVideoNormalizedRect _contentCrop{ 0.0f, 0.0f, 1.0f, 1.0f };
     std::shared_ptr<SharedCropResult> _cropState;

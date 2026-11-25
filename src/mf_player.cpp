@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
+#include <unordered_map>
 
 using Microsoft::WRL::ComPtr;
 
@@ -95,11 +98,81 @@ public:
 
 struct SharedCropResult {
     std::mutex mtx;
+    std::atomic<uint32_t> activeGen{ 0 };
     uint32_t generation = 0;
     MFVideoNormalizedRect rect{ 0.0f, 0.0f, 1.0f, 1.0f };
 };
 
 namespace {
+
+static std::mutex g_cropCacheMtx;
+static bool g_cropCacheLoaded = false;
+static std::unordered_map<std::string, MFVideoNormalizedRect> g_cropCache;
+
+static std::string BuildCropCacheKey(const std::wstring& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path p(path);
+    auto sz = fs::file_size(p, ec);
+    if (ec) return {};
+    std::wstring fn = p.filename().wstring();
+    int len = WideCharToMultiByte(CP_UTF8, 0, fn.c_str(), static_cast<int>(fn.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string utf8(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fn.c_str(), static_cast<int>(fn.size()), utf8.data(), len, nullptr, nullptr);
+    return utf8 + "|" + std::to_string(sz);
+}
+
+static void EnsureCropCacheLoadedLocked() {
+    if (g_cropCacheLoaded) return;
+    g_cropCacheLoaded = true;
+    auto cacheFile = GetDataRoot() / L"config" / L"crop_cache.ini";
+    std::ifstream in(cacheFile, std::ios::binary);
+    if (!in.is_open()) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        float l = 0.0f, t = 0.0f, r = 1.0f, b = 1.0f;
+        if (sscanf_s(line.c_str() + eq + 1, "%f,%f,%f,%f", &l, &t, &r, &b) == 4 &&
+            l >= 0.0f && t >= 0.0f && r <= 1.0f && b <= 1.0f && (r - l) > 0.2f && (b - t) > 0.2f) {
+            g_cropCache[key] = MFVideoNormalizedRect{ l, t, r, b };
+        }
+    }
+}
+
+static bool LookupCropCache(const std::wstring& path, MFVideoNormalizedRect& outRect) {
+    std::string key = BuildCropCacheKey(path);
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_cropCacheMtx);
+    EnsureCropCacheLoadedLocked();
+    auto it = g_cropCache.find(key);
+    if (it == g_cropCache.end()) return false;
+    outRect = it->second;
+    return true;
+}
+
+static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect& rect) {
+    std::string key = BuildCropCacheKey(path);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lock(g_cropCacheMtx);
+    EnsureCropCacheLoadedLocked();
+    if (g_cropCache.size() >= 256 && g_cropCache.find(key) == g_cropCache.end()) {
+        g_cropCache.erase(g_cropCache.begin());
+    }
+    g_cropCache[key] = rect;
+    auto cacheFile = GetDataRoot() / L"config" / L"crop_cache.ini";
+    std::ofstream out(cacheFile, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    char buf[96];
+    for (const auto& [k, r] : g_cropCache) {
+        std::snprintf(buf, sizeof(buf), "%.5f,%.5f,%.5f,%.5f", r.left, r.top, r.right, r.bottom);
+        out << k << "=" << buf << "\n";
+    }
+}
+
 
 // Classify a BGRA32 pixel as solid black or solid white letterbox/pillarbox bar
 static inline bool IsBlackBarPixel(const BYTE* px) {
@@ -202,12 +275,14 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
         int validFrames = 0;
 
         for (int sIdx = 0; sIdx < numSamples; ++sIdx) {
+            if (args->result->activeGen.load() != args->generation) break;
             if (numSamples > 1) {
                 PROPVARIANT pos{};
                 PropVariantInit(&pos);
                 pos.vt = VT_I8;
                 pos.hVal.QuadPart = static_cast<LONGLONG>(dur100ns * fracs[sIdx]);
                 reader->SetCurrentPosition(GUID_NULL, pos);
+                PropVariantClear(&pos);
             }
 
             ComPtr<IMFSample> sample;
@@ -269,6 +344,8 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 minR = std::min(minR, fR);
                 minB = std::min(minB, fB);
                 ++validFrames;
+                // Early exit: if frame already has zero borders on all 4 sides, intersection is guaranteed zero
+                if (minL == 0 && minT == 0 && minR == 0 && minB == 0) break;
             }
         }
 
@@ -279,14 +356,18 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
             const UINT32 cropT = (minT >= 4u) ? (minT + 2u) : 0u;
             const UINT32 cropB = (minB >= 4u) ? (minB + 2u) : 0u;
 
+            MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
+            bool hasCrop = false;
             if ((cropL > 0 || cropR > 0 || cropT > 0 || cropB > 0) &&
                 (cropL + cropR) * 2u < sampledW && (cropT + cropB) * 2u < sampledH) {
-                MFVideoNormalizedRect nr{};
                 nr.left   = static_cast<float>(cropL) / static_cast<float>(sampledW);
                 nr.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
                 nr.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
                 nr.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
-
+                hasCrop = true;
+            }
+            StoreCropCache(args->path, nr);
+            if (hasCrop) {
                 {
                     std::lock_guard<std::mutex> lock(args->result->mtx);
                     args->result->generation = args->generation;
@@ -440,6 +521,9 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path) {
     _duration = 0.0;
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
     const uint32_t gen = ++_loadGeneration;
+    if (LookupCropCache(path, _contentCrop)) {
+        _probedGeneration = gen;
+    }
     _engineEx->CancelTimelineMarkerTimer();
 
     BSTR bstr = SysAllocString(path.c_str());
@@ -455,13 +539,12 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path) {
     _paused.store(false);
     _engineEx->SetLoop(TRUE);
     _engineEx->Play();
-    BindDirectCompositionSurface(true);
-    StartBorderCropProbe(path, gen);
     return true;
 }
 
 void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint32_t generation) {
     if (_shuttingDown.load() || !_cropState || path.empty()) return;
+    _cropState->activeGen.store(generation);
     auto* args = new CropProbeArgs{ path, _hostHwnd, generation, _cropState };
     HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, args, 0, nullptr);
     if (hThread) {
@@ -495,6 +578,11 @@ void MediaFoundationPlayer::OnMetadataReady() {
     _duration = _engineEx->GetDuration();
     ArmPreEosLoopMarker();
     BindDirectCompositionSurface(true);
+    const uint32_t gen = _loadGeneration.load();
+    if (_probedGeneration != gen && !_currentPath.empty()) {
+        _probedGeneration = gen;
+        StartBorderCropProbe(_currentPath, gen);
+    }
 }
 
 void MediaFoundationPlayer::OnLoopMarker() {
@@ -631,7 +719,8 @@ void MediaFoundationPlayer::OnResize() {
 
 void MediaFoundationPlayer::Shutdown() {
     _shuttingDown.store(true);
-    ++_loadGeneration;
+    const uint32_t nextGen = ++_loadGeneration;
+    if (_cropState) _cropState->activeGen.store(nextGen);
     _hasVideo.store(false);
     _paused.store(true);
     if (_notify) {

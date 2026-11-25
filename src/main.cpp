@@ -26,6 +26,7 @@ static constexpr UINT_PTR TIMER_EVAL_DEBOUNCE = 2;
 static constexpr UINT_PTR TIMER_IDLE_TRIM = 3;
 static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
+static constexpr UINT_PTR TIMER_STARTUP_TRIM = 6;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -69,7 +70,8 @@ public:
     explicit LeapaperApp(HINSTANCE hInst) : _hInst(hInst) {}
 
     bool Initialize() {
-        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        // Request early WM_ENDSESSION notification before explorer.exe exits on shutdown/restart
+        SetProcessShutdownParameters(0x3FF, 0);
         ApplyBackgroundPowerThrottling(false);
         _settings = LoadSettings();
         SyncAutoStartRegistry(_settings.autoStart);
@@ -114,16 +116,17 @@ public:
         _nid.uCallbackMessage = WM_TRAYICON;
         _nid.hIcon = _iconActive;
         wcsncpy_s(_nid.szTip, Tr("AppName", _settings.language), _TRUNCATE);
-        Shell_NotifyIconW(NIM_ADD, &_nid);
+        _trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &_nid) != FALSE);
 
         _settingsWnd = std::make_unique<SettingsWindow>(_hInst, this);
 
-        _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
         auto active = ResolvePortablePath(_settings.activeWallpaper);
         if (!active.empty() && fs::exists(active)) {
+            _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
             EnsureHostAttached();
             _player.LoadFile(active.wstring());
         } else {
+            // First launch with no wallpaper yet: show Settings UI immediately before initializing MF/D3D11
             _settingsWnd->ShowOrActivate();
         }
 
@@ -136,7 +139,9 @@ public:
         SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
 
         EvaluateAutoPause();
-        TrimWorkingSet();
+        // Lower process priority and schedule a one-shot working-set trim once Frame 0 is settled
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
         return true;
     }
 
@@ -146,14 +151,15 @@ public:
 
     void ApplyWallpaper(const fs::path& fullPath) override {
         if (!fs::exists(fullPath)) return;
+        _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
         _settings.activeWallpaper = ToPortablePath(fullPath);
-        SaveSettings(_settings);
         EnsureHostAttached();
         _player.LoadFile(fullPath.wstring());
         _manualPaused = false;
         ApplyPauseState(false);
+        SaveSettings(_settings);
+        if (_trayHwnd) SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
-        TrimWorkingSet();
     }
 
     void ToggleManualPause() override {
@@ -194,6 +200,8 @@ public:
     }
 
     void Shutdown() {
+        if (_shutdownDone) return;
+        _shutdownDone = true;
         g_instance = nullptr;
         if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
         if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
@@ -206,13 +214,23 @@ public:
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
+            KillTimer(_trayHwnd, TIMER_STARTUP_TRIM);
             WTSUnRegisterSessionNotification(_trayHwnd);
-            Shell_NotifyIconW(NIM_DELETE, &_nid);
+            if (_trayIconAdded) {
+                Shell_NotifyIconW(NIM_DELETE, &_nid);
+                _trayIconAdded = false;
+            }
         }
         _settingsWnd.reset();
         _player.Shutdown();
-        if (_hostHwnd) { DestroyWindow(_hostHwnd); _hostHwnd = nullptr; }
+        if (_hostHwnd) {
+            ShowWindow(_hostHwnd, SW_HIDE);
+            SetParent(_hostHwnd, nullptr);
+            DestroyWindow(_hostHwnd);
+            _hostHwnd = nullptr;
+        }
         RestoreSystemSlideshow();
+        RefreshDesktopAfterDetach();
         if (_trayHwnd) { DestroyWindow(_trayHwnd); _trayHwnd = nullptr; }
     }
 
@@ -305,7 +323,7 @@ private:
                 _player.TrimGpuMemory();
                 TrimWorkingSet();
             } else {
-                SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 30000, nullptr);
+                SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
             }
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             if (_autoPaused && !_manualPaused && !_sessionLocked) {
@@ -491,6 +509,9 @@ private:
                 g_instance->EvaluateAutoPause();
             } else if (wParam == TIMER_RESUME_POLL) {
                 g_instance->EvaluateAutoPause();
+            } else if (wParam == TIMER_STARTUP_TRIM) {
+                KillTimer(hwnd, TIMER_STARTUP_TRIM);
+                TrimWorkingSet();
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
                 if (g_instance->IsEffectivelyPaused()) {
@@ -504,6 +525,10 @@ private:
                 if (!g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
                     if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
                 }
+                if (++g_instance->_watchdogTicks >= 20) {
+                    g_instance->_watchdogTicks = 0;
+                    TrimWorkingSetIfAboveMb(48);
+                }
             }
             return 0;
         case WM_POWERBROADCAST:
@@ -516,6 +541,7 @@ private:
                 KillTimer(hwnd, TIMER_EVAL_DEBOUNCE);
                 KillTimer(hwnd, TIMER_RESUME_POLL);
                 KillTimer(hwnd, TIMER_TASKBAR_KEEPALIVE);
+                KillTimer(hwnd, TIMER_STARTUP_TRIM);
                 g_instance->_currentKeepAliveMs = 0;
                 g_instance->_evalPending = false;
                 g_instance->_taskbar.OnSessionLockChanged(true);
@@ -582,7 +608,10 @@ private:
     bool _autoPaused = false;
     bool _sessionLocked = false;
     bool _evalPending = false;
+    bool _trayIconAdded = false;
+    bool _shutdownDone = false;
     uint8_t _lastAutoPauseMask = 0;
+    uint8_t _watchdogTicks = 0;
 };
 
 } // namespace leapaper

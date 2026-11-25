@@ -112,8 +112,8 @@ jobs:
           generate_release_notes: false
           body: |
             - 纯 C++20 / Win32 + Windows Media Foundation + DirectComposition 零拷贝硬件直出，绿色免安装（无需 .NET 或第三方运行库）。
-            - 系统流畅度优先：低 GPU 优先级直连主屏显卡，自动暂停系统壁纸幻灯片防止切图闪烁（退出或关机自动恢复），支持片尾预跳转无缝循环与 D3D11 设备丢失自恢复。
-            - 双管线任务栏透明引擎：Windows 11 22H2+ 通过 `LeapaperTaskbarTAP.dll` 持久复用合成画刷（系统默认 / 完全透明 / 模糊 / 亚克力 / 不透明与隐藏顶部分割线），空闲零唤醒且退出自动还原；Windows 10 自动回退 `SetWindowCompositionAttribute`。
+            - 系统流畅度优先：低 GPU 优先级直连主屏显卡，播放期自动无损裁剪视频自带黑边/白边并等比全屏铺满，自动暂停系统壁纸幻灯片防止切图闪烁（退出或关机自动恢复），支持片尾预跳转无缝循环与 D3D11 设备丢失自恢复。
+            - 双管线任务栏透明引擎：Windows 11 22H2+ 通过 `LeapaperTaskbarTAP.dll` 持久复用合成画刷（系统默认 / 完全透明 / 模糊 / 亚克力 / 不透明与隐藏顶部分割线），不修改 Windows 颜色模式即可原生切换白色任务栏图标，空闲零唤醒且退出自动还原；Windows 10 自动回退 `SetWindowCompositionAttribute`。
             - 支持按需开启事件驱动最大化样式与开始菜单样式、全屏/最大化/电池/锁屏自动暂停及显存裁剪。
             - 便携包校验值见 `SHA256SUMS.txt`。
           files: |

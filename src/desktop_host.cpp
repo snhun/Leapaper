@@ -113,9 +113,6 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     if (!progman) return false;
     g_cachedProgman = progman;
 
-    DWORD_PTR result = 0;
-    SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &result);
-
     bool progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
 
     EnumCtx ctx{};
@@ -124,6 +121,9 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
     }
     if (!ctx.defView) {
+        // Legacy Win10 / Win11 <=23H2 path: spawn WorkerW only when Raised Desktop is not active
+        DWORD_PTR result = 0;
+        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &result);
         EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
         if (!ctx.workerW) {
             ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -208,6 +208,15 @@ void RestoreSystemSlideshow() {
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) && dw) {
         dw->Enable(TRUE);
+    }
+}
+
+void RefreshDesktopAfterDetach() {
+    if (g_cachedProgman && IsWindow(g_cachedProgman)) {
+        RedrawWindow(g_cachedProgman, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
+    if (g_cachedWorkerW && IsWindow(g_cachedWorkerW)) {
+        RedrawWindow(g_cachedWorkerW, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
 }
 
@@ -315,7 +324,18 @@ bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd) {
 }
 
 void TrimWorkingSet() {
+    HeapCompact(GetProcessHeap(), 0);
     EmptyWorkingSet(GetCurrentProcess());
+}
+
+void TrimWorkingSetIfAboveMb(size_t thresholdMb) {
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        if (pmc.WorkingSetSize > thresholdMb * 1024u * 1024u) {
+            TrimWorkingSet();
+        }
+    }
 }
 
 bool IsWindowsDarkTheme() {

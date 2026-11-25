@@ -147,12 +147,22 @@ void SyncAutoStartRegistry(bool enabled) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
         return;
 
+    wchar_t curVal[MAX_PATH + 8]{};
+    DWORD curBytes = sizeof(curVal);
+    DWORD curType = 0;
+    const bool exists = (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType,
+                                          reinterpret_cast<LPBYTE>(curVal), &curBytes) == ERROR_SUCCESS &&
+                         curType == REG_SZ);
+
     if (enabled) {
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
         std::wstring cmd = std::wstring(L"\"") + exePath + L"\"";
-        RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
-    } else {
+        if (!exists || _wcsicmp(curVal, cmd.c_str()) != 0) {
+            RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+        }
+    } else if (exists) {
         RegDeleteValueW(hKey, L"Leapaper");
     }
     RegCloseKey(hKey);

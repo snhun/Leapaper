@@ -235,8 +235,7 @@ static void SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisual*
 static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     WUC::ICompositor* compositor,
     WUC::ICompositionBrush* sharedBackdrop,
-    bool isAcrylic,
-    bool light) {
+    bool isAcrylic) {
     if (!compositor || !sharedBackdrop) return nullptr;
     auto pv = GetPropertyValueStatics();
     if (!pv) return nullptr;
@@ -257,8 +256,8 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
     blurNode->AddSource(backdropSource);
 
-    const float baseRgb = light ? (245.0f / 255.0f) : (28.0f / 255.0f);
-    const float tintAlpha = isAcrylic ? (light ? 0.30f : 0.36f) : 0.0f;
+    constexpr float baseRgb = 28.0f / 255.0f;
+    const float tintAlpha = isAcrylic ? 0.36f : 0.0f;
 
     ComPtr<D2DEffectNode> floodNode;
     floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
@@ -290,13 +289,9 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     return outBrush;
 }
 
-static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor, bool light) {
+static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor) {
     if (!compositor) return nullptr;
-    ABI::Windows::UI::Color col{};
-    col.A = 255;
-    col.R = light ? 243 : 32;
-    col.G = light ? 243 : 32;
-    col.B = light ? 243 : 32;
+    ABI::Windows::UI::Color col{ 255, 32, 32, 32 };
 
     ComPtr<WUC::ICompositionColorBrush> colorBrush;
     if (FAILED(compositor->CreateColorBrushWithColor(col, &colorBrush)) || !colorBrush) return nullptr;
@@ -364,6 +359,13 @@ public:
             StopWatcher();
             CloseSharedState();
             DestroyUiWindows();
+            {
+                std::lock_guard<std::mutex> lock(_mtx);
+                _fills.clear();
+                _strokes.clear();
+                _themeRoots.clear();
+                _handleToKey.clear();
+            }
             if (_vts) {
                 _vts->UnadviseVisualTreeChange(this);
                 _vts.Reset();
@@ -474,7 +476,7 @@ public:
             }
         }
 
-        for (auto& entry : rootsCopy) {
+        for (const auto& entry : rootsCopy) {
             ApplyThemeRootOnUiThread(entry, st);
         }
         for (auto& entry : fillsCopy) {
@@ -484,7 +486,7 @@ public:
             ApplyStrokeOnUiThread(entry, st);
         }
 
-        if (!fillsCopy.empty() || !strokesCopy.empty() || !rootsCopy.empty()) {
+        if (!fillsCopy.empty() || !strokesCopy.empty()) {
             std::lock_guard<std::mutex> lock(_mtx);
             for (const auto& updated : fillsCopy) {
                 auto it = _fills.find(updated.key);
@@ -493,10 +495,6 @@ public:
             for (const auto& updated : strokesCopy) {
                 auto it = _strokes.find(updated.key);
                 if (it != _strokes.end()) it->second = updated;
-            }
-            for (const auto& updated : rootsCopy) {
-                auto it = _themeRoots.find(updated.key);
-                if (it != _themeRoots.end()) it->second = updated;
             }
         }
     }
@@ -537,7 +535,6 @@ private:
         InstanceHandle key = 0;
         ComPtr<WUX::IFrameworkElement2> fe2;
         DWORD uiThreadId = 0;
-        int lastDark = -1;
     };
 
     static LRESULT CALLBACK UiDispatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -652,9 +649,6 @@ private:
         leapaper::TapSharedState st{};
         if (ReadSharedState(st)) {
             ApplyThemeRootOnUiThread(entry, st);
-            std::lock_guard<std::mutex> lock(_mtx);
-            auto it = _themeRoots.find(key);
-            if (it != _themeRoots.end()) it->second = entry;
         }
     }
 
@@ -842,15 +836,10 @@ private:
         }
     }
 
-    static void ApplyThemeRootOnUiThread(ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
+    static void ApplyThemeRootOnUiThread(const ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
         if (!entry.fe2) return;
-        const int wantDark = (st.enabled && !st.restoreAll && st.style != leapaper::TAP_STYLE_NORMAL) ? 1 : 0;
-        if (entry.lastDark == wantDark) return;
-        const HRESULT hr = entry.fe2->put_RequestedTheme(
-            wantDark ? WUX::ElementTheme_Dark : WUX::ElementTheme_Default);
-        if (SUCCEEDED(hr)) {
-            entry.lastDark = wantDark;
-        }
+        const bool wantDark = (st.enabled && !st.restoreAll && st.style != leapaper::TAP_STYLE_NORMAL);
+        entry.fe2->put_RequestedTheme(wantDark ? WUX::ElementTheme_Dark : WUX::ElementTheme_Default);
     }
 
     static void ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st) {
@@ -860,6 +849,10 @@ private:
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
             HideSprite(entry);
+            if (!st.enabled || st.restoreAll) {
+                // Disabled or host exited: release all cached Composition/D2D GPU resources in explorer.exe
+                ResetFillResources(entry);
+            }
             entry.fillUi->put_Opacity(1.0);
             return;
         }
@@ -880,23 +873,22 @@ private:
 
             // Taskbar icons are forced to ElementTheme_Dark (white) while custom styles are active,
             // so dark-tinted Acrylic/Opaque always provides crisp contrast.
-            constexpr bool kLightTint = false;
             ComPtr<WUC::ICompositionBrush> targetBrush;
             if (effStyle == leapaper::TAP_STYLE_BLUR) {
                 if (!entry.cachedBlurBrush) {
                     entry.cachedBlurBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), false, kLightTint);
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), false);
                 }
                 targetBrush = entry.cachedBlurBrush;
             } else if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
                 if (!entry.cachedAcrylicBrush) {
                     entry.cachedAcrylicBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), true, kLightTint);
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), true);
                 }
                 targetBrush = entry.cachedAcrylicBrush;
             } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
                 if (!entry.cachedOpaqueBrush) {
-                    entry.cachedOpaqueBrush = CreateOpaqueThemeBrush(entry.compositor.Get(), kLightTint);
+                    entry.cachedOpaqueBrush = CreateOpaqueThemeBrush(entry.compositor.Get());
                 }
                 targetBrush = entry.cachedOpaqueBrush;
             }
