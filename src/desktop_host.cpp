@@ -35,6 +35,33 @@ static bool IsWindowCloaked(HWND hwnd) {
     return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
 }
 
+static bool IsIgnoredOverlayOrShellProcess(HWND hwnd, const wchar_t* cls) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    wchar_t path[MAX_PATH]{};
+    DWORD sz = MAX_PATH;
+    bool ignored = false;
+    if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
+        const wchar_t* base = wcsrchr(path, L'\\');
+        const wchar_t* name = base ? (base + 1) : path;
+        if (_wcsicmp(name, L"explorer.exe") == 0) {
+            ignored = (!cls || wcscmp(cls, L"CabinetWClass") != 0);
+        } else if (_wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+                   _wcsicmp(name, L"SearchHost.exe") == 0 ||
+                   _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
+                   _wcsicmp(name, L"TextInputHost.exe") == 0 ||
+                   _wcsicmp(name, L"NVIDIA Overlay.exe") == 0 ||
+                   _wcsicmp(name, L"NVIDIA Share.exe") == 0) {
+            ignored = true;
+        }
+    }
+    CloseHandle(proc);
+    return ignored;
+}
+
 static bool IsShellOrDesktopWindow(HWND hwnd) {
     if (!hwnd) return true;
     if (hwnd == g_cachedProgman || hwnd == g_cachedWorkerW || hwnd == g_cachedDefView ||
@@ -51,7 +78,11 @@ static bool IsShellOrDesktopWindow(HWND hwnd) {
             wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
             wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
             wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
-            wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0) {
+            wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+            wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
+            wcscmp(cls, L"ForegroundStaging") == 0 ||
+            wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
+            wcscmp(cls, L"CEF-OSC-WIDGET") == 0) {
             return true;
         }
     }
@@ -198,23 +229,37 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     LONG_PTR fgEx = GetWindowLongPtrW(rootFg, GWL_EXSTYLE);
     if (fgEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
     if ((fgEx & WS_EX_NOACTIVATE) != 0 && (fgEx & WS_EX_APPWINDOW) == 0) return false;
-    if (IsWindowCloaked(rootFg)) return false;
-
-    QUERY_USER_NOTIFICATION_STATE state{};
-    if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
-        if (state == QUNS_RUNNING_D3D_FULL_SCREEN ||
-            state == QUNS_BUSY ||
-            state == QUNS_PRESENTATION_MODE) {
-            return true;
+    if (fgEx & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(rootFg, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0) {
+            return false;
         }
     }
+    if (IsWindowCloaked(rootFg)) return false;
 
     HMONITOR mon = MonitorFromWindow(rootFg, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
     RECT winRc = GetVisualWindowRect(rootFg);
-    return ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98;
+    const bool coversMonitor = ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98;
+
+    // Only check process name when the foreground window actually looks fullscreen or exclusive D3D
+    if (!coversMonitor) {
+        QUERY_USER_NOTIFICATION_STATE state{};
+        if (SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+            (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)) {
+            wchar_t cls[64]{};
+            GetClassNameW(rootFg, cls, 64);
+            return !IsIgnoredOverlayOrShellProcess(rootFg, cls);
+        }
+        return false;
+    }
+
+    wchar_t cls[64]{};
+    GetClassNameW(rootFg, cls, 64);
+    return !IsIgnoredOverlayOrShellProcess(rootFg, cls);
 }
 
 struct OcclusionCtx {
