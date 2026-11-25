@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v2";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v3";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -849,16 +849,21 @@ private:
         }
         if (!entry.sprite || !entry.spriteVisual) return false;
 
-        // Always re-assert SetElementChildVisual so style switches recover even if Explorer
-        // detached the child visual during a theme/DPI/taskbar refresh.
-        if (FAILED(SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get()))) {
-            return false;
+        // Only call SetElementChildVisual when not already attached: calling it again with
+        // an already-parented SpriteVisual returns E_INVALIDARG in WinRT XAML.
+        if (!entry.spriteAttached) {
+            if (FAILED(SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get()))) {
+                return false;
+            }
+            entry.spriteAttached = true;
         }
-        entry.spriteAttached = true;
         return true;
     }
 
     static void ResetFillResources(FillEntry& entry) {
+        if (entry.hostUi) {
+            SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr);
+        }
         entry.cachedBlurBrush.Reset();
         entry.cachedAcrylicBrush.Reset();
         entry.cachedOpaqueBrush.Reset();
@@ -876,10 +881,11 @@ private:
         if (entry.sprite) {
             entry.sprite->put_Brush(nullptr);
         }
-        if (entry.spriteAttached && entry.hostUi) {
+        // Always detach unconditionally so no orphaned SpriteVisual can remain on hostUi.
+        if (entry.hostUi) {
             SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr);
-            entry.spriteAttached = false;
         }
+        entry.spriteAttached = false;
     }
 
     static bool ApplyThemeRootOnUiThread(const ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
