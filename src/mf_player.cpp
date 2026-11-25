@@ -164,12 +164,27 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
     }
     g_cropCache[key] = rect;
     auto cacheFile = GetDataRoot() / L"config" / L"crop_cache.ini";
-    std::ofstream out(cacheFile, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return;
-    char buf[96];
-    for (const auto& [k, r] : g_cropCache) {
-        std::snprintf(buf, sizeof(buf), "%.5f,%.5f,%.5f,%.5f", r.left, r.top, r.right, r.bottom);
-        out << k << "=" << buf << "\n";
+    auto tmpFile = cacheFile;
+    tmpFile += L".tmp";
+    {
+        std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return;
+        char buf[96];
+        for (const auto& [k, r] : g_cropCache) {
+            std::snprintf(buf, sizeof(buf), "%.5f,%.5f,%.5f,%.5f", r.left, r.top, r.right, r.bottom);
+            out << k << "=" << buf << "\n";
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmpFile, ec);
+            return;
+        }
+    }
+    if (!MoveFileExW(tmpFile.c_str(), cacheFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::error_code ec;
+        std::filesystem::remove(tmpFile, ec);
     }
 }
 
@@ -430,8 +445,13 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     ComPtr<ID3D10Multithread> mt;
     if (SUCCEEDED(_d3dDevice.As(&mt))) mt->SetMultithreadProtected(TRUE);
 
+    auto failInit = [this]() {
+        Shutdown();
+        return false;
+    };
+
     ComPtr<IDXGIDevice> dxgiDevice;
-    if (FAILED(_d3dDevice.As(&dxgiDevice))) return false;
+    if (FAILED(_d3dDevice.As(&dxgiDevice))) return failInit();
     dxgiDevice->SetGPUThreadPriority(-5);
     ComPtr<IDXGIDevice1> dxgiDevice1;
     if (SUCCEEDED(dxgiDevice.As(&dxgiDevice1)) && dxgiDevice1) {
@@ -441,28 +461,28 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     hr = DCompositionCreateDevice(dxgiDevice.Get(), IID_PPV_ARGS(&_dcompDevice));
     if (FAILED(hr)) {
         AppendLog(L"DCompositionCreateDevice failed.");
-        return false;
+        return failInit();
     }
     hr = _dcompDevice->CreateTargetForHwnd(_hostHwnd, TRUE, &_dcompTarget);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
     hr = _dcompDevice->CreateVisual(&_dcompVisual);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
     hr = _dcompTarget->SetRoot(_dcompVisual.Get());
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
 
     UINT resetToken = 0;
     hr = MFCreateDXGIDeviceManager(&resetToken, &_dxgiManager);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
     hr = _dxgiManager->ResetDevice(_d3dDevice.Get(), resetToken);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
 
     ComPtr<IMFMediaEngineClassFactory> factory;
     hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
 
     ComPtr<IMFAttributes> attrs;
     hr = MFCreateAttributes(&attrs, 4);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return failInit();
 
     _notify.Reset();
     _notify.Attach(new DCompEngineNotify(_hostHwnd));
@@ -475,13 +495,13 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     hr = factory->CreateInstance(0, attrs.Get(), &baseEngine);
     if (FAILED(hr) || FAILED(baseEngine.As(&_engineEx))) {
         AppendLog(L"IMFMediaEngineEx creation failed.");
-        return false;
+        return failInit();
     }
 
     hr = _engineEx->EnableWindowlessSwapchainMode(TRUE);
     if (FAILED(hr)) {
         AppendLog(L"EnableWindowlessSwapchainMode failed.");
-        return false;
+        return failInit();
     }
 
     _engineEx->EnableTimeUpdateTimer(FALSE);
@@ -707,6 +727,7 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
         hSwapchain != nullptr && hSwapchain != INVALID_HANDLE_VALUE) {
         if (hSwapchain != _lastBoundHandle) {
             _dcompSurface.Reset();
+            _lastBoundHandle = nullptr;
             if (SUCCEEDED(_dcompDevice->CreateSurfaceFromHandle(hSwapchain, &_dcompSurface))) {
                 _dcompVisual->SetContent(_dcompSurface.Get());
                 _lastBoundHandle = hSwapchain;

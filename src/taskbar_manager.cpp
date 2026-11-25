@@ -250,8 +250,8 @@ void TaskbarManager::RunTapAttachWorker(DWORD explorerPid) {
     }
 
     wchar_t tempDir[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tempDir);
-    fs::path stageDir = fs::path(tempDir) / L"Leapaper";
+    DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+    fs::path stageDir = (tempLen > 0 && tempLen < MAX_PATH) ? (fs::path(tempDir) / L"Leapaper") : GetAppRoot();
     fs::create_directories(stageDir, ec);
 
     const auto srcSize = fs::file_size(srcDll, ec);
@@ -510,6 +510,12 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
 
 void TaskbarManager::OnTaskbarCreated() {
     if (!_initialized) return;
+    // Cancel any in-flight attach worker targeting the old Explorer PID so the new PID attaches immediately.
+    if (_tapAttachThread && _tapAttachInProgress.load() && _tapStopEvt) {
+        SetEvent(_tapStopEvt);
+        WaitForSingleObject(_tapAttachThread, 500);
+        ResetEvent(_tapStopEvt);
+    }
     _xamlTapActive.store(false);
     _tapExplorerPid.store(0);
     if (_tapReadyEvt) ResetEvent(_tapReadyEvt);
@@ -794,7 +800,9 @@ void TaskbarManager::ResetState() {
 
     HWND secBar = nullptr;
     while ((secBar = FindWindowExW(nullptr, secBar, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        InsertTaskbar(GetTaskbarMonitor(secBar), secBar);
+        if (IsExplorerWindow(secBar)) {
+            InsertTaskbar(GetTaskbarMonitor(secBar), secBar);
+        }
     }
 
     if (_appVisibility) {

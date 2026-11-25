@@ -30,8 +30,8 @@ static std::wstring Utf8ToWide(const std::string& s) {
 
 const fs::path& GetAppRoot() {
     static const fs::path kRoot = []() {
-        wchar_t buf[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        wchar_t buf[1024]{};
+        GetModuleFileNameW(nullptr, buf, 1024);
         return fs::path(buf).parent_path();
     }();
     return kRoot;
@@ -73,22 +73,28 @@ fs::path ResolvePortablePath(const std::wstring& storedPath) {
 }
 
 std::vector<fs::path> ListLocalWallpapers() {
-    std::vector<fs::path> out;
+    std::vector<std::pair<fs::path, fs::file_time_type>> items;
     std::error_code ec;
     auto dir = GetWallpapersDir();
-    if (!fs::exists(dir, ec)) return out;
+    if (!fs::exists(dir, ec)) return {};
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         auto ext = entry.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
         if (ext == L".mp4" || ext == L".mkv" || ext == L".webm" || ext == L".mov" || ext == L".wmv") {
-            out.push_back(entry.path());
+            std::error_code timeEc;
+            auto mtime = entry.last_write_time(timeEc);
+            items.emplace_back(entry.path(), timeEc ? fs::file_time_type::min() : mtime);
         }
     }
-    std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
-        std::error_code e1, e2;
-        return fs::last_write_time(a, e1) > fs::last_write_time(b, e2);
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        return a.second > b.second;
     });
+    std::vector<fs::path> out;
+    out.reserve(items.size());
+    for (auto& [p, t] : items) {
+        out.push_back(std::move(p));
+    }
     return out;
 }
 

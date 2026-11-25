@@ -519,6 +519,18 @@ public:
             for (InstanceHandle k : deadRoots) _themeRoots.erase(k);
             for (InstanceHandle k : deadFills) _fills.erase(k);
             for (InstanceHandle k : deadStrokes) _strokes.erase(k);
+            if (!deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
+                for (auto it = _handleToKey.begin(); it != _handleToKey.end(); ) {
+                    const InstanceHandle k = it->second;
+                    if (_fills.find(k) == _fills.end() &&
+                        _strokes.find(k) == _strokes.end() &&
+                        _themeRoots.find(k) == _themeRoots.end()) {
+                        it = _handleToKey.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
         }
 
         if (mode == kApplyRestoreAndAck) {
@@ -1056,8 +1068,8 @@ private:
             if (updateEvt) handles[count++] = updateEvt;
             if (hostProc)  handles[count++] = hostProc;
 
-            // Zero periodic wakeups when attached and monitoring host process lifetime
-            DWORD waitMs = pendingUiAttach ? 150u : (hostProc ? INFINITE : 2000u);
+            // Zero periodic wakeups both while monitoring host process lifetime and after clean exit
+            DWORD waitMs = pendingUiAttach ? 150u : ((hostProc || (restoredAfterExit && updateEvt)) ? INFINITE : 2000u);
             DWORD waitRes = WaitForMultipleObjects(count, handles, FALSE, waitMs);
             if (waitRes == WAIT_OBJECT_0) {
                 break;

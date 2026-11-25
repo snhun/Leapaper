@@ -39,7 +39,7 @@ jobs:
       - name: Configure CMake (${{ matrix.arch }})
         shell: pwsh
         run: |
-          $ver = "${{ inputs.version }}".TrimStart('v', 'V').TrimStart('v', 'V')
+          $ver = "${{ inputs.version }}".TrimStart('v', 'V')
           cmake -S . -B build-${{ matrix.arch }} -A ${{ matrix.arch }} -DLEAPAPER_VERSION="$ver"
 
       - name: Build Release (${{ matrix.arch }})
@@ -56,7 +56,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stage/data/config", "$stage/data/wallpapers", "$stage/data/logs" | Out-Null
           Copy-Item "build-${{ matrix.arch }}/Release/Leapaper.exe" "$stage/Leapaper.exe" -Force
           Copy-Item "build-${{ matrix.arch }}/Release/LeapaperTaskbarTAP.dll" "$stage/LeapaperTaskbarTAP.dll" -Force
-          New-Item -ItemType File -Force -Path "$stage/portable.flag" | Out-Null
 
           $exeKb = [Math]::Round((Get-Item "$stage/Leapaper.exe").Length / 1KB, 1)
           $dllKb = [Math]::Round((Get-Item "$stage/LeapaperTaskbarTAP.dll").Length / 1KB, 1)

@@ -88,7 +88,11 @@ public:
         wc.lpszClassName = L"LeapaperDesktopHostClass";
         RegisterClassExW(&wc);
 
-        if (!CreateHostWindow()) return false;
+        g_instance = this;
+        if (!CreateHostWindow()) {
+            g_instance = nullptr;
+            return false;
+        }
 
         WNDCLASSEXW twc{};
         twc.cbSize = sizeof(twc);
@@ -98,7 +102,10 @@ public:
         RegisterClassExW(&twc);
 
         _trayHwnd = CreateWindowExW(0, L"LeapaperTrayOwnerClass", L"LeapaperTray", 0, 0, 0, 0, 0, nullptr, nullptr, _hInst, this);
-        if (!_trayHwnd) return false;
+        if (!_trayHwnd) {
+            g_instance = nullptr;
+            return false;
+        }
 
         WTSRegisterSessionNotification(_trayHwnd, NOTIFY_FOR_THIS_SESSION);
 
@@ -126,7 +133,6 @@ public:
         _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
         SyncTaskbarKeepAliveTimer();
 
-        g_instance = this;
         SyncAutoPauseHooks();
         _lastAutoPauseMask = CurrentAutoPauseMask();
         SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
@@ -370,8 +376,9 @@ private:
                 SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
             }
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
-            if (_autoPaused && !_manualPaused && !_sessionLocked) {
-                SetTimer(_trayHwnd, TIMER_RESUME_POLL, 1000, nullptr);
+            const bool needWindowPoll = (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
+            if (_autoPaused && !_manualPaused && !_sessionLocked && needWindowPoll) {
+                SetTimer(_trayHwnd, TIMER_RESUME_POLL, 2500, nullptr);
             } else {
                 KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             }
