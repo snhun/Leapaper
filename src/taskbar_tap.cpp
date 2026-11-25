@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v5";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v6";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -893,6 +893,7 @@ private:
                 // Disabled or host exited: release all cached Composition/D2D GPU resources in explorer.exe
                 ResetFillResources(entry);
             }
+            entry.fillUi->put_Visibility(WUX::Visibility_Visible);
             HRESULT hr = entry.fillUi->put_Opacity(1.0);
             FlushHostVisualTree(entry.hostUi.Get());
             return !IsDeadObjectHr(hr);
@@ -900,9 +901,13 @@ private:
 
         if (effStyle == leapaper::TAP_STYLE_CLEAR) {
             DetachAndReleaseSprite(entry);
-            HRESULT hr = entry.fillUi->put_Opacity(0.0);
+            // Switching from Blur/Acrylic/Opaque -> Clear keeps Opacity at 0.0 (a XAML no-op),
+            // so changing Visibility (Visible -> Collapsed) guarantees XAML marks the visual tree
+            // dirty and commits SetElementChildVisual(hostUi, nullptr) to DWM immediately.
+            HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Collapsed);
+            HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
             FlushHostVisualTree(entry.hostUi.Get());
-            return !IsDeadObjectHr(hr);
+            return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
         }
 
         // For Blur / Acrylic / Opaque: keep expensive D2D effect brushes cached, but always bind a
@@ -953,6 +958,7 @@ private:
                 visual2->put_RelativeSizeAdjustment(relSize);
             }
 
+            entry.fillUi->put_Visibility(WUX::Visibility_Visible);
             HRESULT hr1 = entry.fillUi->put_Opacity(0.0);
             HRESULT hr2 = newSprite->put_Brush(targetBrush.Get());
             HRESULT hr3 = newVisual->put_IsVisible(TRUE);
