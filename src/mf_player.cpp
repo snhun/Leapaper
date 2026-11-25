@@ -218,6 +218,8 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path) {
     _lastBoundHandle = nullptr;
     _lastWidth = 0;
     _lastHeight = 0;
+    _lastVideoW = 0;
+    _lastVideoH = 0;
     _duration = 0.0;
     _engineEx->CancelTimelineMarkerTimer();
 
@@ -279,17 +281,47 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
 
     RECT rc{};
     GetClientRect(_hostHwnd, &rc);
-    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    const LONG dstW = rc.right - rc.left;
+    const LONG dstH = rc.bottom - rc.top;
+    if (dstW <= 0 || dstH <= 0) return;
+
+    DWORD vidW = 0, vidH = 0;
+    if (FAILED(_engineEx->GetNativeVideoSize(&vidW, &vidH))) {
+        vidW = 0;
+        vidH = 0;
+    }
 
     if (!forceUpdate && _lastBoundHandle != nullptr &&
-        rc.right == _lastWidth && rc.bottom == _lastHeight) {
+        dstW == _lastWidth && dstH == _lastHeight &&
+        vidW == _lastVideoW && vidH == _lastVideoH) {
         return;
     }
 
-    MFARGB border{ 0, 0, 0, 255 };
-    _engineEx->UpdateVideoStream(nullptr, &rc, &border);
-    _lastWidth = rc.right;
-    _lastHeight = rc.bottom;
+    // Center-crop ("cover") normalized source rect so any video aspect ratio fills the
+    // monitor edge-to-edge without black pillarbox/letterbox bars or distortion.
+    MFVideoNormalizedRect srcRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    if (vidW > 0 && vidH > 0) {
+        const double videoAspect = static_cast<double>(vidW) / static_cast<double>(vidH);
+        const double screenAspect = static_cast<double>(dstW) / static_cast<double>(dstH);
+        if (videoAspect > screenAspect * 1.001) {
+            const float keepW = static_cast<float>(screenAspect / videoAspect);
+            const float margin = (1.0f - keepW) * 0.5f;
+            srcRect.left = margin;
+            srcRect.right = 1.0f - margin;
+        } else if (screenAspect > videoAspect * 1.001) {
+            const float keepH = static_cast<float>(videoAspect / screenAspect);
+            const float margin = (1.0f - keepH) * 0.5f;
+            srcRect.top = margin;
+            srcRect.bottom = 1.0f - margin;
+        }
+    }
+
+    MFARGB border{ 0, 0, 0, 0 };
+    _engineEx->UpdateVideoStream(&srcRect, &rc, &border);
+    _lastWidth = dstW;
+    _lastHeight = dstH;
+    _lastVideoW = vidW;
+    _lastVideoH = vidH;
 
     HANDLE hSwapchain = nullptr;
     if (SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&hSwapchain)) &&
@@ -370,6 +402,8 @@ void MediaFoundationPlayer::Shutdown() {
     _lastBoundHandle = nullptr;
     _lastWidth = 0;
     _lastHeight = 0;
+    _lastVideoW = 0;
+    _lastVideoH = 0;
     _initialized = false;
 }
 

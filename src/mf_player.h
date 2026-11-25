@@ -53,6 +53,8 @@ private:
     HANDLE _lastBoundHandle = nullptr;
     LONG _lastWidth = 0;
     LONG _lastHeight = 0;
+    DWORD _lastVideoW = 0;
+    DWORD _lastVideoH = 0;
 
     Microsoft::WRL::ComPtr<ID3D11Device> _d3dDevice;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> _dxgiManager;
