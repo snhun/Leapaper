@@ -1,0 +1,67 @@
+#pragma once
+#include <windows.h>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <mfapi.h>
+#include <mfmediaengine.h>
+#include <wrl/client.h>
+#include <atomic>
+#include <string>
+
+namespace leapaper {
+
+static constexpr UINT WM_MF_BIND_SURFACE = WM_APP + 10;
+static constexpr UINT WM_MF_META_READY   = WM_APP + 11;
+static constexpr UINT WM_MF_ENDED        = WM_APP + 12;
+static constexpr UINT WM_MF_LOOP_SEEK    = WM_APP + 13;
+static constexpr UINT WM_MF_SEEKED       = WM_APP + 14;
+
+class DCompEngineNotify;
+
+class MediaFoundationPlayer {
+public:
+    MediaFoundationPlayer();
+    ~MediaFoundationPlayer();
+
+    bool Initialize(HWND hostHwnd, bool muted, int volume);
+    bool LoadFile(const std::wstring& path);
+    void OnMetadataReady();
+    void OnPlaybackEnded();
+    void OnLoopMarker();
+    void OnSeekCompleted();
+    void BindDirectCompositionSurface(bool forceUpdate = false);
+    void CommitSurface();
+    void SetPaused(bool paused);
+    void SetMuted(bool muted);
+    void SetVolume(int volume);
+    void OnResize();
+    void TrimGpuMemory();
+    void Shutdown();
+
+private:
+    bool RecoverIfDeviceLost();
+    void ArmPreEosLoopMarker();
+
+    HWND _hostHwnd = nullptr;
+    bool _initialized = false;
+    std::atomic<bool> _paused{ false };
+    bool _muted = true;
+    int _volume = 35;
+    std::atomic<bool> _hasVideo{ false };
+    std::wstring _currentPath;
+    double _duration = 0.0;
+    HANDLE _lastBoundHandle = nullptr;
+    LONG _lastWidth = 0;
+    LONG _lastHeight = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11Device> _d3dDevice;
+    Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> _dxgiManager;
+    Microsoft::WRL::ComPtr<IDCompositionDevice> _dcompDevice;
+    Microsoft::WRL::ComPtr<IDCompositionTarget> _dcompTarget;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> _dcompVisual;
+    Microsoft::WRL::ComPtr<IUnknown> _dcompSurface;
+    Microsoft::WRL::ComPtr<DCompEngineNotify> _notify;
+    Microsoft::WRL::ComPtr<IMFMediaEngineEx> _engineEx;
+};
+
+} // namespace leapaper

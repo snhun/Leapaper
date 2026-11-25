@@ -1,0 +1,183 @@
+#pragma once
+#include <windows.h>
+#include <atomic>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct IAppVisibility;
+
+namespace leapaper {
+
+enum class TaskbarStyle : int {
+    Normal = 0,
+    Clear = 1,
+    Blur = 2,
+    Acrylic = 3,
+    Opaque = 4
+};
+
+struct TaskbarConfig {
+    bool enabled = true;
+    TaskbarStyle desktopStyle = TaskbarStyle::Blur;
+    bool dynamicMaximized = false;
+    TaskbarStyle maximizedStyle = TaskbarStyle::Acrylic;
+    bool dynamicStart = false;
+    TaskbarStyle startStyle = TaskbarStyle::Acrylic;
+    bool hideTaskbarLine = true;
+};
+
+class TaskbarManager {
+public:
+    TaskbarManager() = default;
+    ~TaskbarManager();
+
+    TaskbarManager(const TaskbarManager&) = delete;
+    TaskbarManager& operator=(const TaskbarManager&) = delete;
+
+    bool Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, const TaskbarConfig& config);
+    void Shutdown();
+
+    void ApplyConfig(const TaskbarConfig& config);
+    void OnTaskbarCreated();
+    void OnDisplayChange();
+    void OnSettingChange(UINT uiAction, LPARAM lParam);
+    void OnSessionLockChanged(bool locked);
+    void OnStartMenuVisibilityChanged(bool visible);
+    void TickKeepAlive();
+    bool NeedsKeepAliveTimer() const;
+    UINT KeepAliveIntervalMs() const;
+
+private:
+    enum class TaskbarType {
+        Unknown,
+        Classic,
+        Mixed,
+        XAML
+    };
+
+    struct TaskbarInfo {
+        HWND taskbarWindow = nullptr;
+        HWND workerWWindow = nullptr;
+        HWND innerXamlContent = nullptr;
+        HWND peekWindow = nullptr;
+    };
+
+    struct MonitorInfo {
+        TaskbarInfo taskbar;
+        std::unordered_set<HWND> maximizedWindows;
+    };
+
+    struct Appearance {
+        TaskbarStyle style = TaskbarStyle::Normal;
+        bool showLine = true;
+    };
+
+    enum ACCENT_STATE : int {
+        ACCENT_DISABLED = 0,
+        ACCENT_ENABLE_GRADIENT = 1,
+        ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
+        ACCENT_ENABLE_BLURBEHIND = 3,
+        ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
+        ACCENT_ENABLE_HOSTBACKDROP = 5,
+        ACCENT_INVALID_STATE = 6
+    };
+
+    struct ACCENT_POLICY {
+        ACCENT_STATE AccentState;
+        UINT AccentFlags;
+        DWORD GradientColor; // 0xAABBGGRR
+        LONG AnimationId;
+    };
+
+    struct WINDOWCOMPOSITIONATTRIBDATA {
+        DWORD Attrib; // WCA_ACCENT_POLICY = 19
+        PVOID pvData;
+        SIZE_T cbData;
+    };
+
+    using PFN_SetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, const WINDOWCOMPOSITIONATTRIBDATA*);
+
+    class StartVisibilitySink;
+
+    void ResetState();
+    void ReturnToStock();
+    void RefreshAllAttributes(bool force = false);
+    void RefreshAttribute(HMONITOR mon, MonitorInfo& info, bool force);
+    Appearance ResolveAppearance(HMONITOR mon, const MonitorInfo& info) const;
+    void ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& app, bool force);
+    void ApplyTaskbarLineVisibility(const TaskbarInfo& info, bool show);
+    void ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show);
+
+    // Windows 11 XAML TAP IPC & async attachment
+    bool InitTapIpc();
+    void ShutdownTapIpc();
+    bool EnsureXamlTapAttached(DWORD explorerPid);
+    void RunTapAttachWorker(DWORD explorerPid);
+    void PushTapState(const Appearance& app, bool restoreAll);
+    static DWORD WINAPI TapAttachThreadProc(LPVOID param);
+
+    void InsertTaskbar(HMONITOR mon, HWND hwnd);
+    void InsertWindow(HWND hwnd, bool refresh);
+    void RemoveWindowFromAll(HWND hwnd, bool refresh);
+    void ScanMaximizedWindows();
+    bool IsTrackedMaximized(HWND hwnd) const;
+    bool IsTrackedUserWindow(HWND hwnd) const;
+    HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
+    TaskbarType DetectTaskbarType(HWND taskbarHwnd) const;
+    HMONITOR QueryStartMenuMonitor() const;
+
+    void SyncDynamicSubscriptions();
+    void InstallHooks(bool needMaximized, bool needForeground);
+    void UninstallHooks();
+    bool IsStartMenuWindow(HWND hwnd);
+    void InitAppVisibility();
+    void ShutdownAppVisibility();
+
+    static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD threadId, DWORD eventTime);
+
+    static inline TaskbarManager* s_instance = nullptr;
+
+    PFN_SetWindowCompositionAttribute _setWCA = nullptr;
+    HWND _ownerHwnd = nullptr;
+    HWND _ignoreWallpaperHwnd = nullptr;
+    UINT _startVisibilityMsg = 0;
+    TaskbarConfig _config{};
+
+    bool _initialized = false;
+    bool _sessionLocked = false;
+    bool _peekActive = false;
+    bool _startMenuOpen = false;
+    bool _resetting = false;
+    bool _isWindows11 = false;
+    std::atomic<bool> _xamlTapActive{ false };
+    std::atomic<bool> _tapAttachInProgress{ false };
+    std::atomic<bool> _tapShuttingDown{ false };
+    std::atomic<bool> _needsDwmRefresh{ false };
+    std::atomic<DWORD> _tapExplorerPid{ 0 };
+    std::atomic<uint32_t> _tapGeneration{ 0 };
+    ULONGLONG _lastTapRetryTick = 0;
+    TaskbarType _taskbarType = TaskbarType::Unknown;
+
+    HANDLE _tapMap = nullptr;
+    void* _tapView = nullptr;
+    HANDLE _tapUpdateEvt = nullptr;
+    HANDLE _tapReadyEvt = nullptr;
+    HANDLE _tapAttachThread = nullptr;
+
+    HMONITOR _startMonitor = nullptr;
+    DWORD _startMenuPid = 0;
+    bool _hooksHaveMax = false;
+    bool _hooksHaveFg = false;
+
+    std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
+    std::unordered_set<HWND> _normalTaskbars;
+    std::unordered_map<HWND, ACCENT_STATE> _lastAccentState;
+
+    std::vector<HWINEVENTHOOK> _hooks;
+    IAppVisibility* _appVisibility = nullptr;
+    DWORD _appVisibilityCookie = 0;
+};
+
+} // namespace leapaper

@@ -1,0 +1,5 @@
+LIBRARY LeapaperTaskbarTAP
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
+    LeapaperTapHookProc

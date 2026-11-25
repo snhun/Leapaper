@@ -1,0 +1,121 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+      publish_release:
+        description: 'Publish GitHub Release & Tag after build'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Portable (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rid: win-x64
+          - arch: ARM64
+            rid: win-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Configure CMake (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.version }}".TrimStart('v', 'V').TrimStart('v', 'V')
+          cmake -S . -B build-${{ matrix.arch }} -A ${{ matrix.arch }} -DLEAPAPER_VERSION="$ver"
+
+      - name: Build Release (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          cmake --build build-${{ matrix.arch }} --config Release --parallel
+
+      - name: Package green portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.version }}".TrimStart('v', 'V')
+          $folder = "Leapaper-$ver-${{ matrix.rid }}-portable"
+          $stage = "artifacts/stage/$folder"
+          New-Item -ItemType Directory -Force -Path "$stage/data/config", "$stage/data/wallpapers", "$stage/data/logs" | Out-Null
+          Copy-Item "build-${{ matrix.arch }}/Release/Leapaper.exe" "$stage/Leapaper.exe" -Force
+          Copy-Item "build-${{ matrix.arch }}/Release/LeapaperTaskbarTAP.dll" "$stage/LeapaperTaskbarTAP.dll" -Force
+          New-Item -ItemType File -Force -Path "$stage/portable.flag" | Out-Null
+
+          $exeKb = [Math]::Round((Get-Item "$stage/Leapaper.exe").Length / 1KB, 1)
+          $dllKb = [Math]::Round((Get-Item "$stage/LeapaperTaskbarTAP.dll").Length / 1KB, 1)
+          Write-Host "Leapaper.exe size: $exeKb KB | LeapaperTaskbarTAP.dll size: $dllKb KB"
+
+          New-Item -ItemType Directory -Force -Path "artifacts/dist" | Out-Null
+          $zipPath = Join-Path (Resolve-Path "artifacts/dist") "$folder.zip"
+          Push-Location "artifacts/stage"
+          & 7z a -tzip -mx=9 $zipPath $folder | Out-Null
+          Pop-Location
+          if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          $zipKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
+          Write-Host "Portable ZIP size: $zipKb KB"
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: portable-${{ matrix.rid }}
+          path: artifacts/dist/*.zip
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: ${{ inputs.publish_release }}
+    needs: [ build ]
+    runs-on: windows-latest
+    steps:
+      - name: Download portable artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          pattern: portable-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem -Path release-assets -Filter "*.zip" -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $lines | Out-File -FilePath release-assets/SHA256SUMS.txt -Encoding utf8NoBOM
+          Get-Content release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ inputs.version }}
+          name: 跃然壁纸 (Leapaper) v${{ inputs.version }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: false
+          body: |
+            - 纯 C++20 / Win32 + Windows Media Foundation + DirectComposition 零拷贝硬件直出，绿色免安装（无需 .NET 或第三方运行库）。
+            - 系统流畅度优先：低 GPU 优先级直连主屏显卡，自动暂停系统壁纸幻灯片防止切图闪烁（退出或关机自动恢复），支持片尾预跳转无缝循环与 D3D11 设备丢失自恢复。
+            - 双管线任务栏透明引擎：Windows 11 22H2+ 通过 `LeapaperTaskbarTAP.dll` 持久复用合成画刷（系统默认 / 完全透明 / 模糊 / 亚克力 / 不透明与隐藏顶部分割线），空闲零唤醒且退出自动还原；Windows 10 自动回退 `SetWindowCompositionAttribute`。
+            - 支持按需开启事件驱动最大化样式与开始菜单样式、全屏/最大化/电池/锁屏自动暂停及显存裁剪。
+            - 便携包校验值见 `SHA256SUMS.txt`。
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

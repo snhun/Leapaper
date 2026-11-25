@@ -1,0 +1,680 @@
+#include "app_controller.h"
+#include "desktop_host.h"
+#include "localization.h"
+#include "mf_player.h"
+#include "resource.h"
+#include "settings_store.h"
+#include "settings_window.h"
+#include "taskbar_manager.h"
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <wtsapi32.h>
+#include <mfapi.h>
+#include <algorithm>
+#include <memory>
+
+namespace fs = std::filesystem;
+
+namespace leapaper {
+
+static constexpr UINT WM_TRAYICON = WM_APP + 1;
+static constexpr UINT WM_WAKE_SETTINGS = WM_APP + 2;
+static constexpr UINT WM_START_VISIBILITY = WM_APP + 3;
+static constexpr UINT_PTR TIMER_WATCHDOG = 1;
+static constexpr UINT_PTR TIMER_EVAL_DEBOUNCE = 2;
+static constexpr UINT_PTR TIMER_IDLE_TRIM = 3;
+static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
+static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
+
+enum TrayMenuId : UINT {
+    IDM_OPEN_SETTINGS = 2001,
+    IDM_PAUSE,
+    IDM_MUTE,
+    IDM_TB_OFF,
+    IDM_TB_CLEAR,
+    IDM_TB_ACRYLIC,
+    IDM_TB_BLUR,
+    IDM_TB_OPAQUE,
+    IDM_AUTOSTART,
+    IDM_EXIT
+};
+
+// Opt out of Windows 11 background EcoQoS & timer-resolution throttling while playing
+// so Media Foundation loop markers fire with <1ms precision even when focus is in other windows.
+static void ApplyBackgroundPowerThrottling(bool enableEcoMode) {
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    pts.StateMask = enableEcoMode
+        ? (PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+        : 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+}
+
+static bool ReadPersonalizeDword(const wchar_t* valueName, DWORD& outVal) {
+    DWORD sz = sizeof(outVal);
+    return RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        valueName,
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &outVal,
+        &sz) == ERROR_SUCCESS;
+}
+
+static bool WritePersonalizeTheme(DWORD systemUsesLight, DWORD appsUseLight) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            0,
+            KEY_SET_VALUE,
+            &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    RegSetValueExW(hKey, L"SystemUsesLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&systemUsesLight), sizeof(DWORD));
+    RegSetValueExW(hKey, L"AppsUseLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&appsUseLight), sizeof(DWORD));
+    RegCloseKey(hKey);
+
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"),
+        SMTO_ABORTIFHUNG,
+        300,
+        &res);
+    return true;
+}
+
+static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
+    TaskbarConfig cfg{};
+    cfg.enabled = s.taskbarEnabled;
+    cfg.desktopStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarDesktopStyle, 0, 4));
+    cfg.dynamicMaximized = s.taskbarDynamicMaximized;
+    cfg.maximizedStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarMaximizedStyle, 0, 4));
+    cfg.dynamicStart = s.taskbarDynamicStart;
+    cfg.startStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarStartStyle, 0, 4));
+    cfg.hideTaskbarLine = s.taskbarHideLine;
+    return cfg;
+}
+
+class LeapaperApp final : public IAppController {
+public:
+    explicit LeapaperApp(HINSTANCE hInst) : _hInst(hInst) {}
+
+    bool Initialize() {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        ApplyBackgroundPowerThrottling(false);
+        ApplyCustomTaskbarIconTheme();
+        _settings = LoadSettings();
+        SyncAutoStartRegistry(_settings.autoStart);
+
+        _iconActive = LoadIconW(_hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+        _iconPaused = LoadIconW(_hInst, MAKEINTRESOURCEW(IDI_PAUSED_ICON));
+        _wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = HostWndProc;
+        wc.hInstance = _hInst;
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = L"LeapaperDesktopHostClass";
+        RegisterClassExW(&wc);
+
+        _hostHwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            L"LeapaperDesktopHostClass",
+            L"LeapaperHost",
+            WS_POPUP,
+            0, 0, GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            nullptr, nullptr, _hInst, this);
+        if (!_hostHwnd) return false;
+
+        WNDCLASSEXW twc{};
+        twc.cbSize = sizeof(twc);
+        twc.lpfnWndProc = TrayWndProc;
+        twc.hInstance = _hInst;
+        twc.lpszClassName = L"LeapaperTrayOwnerClass";
+        RegisterClassExW(&twc);
+
+        _trayHwnd = CreateWindowExW(0, L"LeapaperTrayOwnerClass", L"LeapaperTray", 0, 0, 0, 0, 0, nullptr, nullptr, _hInst, this);
+        if (!_trayHwnd) return false;
+
+        WTSRegisterSessionNotification(_trayHwnd, NOTIFY_FOR_THIS_SESSION);
+
+        _nid.cbSize = sizeof(_nid);
+        _nid.hWnd = _trayHwnd;
+        _nid.uID = 1;
+        _nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        _nid.uCallbackMessage = WM_TRAYICON;
+        _nid.hIcon = _iconActive;
+        wcsncpy_s(_nid.szTip, Tr("AppName", _settings.language), _TRUNCATE);
+        Shell_NotifyIconW(NIM_ADD, &_nid);
+
+        _settingsWnd = std::make_unique<SettingsWindow>(_hInst, this);
+
+        _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
+        auto active = ResolvePortablePath(_settings.activeWallpaper);
+        if (!active.empty() && fs::exists(active)) {
+            EnsureHostAttached();
+            _player.LoadFile(active.wstring());
+        } else {
+            _settingsWnd->ShowOrActivate();
+        }
+
+        _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, BuildTaskbarConfig(_settings));
+        SyncTaskbarKeepAliveTimer();
+
+        g_instance = this;
+        SyncAutoPauseHooks();
+        _lastAutoPauseMask = CurrentAutoPauseMask();
+        SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
+
+        EvaluateAutoPause();
+        TrimWorkingSet();
+        return true;
+    }
+
+    AppSettings& Settings() override { return _settings; }
+    bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked; }
+    bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
+
+    void ApplyWallpaper(const fs::path& fullPath) override {
+        if (!fs::exists(fullPath)) return;
+        _settings.activeWallpaper = ToPortablePath(fullPath);
+        SaveSettings(_settings);
+        EnsureHostAttached();
+        _player.LoadFile(fullPath.wstring());
+        _manualPaused = false;
+        ApplyPauseState(false);
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
+        TrimWorkingSet();
+    }
+
+    void ToggleManualPause() override {
+        _manualPaused = !_manualPaused;
+        ApplyPauseState(false);
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+    }
+
+    void SetAutoStart(bool enabled) override {
+        _settings.autoStart = enabled;
+        SaveSettings(_settings);
+        SyncAutoStartRegistry(enabled);
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(false);
+    }
+
+    void SetVolumeLive(int volume, bool persist) override {
+        _settings.volume = volume;
+        _player.SetVolume(volume);
+        if (persist) SaveSettings(_settings);
+    }
+
+    void ApplySettingsChanged(bool languageChanged) override {
+        _taskbar.ApplyConfig(BuildTaskbarConfig(_settings));
+        SyncTaskbarKeepAliveTimer();
+        _player.SetMuted(_settings.mute);
+        _player.SetVolume(_settings.volume);
+        SaveSettings(_settings);
+        SyncAutoPauseHooks();
+        const uint8_t mask = CurrentAutoPauseMask();
+        if (mask != _lastAutoPauseMask) {
+            _lastAutoPauseMask = mask;
+            EvaluateAutoPause();
+        }
+        if (languageChanged) {
+            UpdateTrayIconAndTip();
+            if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(false);
+        }
+    }
+
+    void Shutdown() {
+        g_instance = nullptr;
+        if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
+        if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
+        if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
+        if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+        _taskbar.Shutdown();
+        RestoreCustomTaskbarIconTheme();
+        if (_trayHwnd) {
+            KillTimer(_trayHwnd, TIMER_WATCHDOG);
+            KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
+            KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            KillTimer(_trayHwnd, TIMER_RESUME_POLL);
+            KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
+            WTSUnRegisterSessionNotification(_trayHwnd);
+            Shell_NotifyIconW(NIM_DELETE, &_nid);
+        }
+        _settingsWnd.reset();
+        _player.Shutdown();
+        if (_hostHwnd) { DestroyWindow(_hostHwnd); _hostHwnd = nullptr; }
+        RestoreSystemSlideshow();
+        if (_trayHwnd) { DestroyWindow(_trayHwnd); _trayHwnd = nullptr; }
+    }
+
+private:
+    void ApplyCustomTaskbarIconTheme() {
+        DWORD sysLight = 0, appsLight = 1;
+        const bool hasSys  = ReadPersonalizeDword(L"SystemUsesLightTheme", sysLight);
+        const bool hasApps = ReadPersonalizeDword(L"AppsUseLightTheme", appsLight);
+        if (hasSys && hasApps && sysLight == 0 && appsLight == 1) {
+            return;
+        }
+        _origSystemLight = hasSys ? sysLight : 1;
+        _origAppsLight = hasApps ? appsLight : 1;
+        _savedThemeValid = WritePersonalizeTheme(0, 1);
+    }
+
+    void RestoreCustomTaskbarIconTheme() {
+        if (!_savedThemeValid) return;
+        _savedThemeValid = false;
+        WritePersonalizeTheme(_origSystemLight, _origAppsLight);
+    }
+
+    uint8_t CurrentAutoPauseMask() const {
+        return static_cast<uint8_t>(
+            (_settings.pauseOnFullscreen ? 1u : 0u) |
+            (_settings.pauseOnMaximized ? 2u : 0u) |
+            (_settings.pauseOnBattery ? 4u : 0u));
+    }
+
+    void SyncAutoPauseHooks() {
+        const bool needHooks = _settings.pauseOnFullscreen || _settings.pauseOnMaximized;
+        if (needHooks) {
+            if (!_fgHook) _fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+            if (!_minHook) _minHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+            if (!_locHook) _locHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, LocationHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        } else {
+            if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
+            if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
+            if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
+        }
+    }
+
+    void InstallProgmanReorderHook() {
+        if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+        HWND progman = GetCachedProgman();
+        if (!progman) return;
+        DWORD pid = 0;
+        DWORD tid = GetWindowThreadProcessId(progman, &pid);
+        if (pid && tid) {
+            _progmanHook = SetWinEventHook(
+                EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr,
+                ProgmanReorderHookProc, pid, tid, WINEVENT_OUTOFCONTEXT);
+        }
+    }
+
+    void SyncTaskbarKeepAliveTimer() {
+        if (!_trayHwnd) return;
+        if (_taskbar.NeedsKeepAliveTimer()) {
+            UINT nextMs = _taskbar.KeepAliveIntervalMs();
+            if (_currentKeepAliveMs != nextMs) {
+                SetTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE, nextMs, nullptr);
+                _currentKeepAliveMs = nextMs;
+            }
+        } else if (_currentKeepAliveMs != 0) {
+            KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
+            _currentKeepAliveMs = 0;
+        }
+    }
+
+    void SetQuickTaskbarMode(bool enabled, int style) {
+        _settings.taskbarEnabled = enabled;
+        if (enabled) _settings.taskbarDesktopStyle = style;
+        ApplySettingsChanged(false);
+        if (_settingsWnd && _settingsWnd->IsOpen()) {
+            _settingsWnd->SyncFromController(false);
+        }
+    }
+
+    void EnsureHostAttached(bool forceReattach = false) {
+        if (!forceReattach && _hostAttached && IsWindowVisible(_hostHwnd)) return;
+        ShowWindow(_hostHwnd, SW_SHOWNOACTIVATE);
+        _hostAttached = AttachWindowToDesktop(_hostHwnd);
+        SuspendSystemSlideshowIfActive();
+        EnsureDesktopZOrder(_hostHwnd);
+        InstallProgmanReorderHook();
+        _player.OnResize();
+    }
+
+    void UpdateTrayIconAndTip() {
+        wcsncpy_s(_nid.szTip, Tr("AppName", _settings.language), _TRUNCATE);
+        _nid.hIcon = IsEffectivelyPaused() ? _iconPaused : _iconActive;
+        Shell_NotifyIconW(NIM_MODIFY, &_nid);
+    }
+
+    void ApplyPauseState(bool immediateTrim) {
+        bool paused = IsEffectivelyPaused();
+        // Keep EcoQoS off even when paused: IMFMediaEngine::Pause() already drops GPU/CPU to 0%,
+        // while EcoQoS throttles WinEvent/StartMenu/Taskbar switching latency by ~0.5-1s.
+        ApplyBackgroundPowerThrottling(false);
+        if (!paused && HasActiveWallpaper()) {
+            EnsureHostAttached(false);
+            EnsureDesktopZOrder(_hostHwnd);
+        }
+        _player.SetPaused(paused);
+        if (paused) {
+            if (immediateTrim) {
+                KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+                _player.TrimGpuMemory();
+                TrimWorkingSet();
+            } else {
+                SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 30000, nullptr);
+            }
+            KillTimer(_trayHwnd, TIMER_WATCHDOG);
+            if (_autoPaused && !_manualPaused && !_sessionLocked) {
+                SetTimer(_trayHwnd, TIMER_RESUME_POLL, 1000, nullptr);
+            } else {
+                KillTimer(_trayHwnd, TIMER_RESUME_POLL);
+            }
+        } else {
+            KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            KillTimer(_trayHwnd, TIMER_RESUME_POLL);
+            SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
+        }
+        UpdateTrayIconAndTip();
+    }
+
+    void ScheduleDebouncedEval() {
+        if (_trayHwnd && !_sessionLocked && !_evalPending) {
+            _evalPending = true;
+            SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, 150, nullptr);
+        }
+    }
+
+    void EvaluateAutoPause() {
+        if (_sessionLocked) return;
+        HWND settingsHwnd = _settingsWnd ? _settingsWnd->Handle() : nullptr;
+        bool shouldPause =
+            (_settings.pauseOnBattery && IsOnBatteryPower()) ||
+            (_settings.pauseOnFullscreen && IsFullscreenAppRunning(_hostHwnd, settingsHwnd)) ||
+            (_settings.pauseOnMaximized && IsMaximizedWindowCoveringDesktop(_hostHwnd, settingsHwnd));
+        if (shouldPause != _autoPaused) {
+            _autoPaused = shouldPause;
+            ApplyPauseState(false);
+            if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+        }
+    }
+
+    void ShowTrayContextMenu() {
+        const auto& lang = _settings.language;
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, Tr("TrayOpenSettings", lang));
+        SetMenuDefaultItem(menu, IDM_OPEN_SETTINGS, FALSE);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, IDM_PAUSE, Tr(_manualPaused ? "TrayResume" : "TrayPause", lang));
+        AppendMenuW(menu, MF_STRING, IDM_MUTE, Tr(_settings.mute ? "TrayUnmute" : "TrayMute", lang));
+
+        HMENU tbMenu = CreatePopupMenu();
+        const bool tbOn = _settings.taskbarEnabled;
+        const int tbStyle = _settings.taskbarDesktopStyle;
+        AppendMenuW(tbMenu, MF_STRING | (!tbOn ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OFF, Tr("TrayTbOff", lang));
+        AppendMenuW(tbMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 1 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_CLEAR, Tr("TrayTbClear", lang));
+        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 3 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_ACRYLIC, Tr("TrayTbAcrylic", lang));
+        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 2 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_BLUR, Tr("TrayTbBlur", lang));
+        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 4 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OPAQUE, Tr("TrayTbOpaque", lang));
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tbMenu), Tr("TrayTaskbarMenu", lang));
+
+        AppendMenuW(menu, MF_STRING | (_settings.autoStart ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, Tr("TrayAutoStart", lang));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr("TrayExit", lang));
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(_trayHwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, _trayHwnd, nullptr);
+        PostMessageW(_trayHwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+
+    static void CALLBACK WinEventHookProc(HWINEVENTHOOK, DWORD, HWND, LONG idObject, LONG idChild, DWORD, DWORD) {
+        if (g_instance && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
+            g_instance->ScheduleDebouncedEval();
+        }
+    }
+
+    static void CALLBACK ProgmanReorderHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
+        if (!g_instance || g_instance->IsEffectivelyPaused()) return;
+        HWND progman = GetCachedProgman();
+        if (progman && (hwnd == progman || GetParent(hwnd) == progman) && IsWindowVisible(g_instance->_hostHwnd)) {
+            if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
+        }
+    }
+
+    static void CALLBACK LocationHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
+        if (g_instance && idObject == OBJID_WINDOW && idChild == CHILDID_SELF && hwnd) {
+            if (!g_instance->_settings.pauseOnFullscreen && !g_instance->_settings.pauseOnMaximized) return;
+            HWND fg = GetForegroundWindow();
+            if (fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) {
+                g_instance->ScheduleDebouncedEval();
+            }
+        }
+    }
+
+    static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_PAINT) {
+            ValidateRect(hwnd, nullptr);
+            return 0;
+        }
+        if (g_instance) {
+            switch (msg) {
+            case WM_MF_META_READY:
+                g_instance->_player.OnMetadataReady();
+                return 0;
+            case WM_MF_BIND_SURFACE:
+                g_instance->_player.BindDirectCompositionSurface(wParam != 0);
+                return 0;
+            case WM_MF_LOOP_SEEK:
+                g_instance->_player.OnLoopMarker();
+                return 0;
+            case WM_MF_SEEKED:
+                g_instance->_player.OnSeekCompleted();
+                return 0;
+            case WM_MF_ENDED:
+                g_instance->_player.OnPlaybackEnded();
+                return 0;
+            case WM_DISPLAYCHANGE:
+                if (IsWindowVisible(hwnd)) {
+                    g_instance->EnsureHostAttached(true);
+                    g_instance->_player.BindDirectCompositionSurface(true);
+                }
+                g_instance->_taskbar.OnDisplayChange();
+                g_instance->SyncTaskbarKeepAliveTimer();
+                break;
+            case WM_SIZE:
+                if (IsWindowVisible(hwnd)) {
+                    g_instance->_player.OnResize();
+                }
+                break;
+            default:
+                break;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (g_instance && g_instance->_wmTaskbarCreated && msg == g_instance->_wmTaskbarCreated) {
+            Shell_NotifyIconW(NIM_ADD, &g_instance->_nid);
+            if (IsWindowVisible(g_instance->_hostHwnd)) {
+                g_instance->EnsureHostAttached(true);
+                g_instance->_player.BindDirectCompositionSurface(true);
+            }
+            g_instance->_taskbar.OnTaskbarCreated();
+            g_instance->SyncTaskbarKeepAliveTimer();
+            return 0;
+        }
+        if (!g_instance) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        switch (msg) {
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wParam) g_instance->Shutdown();
+            return 0;
+        case WM_TRAYICON:
+            if (lParam == WM_RBUTTONUP) g_instance->ShowTrayContextMenu();
+            else if (lParam == WM_LBUTTONDBLCLK) g_instance->_settingsWnd->ShowOrActivate();
+            return 0;
+        case WM_WAKE_SETTINGS:
+            g_instance->_settingsWnd->ShowOrActivate();
+            return 0;
+        case WM_START_VISIBILITY:
+            g_instance->_taskbar.OnStartMenuVisibilityChanged(wParam != 0);
+            return 0;
+        case WM_SETTINGCHANGE:
+            if (wParam == SPI_SETDESKWALLPAPER && !g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
+                if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
+            }
+            g_instance->_taskbar.OnSettingChange(static_cast<UINT>(wParam), lParam);
+            return 0;
+        case WM_DISPLAYCHANGE:
+            g_instance->_taskbar.OnDisplayChange();
+            g_instance->SyncTaskbarKeepAliveTimer();
+            return 0;
+        case WM_TIMER:
+            if (wParam == TIMER_EVAL_DEBOUNCE) {
+                KillTimer(hwnd, TIMER_EVAL_DEBOUNCE);
+                g_instance->_evalPending = false;
+                g_instance->EvaluateAutoPause();
+            } else if (wParam == TIMER_RESUME_POLL) {
+                g_instance->EvaluateAutoPause();
+            } else if (wParam == TIMER_IDLE_TRIM) {
+                KillTimer(hwnd, TIMER_IDLE_TRIM);
+                if (g_instance->IsEffectivelyPaused()) {
+                    g_instance->_player.TrimGpuMemory();
+                    TrimWorkingSet();
+                }
+            } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
+                g_instance->_taskbar.TickKeepAlive();
+                g_instance->SyncTaskbarKeepAliveTimer();
+            } else if (wParam == TIMER_WATCHDOG) {
+                if (!g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
+                    if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
+                }
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMPOWERSTATUSCHANGE) g_instance->EvaluateAutoPause();
+            return 0;
+        case WM_WTSSESSION_CHANGE:
+            if (wParam == WTS_SESSION_LOCK || wParam == WTS_REMOTE_DISCONNECT) {
+                g_instance->_sessionLocked = true;
+                KillTimer(hwnd, TIMER_WATCHDOG);
+                KillTimer(hwnd, TIMER_EVAL_DEBOUNCE);
+                KillTimer(hwnd, TIMER_RESUME_POLL);
+                KillTimer(hwnd, TIMER_TASKBAR_KEEPALIVE);
+                g_instance->_currentKeepAliveMs = 0;
+                g_instance->_evalPending = false;
+                g_instance->_taskbar.OnSessionLockChanged(true);
+                g_instance->ApplyPauseState(true);
+            } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT) {
+                g_instance->_sessionLocked = false;
+                if (g_instance->HasActiveWallpaper()) {
+                    g_instance->EnsureHostAttached(true);
+                }
+                g_instance->_taskbar.OnSessionLockChanged(false);
+                g_instance->SyncTaskbarKeepAliveTimer();
+                g_instance->EvaluateAutoPause();
+                g_instance->ApplyPauseState(false);
+            }
+            return 0;
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+            case IDM_OPEN_SETTINGS: g_instance->_settingsWnd->ShowOrActivate(); break;
+            case IDM_PAUSE: g_instance->ToggleManualPause(); break;
+            case IDM_MUTE:
+                g_instance->_settings.mute = !g_instance->_settings.mute;
+                g_instance->ApplySettingsChanged(false);
+                if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
+                    g_instance->_settingsWnd->SyncFromController(false);
+                }
+                break;
+            case IDM_TB_OFF: g_instance->SetQuickTaskbarMode(false, 0); break;
+            case IDM_TB_CLEAR: g_instance->SetQuickTaskbarMode(true, 1); break;
+            case IDM_TB_BLUR: g_instance->SetQuickTaskbarMode(true, 2); break;
+            case IDM_TB_ACRYLIC: g_instance->SetQuickTaskbarMode(true, 3); break;
+            case IDM_TB_OPAQUE: g_instance->SetQuickTaskbarMode(true, 4); break;
+            case IDM_AUTOSTART:
+                g_instance->SetAutoStart(!g_instance->_settings.autoStart);
+                break;
+            case IDM_EXIT:
+                PostQuitMessage(0);
+                break;
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static inline LeapaperApp* g_instance = nullptr;
+    HINSTANCE _hInst;
+    HWND _hostHwnd = nullptr;
+    HWND _trayHwnd = nullptr;
+    UINT _wmTaskbarCreated = 0;
+    HICON _iconActive = nullptr;
+    HICON _iconPaused = nullptr;
+    NOTIFYICONDATAW _nid{};
+    HWINEVENTHOOK _fgHook = nullptr;
+    HWINEVENTHOOK _minHook = nullptr;
+    HWINEVENTHOOK _locHook = nullptr;
+    HWINEVENTHOOK _progmanHook = nullptr;
+    UINT _currentKeepAliveMs = 0;
+
+    AppSettings _settings;
+    MediaFoundationPlayer _player;
+    TaskbarManager _taskbar;
+    std::unique_ptr<SettingsWindow> _settingsWnd;
+    bool _hostAttached = false;
+    bool _manualPaused = false;
+    bool _autoPaused = false;
+    bool _sessionLocked = false;
+    bool _evalPending = false;
+    uint8_t _lastAutoPauseMask = 0;
+    bool _savedThemeValid = false;
+    DWORD _origSystemLight = 1;
+    DWORD _origAppsLight = 1;
+};
+
+} // namespace leapaper
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\Leapaper.Native.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = FindWindowW(L"LeapaperTrayOwnerClass", L"LeapaperTray")) {
+            PostMessageW(existing, leapaper::WM_WAKE_SETTINGS, 0, 0);
+        }
+        if (hMutex) CloseHandle(hMutex);
+        return 0;
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    MFStartup(MF_VERSION);
+
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    {
+        leapaper::LeapaperApp app(hInst);
+        if (app.Initialize()) {
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        app.Shutdown();
+    }
+
+    MFShutdown();
+    CoUninitialize();
+    if (hMutex) CloseHandle(hMutex);
+    return 0;
+}

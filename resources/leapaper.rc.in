@@ -1,0 +1,32 @@
+#include "resource.h"
+#include <winresrc.h>
+
+IDI_APP_ICON    ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/app.ico"
+IDI_PAUSED_ICON ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/tray-paused.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @LEAPAPER_VER_COMMA@
+ PRODUCTVERSION @LEAPAPER_VER_COMMA@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Leapaper Live Wallpaper"
+            VALUE "FileVersion", "@LEAPAPER_VER_4@"
+            VALUE "InternalName", "Leapaper"
+            VALUE "OriginalFilename", "Leapaper.exe"
+            VALUE "ProductName", "Leapaper"
+            VALUE "ProductVersion", "@LEAPAPER_VER_4@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

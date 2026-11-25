@@ -1,0 +1,177 @@
+#include "settings_store.h"
+#include <windows.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+
+namespace fs = std::filesystem;
+
+namespace leapaper {
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), len, nullptr, nullptr);
+    return s;
+}
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), len);
+    return w;
+}
+
+const fs::path& GetAppRoot() {
+    static const fs::path kRoot = []() {
+        wchar_t buf[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        return fs::path(buf).parent_path();
+    }();
+    return kRoot;
+}
+
+const fs::path& GetDataRoot() {
+    static const fs::path kData = []() {
+        auto dataDir = GetAppRoot() / L"data";
+        std::error_code ec;
+        fs::create_directories(dataDir / L"config", ec);
+        fs::create_directories(dataDir / L"wallpapers", ec);
+        fs::create_directories(dataDir / L"logs", ec);
+        return dataDir;
+    }();
+    return kData;
+}
+
+fs::path GetConfigFile() { return GetDataRoot() / L"config" / L"settings.ini"; }
+fs::path GetWallpapersDir() { return GetDataRoot() / L"wallpapers"; }
+fs::path GetLogsDir() { return GetDataRoot() / L"logs"; }
+
+std::wstring ToPortablePath(const fs::path& fullPath) {
+    std::error_code ec;
+    auto root = fs::weakly_canonical(GetAppRoot(), ec);
+    auto target = fs::weakly_canonical(fullPath, ec);
+    auto rel = fs::relative(target, root, ec);
+    if (!ec && !rel.empty() && rel.wstring().rfind(L"..", 0) != 0) {
+        auto s = rel.wstring();
+        std::replace(s.begin(), s.end(), L'\\', L'/');
+        return s;
+    }
+    return fullPath.wstring();
+}
+
+fs::path ResolvePortablePath(const std::wstring& storedPath) {
+    if (storedPath.empty()) return {};
+    fs::path p(storedPath);
+    return p.is_absolute() ? p : (GetAppRoot() / p);
+}
+
+std::vector<fs::path> ListLocalWallpapers() {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    auto dir = GetWallpapersDir();
+    if (!fs::exists(dir, ec)) return out;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        auto ext = entry.path().extension().wstring();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+        if (ext == L".mp4" || ext == L".mkv" || ext == L".webm" || ext == L".mov" || ext == L".wmv") {
+            out.push_back(entry.path());
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
+        std::error_code e1, e2;
+        return fs::last_write_time(a, e1) > fs::last_write_time(b, e2);
+    });
+    return out;
+}
+
+AppSettings LoadSettings() {
+    AppSettings s;
+    std::ifstream in(GetConfigFile(), std::ios::binary);
+    if (!in.is_open()) {
+        SaveSettings(s);
+        return s;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        if (k == "language") s.language = Utf8ToWide(v);
+        else if (k == "autoStart") s.autoStart = (v == "1" || v == "true");
+        else if (k == "mute") s.mute = (v == "1" || v == "true");
+        else if (k == "volume") s.volume = std::clamp(std::atoi(v.c_str()), 0, 100);
+        else if (k == "pauseOnFullscreen") s.pauseOnFullscreen = (v == "1" || v == "true");
+        else if (k == "pauseOnMaximized") s.pauseOnMaximized = (v == "1" || v == "true");
+        else if (k == "pauseOnBattery") s.pauseOnBattery = (v == "1" || v == "true");
+        else if (k == "activeWallpaper") s.activeWallpaper = Utf8ToWide(v);
+        else if (k == "taskbarEnabled") s.taskbarEnabled = (v == "1" || v == "true");
+        else if (k == "taskbarDesktopStyle") s.taskbarDesktopStyle = std::clamp(std::atoi(v.c_str()), 0, 4);
+        else if (k == "taskbarMaximizedStyle") s.taskbarMaximizedStyle = std::clamp(std::atoi(v.c_str()), 0, 4);
+        else if (k == "taskbarStartStyle") s.taskbarStartStyle = std::clamp(std::atoi(v.c_str()), 0, 4);
+        else if (k == "taskbarDynamicMaximized") s.taskbarDynamicMaximized = (v == "1" || v == "true");
+        else if (k == "taskbarDynamicStart") s.taskbarDynamicStart = (v == "1" || v == "true");
+        else if (k == "taskbarHideLine") s.taskbarHideLine = (v == "1" || v == "true");
+    }
+    return s;
+}
+
+void SaveSettings(const AppSettings& s) {
+    std::ofstream out(GetConfigFile(), std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    out << "language=" << WideToUtf8(s.language) << "\n";
+    out << "autoStart=" << (s.autoStart ? "1" : "0") << "\n";
+    out << "mute=" << (s.mute ? "1" : "0") << "\n";
+    out << "volume=" << s.volume << "\n";
+    out << "pauseOnFullscreen=" << (s.pauseOnFullscreen ? "1" : "0") << "\n";
+    out << "pauseOnMaximized=" << (s.pauseOnMaximized ? "1" : "0") << "\n";
+    out << "pauseOnBattery=" << (s.pauseOnBattery ? "1" : "0") << "\n";
+    out << "activeWallpaper=" << WideToUtf8(s.activeWallpaper) << "\n";
+    out << "taskbarEnabled=" << (s.taskbarEnabled ? "1" : "0") << "\n";
+    out << "taskbarDesktopStyle=" << s.taskbarDesktopStyle << "\n";
+    out << "taskbarMaximizedStyle=" << s.taskbarMaximizedStyle << "\n";
+    out << "taskbarStartStyle=" << s.taskbarStartStyle << "\n";
+    out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
+    out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
+    out << "taskbarHideLine=" << (s.taskbarHideLine ? "1" : "0") << "\n";
+}
+
+void SyncAutoStartRegistry(bool enabled) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        return;
+
+    if (enabled) {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring cmd = std::wstring(L"\"") + exePath + L"\"";
+        RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(hKey, L"Leapaper");
+    }
+    RegCloseKey(hKey);
+}
+
+void AppendLog(const std::wstring& msg) {
+    auto logPath = GetLogsDir() / L"leapaper.log";
+    std::error_code ec;
+    auto mode = std::ios::binary | std::ios::app;
+    if (fs::exists(logPath, ec) && fs::file_size(logPath, ec) > 262144) {
+        mode = std::ios::binary | std::ios::trunc;
+    }
+    std::ofstream out(logPath, mode);
+    if (!out.is_open()) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char ts[32];
+    std::snprintf(ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    out << ts << WideToUtf8(msg) << "\n";
+}
+
+} // namespace leapaper

@@ -1,0 +1,20 @@
+#pragma once
+#include "settings_store.h"
+#include <filesystem>
+
+namespace leapaper {
+
+class IAppController {
+public:
+    virtual ~IAppController() = default;
+    virtual AppSettings& Settings() = 0;
+    virtual bool IsEffectivelyPaused() const = 0;
+    virtual bool HasActiveWallpaper() const = 0;
+    virtual void ApplyWallpaper(const std::filesystem::path& fullPath) = 0;
+    virtual void ToggleManualPause() = 0;
+    virtual void SetAutoStart(bool enabled) = 0;
+    virtual void SetVolumeLive(int volume, bool persist) = 0;
+    virtual void ApplySettingsChanged(bool languageChanged = false) = 0;
+};
+
+} // namespace leapaper

@@ -1,0 +1,1104 @@
+#include "taskbar_tap_ipc.h"
+#include <windows.h>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
+#include <ocidl.h>
+#include <xamlom.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <d2d1_1.h>
+#include <d2d1effects.h>
+#include <windows.foundation.h>
+#include <windows.foundation.numerics.h>
+#include <windows.graphics.effects.h>
+#include <windows.graphics.effects.interop.h>
+#include <windows.ui.h>
+#include <windows.ui.composition.h>
+#include <windows.ui.xaml.h>
+#include <windows.ui.xaml.hosting.h>
+#include <windows.ui.xaml.media.h>
+#include <wrl/client.h>
+#include <atomic>
+#include <cstdio>
+#include <cwchar>
+#include <mutex>
+#include <unordered_map>
+#include <memory>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+namespace WUX  = ABI::Windows::UI::Xaml;
+namespace WUXH = ABI::Windows::UI::Xaml::Hosting;
+namespace WUXM = ABI::Windows::UI::Xaml::Media;
+namespace WUC  = ABI::Windows::UI::Composition;
+namespace WGE  = ABI::Windows::Graphics::Effects;
+namespace WF   = ABI::Windows::Foundation;
+namespace WFN  = ABI::Windows::Foundation::Numerics;
+
+namespace {
+
+HINSTANCE g_hInst = nullptr;
+std::atomic<LONG> g_moduleRefs{ 0 };
+std::atomic<bool> g_initStarted{ false };
+std::atomic<bool> g_siteReady{ false };
+
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd";
+constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
+constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
+
+using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
+    LPCWSTR endPointName,
+    DWORD pid,
+    LPCWSTR wszDllXamlDiagnostics,
+    LPCWSTR wszTAPDllName,
+    CLSID tapClsid,
+    LPCWSTR wszInitializationData);
+
+class HStringRef {
+public:
+    explicit HStringRef(const wchar_t* s) {
+        if (s) WindowsCreateString(s, static_cast<UINT32>(wcslen(s)), &_h);
+    }
+    ~HStringRef() {
+        if (_h) WindowsDeleteString(_h);
+    }
+    HSTRING Get() const { return _h; }
+private:
+    HSTRING _h = nullptr;
+};
+
+static bool IsSystemLightTheme() {
+    DWORD light = 0;
+    DWORD sz = sizeof(light);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"SystemUsesLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &light,
+            &sz) == ERROR_SUCCESS) {
+        return light != 0;
+    }
+    return false;
+}
+
+static ComPtr<WF::IPropertyValueStatics> GetPropertyValueStatics() {
+    HStringRef cls(RuntimeClass_Windows_Foundation_PropertyValue);
+    ComPtr<WF::IPropertyValueStatics> statics;
+    RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&statics));
+    return statics;
+}
+
+// Minimal Win2D-free Direct2D effect descriptor for Windows.UI.Composition
+class D2DEffectNode final
+    : public WGE::IGraphicsEffect
+    , public WGE::IGraphicsEffectSource
+    , public WGE::IGraphicsEffectD2D1Interop {
+public:
+    explicit D2DEffectNode(const GUID& effectId) : _effectId(effectId) {}
+
+    void AddProperty(ComPtr<WF::IPropertyValue> val) { _props.push_back(std::move(val)); }
+    void AddSource(ComPtr<WGE::IGraphicsEffectSource> src) { _sources.push_back(std::move(src)); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IInspectable || riid == __uuidof(WGE::IGraphicsEffect)) {
+            *ppv = static_cast<WGE::IGraphicsEffect*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(WGE::IGraphicsEffectSource)) {
+            *ppv = static_cast<WGE::IGraphicsEffectSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(WGE::IGraphicsEffectD2D1Interop)) {
+            *ppv = static_cast<WGE::IGraphicsEffectD2D1Interop*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++_refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --_refs;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetIids(ULONG* iidCount, IID** iids) override {
+        if (iidCount) *iidCount = 0;
+        if (iids) *iids = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* className) override {
+        if (className) *className = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* trustLevel) override {
+        if (trustLevel) *trustLevel = BaseTrust;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE get_Name(HSTRING* name) override {
+        if (!name) return E_POINTER;
+        *name = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_Name(HSTRING) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) override {
+        if (!id) return E_POINTER;
+        *id = _effectId;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
+        LPCWSTR, UINT*, WGE::GRAPHICS_EFFECT_PROPERTY_MAPPING*) override {
+        return E_INVALIDARG;
+    }
+    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = static_cast<UINT>(_props.size());
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetProperty(UINT index, WF::IPropertyValue** value) override {
+        if (!value) return E_POINTER;
+        if (index >= _props.size() || !_props[index]) {
+            *value = nullptr;
+            return E_BOUNDS;
+        }
+        *value = _props[index].Get();
+        (*value)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetSource(UINT index, WGE::IGraphicsEffectSource** source) override {
+        if (!source) return E_POINTER;
+        if (index >= _sources.size() || !_sources[index]) {
+            *source = nullptr;
+            return E_BOUNDS;
+        }
+        *source = _sources[index].Get();
+        (*source)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = static_cast<UINT>(_sources.size());
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> _refs{ 1 };
+    GUID _effectId{};
+    std::vector<ComPtr<WF::IPropertyValue>> _props;
+    std::vector<ComPtr<WGE::IGraphicsEffectSource>> _sources;
+};
+
+static ComPtr<WF::IPropertyValue> MakeFloatProp(WF::IPropertyValueStatics* pv, float v) {
+    ComPtr<IInspectable> box;
+    if (!pv || FAILED(pv->CreateSingle(v, &box)) || !box) return nullptr;
+    ComPtr<WF::IPropertyValue> out;
+    box.As(&out);
+    return out;
+}
+
+static ComPtr<WF::IPropertyValue> MakeUInt32Prop(WF::IPropertyValueStatics* pv, UINT32 v) {
+    ComPtr<IInspectable> box;
+    if (!pv || FAILED(pv->CreateUInt32(v, &box)) || !box) return nullptr;
+    ComPtr<WF::IPropertyValue> out;
+    box.As(&out);
+    return out;
+}
+
+static ComPtr<WF::IPropertyValue> MakeColor4Prop(WF::IPropertyValueStatics* pv, float r, float g, float b, float a) {
+    float arr[4] = { r, g, b, a };
+    ComPtr<IInspectable> box;
+    if (!pv || FAILED(pv->CreateSingleArray(4, arr, &box)) || !box) return nullptr;
+    ComPtr<WF::IPropertyValue> out;
+    box.As(&out);
+    return out;
+}
+
+static ComPtr<WUC::ICompositor> GetCompositorForElement(WUX::IUIElement* ui) {
+    if (!ui) return nullptr;
+    HStringRef previewCls(RuntimeClass_Windows_UI_Xaml_Hosting_ElementCompositionPreview);
+    ComPtr<WUXH::IElementCompositionPreviewStatics> preview;
+    if (FAILED(RoGetActivationFactory(previewCls.Get(), IID_PPV_ARGS(&preview))) || !preview) return nullptr;
+
+    ComPtr<WUC::IVisual> elemVisual;
+    if (FAILED(preview->GetElementVisual(ui, &elemVisual)) || !elemVisual) return nullptr;
+
+    ComPtr<WUC::ICompositionObject> compObj;
+    if (FAILED(elemVisual.As(&compObj)) || !compObj) return nullptr;
+
+    ComPtr<WUC::ICompositor> compositor;
+    compObj->get_Compositor(&compositor);
+    return compositor;
+}
+
+static void SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisual* visual) {
+    if (!hostUi) return;
+    HStringRef previewCls(RuntimeClass_Windows_UI_Xaml_Hosting_ElementCompositionPreview);
+    ComPtr<WUXH::IElementCompositionPreviewStatics> preview;
+    if (SUCCEEDED(RoGetActivationFactory(previewCls.Get(), IID_PPV_ARGS(&preview))) && preview) {
+        preview->SetElementChildVisual(hostUi, visual);
+    }
+}
+
+static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
+    WUC::ICompositor* compositor,
+    WUC::ICompositionBrush* sharedBackdrop,
+    bool isAcrylic,
+    bool light) {
+    if (!compositor || !sharedBackdrop) return nullptr;
+    auto pv = GetPropertyValueStatics();
+    if (!pv) return nullptr;
+
+    HStringRef paramCls(RuntimeClass_Windows_UI_Composition_CompositionEffectSourceParameter);
+    ComPtr<WUC::ICompositionEffectSourceParameterFactory> paramFactory;
+    if (FAILED(RoGetActivationFactory(paramCls.Get(), IID_PPV_ARGS(&paramFactory))) || !paramFactory) return nullptr;
+    HStringRef paramName(L"backdrop");
+    ComPtr<WUC::ICompositionEffectSourceParameter> srcParam;
+    if (FAILED(paramFactory->Create(paramName.Get(), &srcParam)) || !srcParam) return nullptr;
+    ComPtr<WGE::IGraphicsEffectSource> backdropSource;
+    if (FAILED(srcParam.As(&backdropSource)) || !backdropSource) return nullptr;
+
+    ComPtr<D2DEffectNode> blurNode;
+    blurNode.Attach(new D2DEffectNode(CLSID_D2D1GaussianBlur));
+    blurNode->AddProperty(MakeFloatProp(pv.Get(), isAcrylic ? 16.0f : 7.0f));
+    blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
+    blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
+    blurNode->AddSource(backdropSource);
+
+    const float baseRgb = light ? (245.0f / 255.0f) : (28.0f / 255.0f);
+    const float tintAlpha = isAcrylic ? (light ? 0.30f : 0.36f) : 0.0f;
+
+    ComPtr<D2DEffectNode> floodNode;
+    floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
+    floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, tintAlpha));
+
+    ComPtr<D2DEffectNode> compositeNode;
+    compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
+    compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
+    ComPtr<WGE::IGraphicsEffectSource> blurSrc;
+    ComPtr<WGE::IGraphicsEffectSource> floodSrc;
+    blurNode.As(&blurSrc);
+    floodNode.As(&floodSrc);
+    compositeNode->AddSource(blurSrc);
+    compositeNode->AddSource(floodSrc);
+
+    ComPtr<WGE::IGraphicsEffect> rootEffect;
+    compositeNode.As(&rootEffect);
+
+    ComPtr<WUC::ICompositionEffectFactory> effectFactory;
+    if (FAILED(compositor->CreateEffectFactory(rootEffect.Get(), &effectFactory)) || !effectFactory) return nullptr;
+
+    ComPtr<WUC::ICompositionEffectBrush> effectBrush;
+    if (FAILED(effectFactory->CreateBrush(&effectBrush)) || !effectBrush) return nullptr;
+
+    effectBrush->SetSourceParameter(paramName.Get(), sharedBackdrop);
+
+    ComPtr<WUC::ICompositionBrush> outBrush;
+    effectBrush.As(&outBrush);
+    return outBrush;
+}
+
+static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor, bool light) {
+    if (!compositor) return nullptr;
+    ABI::Windows::UI::Color col{};
+    col.A = 255;
+    col.R = light ? 243 : 32;
+    col.G = light ? 243 : 32;
+    col.B = light ? 243 : 32;
+
+    ComPtr<WUC::ICompositionColorBrush> colorBrush;
+    if (FAILED(compositor->CreateColorBrushWithColor(col, &colorBrush)) || !colorBrush) return nullptr;
+
+    ComPtr<WUC::ICompositionBrush> brush;
+    colorBrush.As(&brush);
+    return brush;
+}
+
+static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
+    if (!obj || !vth) return false;
+    ComPtr<WUX::IDependencyObject> cur = obj;
+    for (int depth = 0; depth < 16 && cur; ++depth) {
+        ComPtr<WUX::IDependencyObject> parent;
+        if (FAILED(vth->GetParent(cur.Get(), &parent)) || !parent) break;
+        HSTRING hClass = nullptr;
+        if (SUCCEEDED(parent->GetRuntimeClassName(&hClass)) && hClass) {
+            const wchar_t* name = WindowsGetStringRawBuffer(hClass, nullptr);
+            bool flyout = (name && wcsstr(name, L"HoverFlyout") != nullptr);
+            WindowsDeleteString(hClass);
+            if (flyout) return true;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+class LeapaperTapSite final : public IObjectWithSite, public IVisualTreeServiceCallback2 {
+public:
+    LeapaperTapSite() { ++g_moduleRefs; }
+    ~LeapaperTapSite() {
+        g_siteReady.store(false);
+        StopWatcher();
+        CloseSharedState();
+        DestroyUiWindows();
+        --g_moduleRefs;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IObjectWithSite) {
+            *ppv = static_cast<IObjectWithSite*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(IVisualTreeServiceCallback) || riid == __uuidof(IVisualTreeServiceCallback2)) {
+            *ppv = static_cast<IVisualTreeServiceCallback2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++_refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --_refs;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override {
+        if (!pUnkSite) {
+            g_siteReady.store(false);
+            StopWatcher();
+            CloseSharedState();
+            DestroyUiWindows();
+            if (_vts) {
+                _vts->UnadviseVisualTreeChange(this);
+                _vts.Reset();
+            }
+            _xamlDiag.Reset();
+            _site.Reset();
+            return S_OK;
+        }
+
+        _site = pUnkSite;
+        pUnkSite->QueryInterface(IID_PPV_ARGS(&_xamlDiag));
+        if (SUCCEEDED(pUnkSite->QueryInterface(IID_PPV_ARGS(&_vts))) && _vts) {
+            if (!_xamlDiag) _vts.As(&_xamlDiag);
+            _vts->AdviseVisualTreeChange(this);
+        }
+
+        StartWatcher();
+        g_siteReady.store(true);
+        SignalReadyEvent();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSite(REFIID riid, void** ppvSite) override {
+        if (!ppvSite) return E_POINTER;
+        if (!_site) {
+            *ppvSite = nullptr;
+            return E_FAIL;
+        }
+        return _site->QueryInterface(riid, ppvSite);
+    }
+
+    HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
+        ParentChildRelation,
+        VisualElement element,
+        VisualMutationType mutationType) override {
+        if (mutationType == Remove) {
+            std::lock_guard<std::mutex> lock(_mtx);
+            auto it = _handleToKey.find(element.Handle);
+            if (it != _handleToKey.end()) {
+                _fills.erase(it->second);
+                _strokes.erase(it->second);
+                _handleToKey.erase(it);
+            }
+            return S_OK;
+        }
+
+        if (mutationType != Add || !_xamlDiag) return S_OK;
+
+        ComPtr<IInspectable> insp;
+        if (FAILED(_xamlDiag->GetIInspectableFromHandle(element.Handle, &insp)) || !insp) return S_OK;
+
+        ComPtr<WUXM::IVisualTreeHelperStatics> vth;
+        HStringRef vthClass(RuntimeClass_Windows_UI_Xaml_Media_VisualTreeHelper);
+        RoGetActivationFactory(vthClass.Get(), IID_PPV_ARGS(&vth));
+
+        ComPtr<WUXH::IDesktopWindowXamlSource> xamlSource;
+        if (SUCCEEDED(insp.As(&xamlSource)) && xamlSource) {
+            ComPtr<WUX::IUIElement> content;
+            if (SUCCEEDED(xamlSource->get_Content(&content)) && content) {
+                ComPtr<WUX::IDependencyObject> rootDep;
+                if (SUCCEEDED(content.As(&rootDep)) && rootDep) {
+                    WalkSubtree(rootDep.Get(), vth.Get(), 0);
+                }
+            }
+            return S_OK;
+        }
+
+        ComPtr<WUX::IDependencyObject> depObj;
+        if (SUCCEEDED(insp.As(&depObj)) && depObj) {
+            TryRegisterElement(depObj.Get(), element.Handle, vth.Get());
+            if (element.Type && (wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
+                                 wcsstr(element.Type, L"TaskbarBackground") != nullptr)) {
+                WalkSubtree(depObj.Get(), vth.Get(), 0);
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle, VisualElementState, LPCWSTR) override {
+        return S_OK;
+    }
+
+    void ApplyCurrentOnUiThread(DWORD tid, bool forceRestore) {
+        leapaper::TapSharedState st{};
+        bool valid = !forceRestore && ReadSharedState(st);
+        if (!valid || st.restoreAll || !st.enabled) {
+            st.enabled = 0;
+            st.style = leapaper::TAP_STYLE_NORMAL;
+            st.showBorder = 1;
+            st.restoreAll = 1;
+        }
+
+        std::vector<FillEntry> fillsCopy;
+        std::vector<StrokeEntry> strokesCopy;
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            for (const auto& [h, entry] : _fills) {
+                if (entry.uiThreadId == tid) fillsCopy.push_back(entry);
+            }
+            for (const auto& [h, entry] : _strokes) {
+                if (entry.uiThreadId == tid) strokesCopy.push_back(entry);
+            }
+        }
+
+        for (auto& entry : fillsCopy) {
+            ApplyFillOnUiThread(entry, st);
+        }
+        for (auto& entry : strokesCopy) {
+            ApplyStrokeOnUiThread(entry, st);
+        }
+
+        if (!fillsCopy.empty() || !strokesCopy.empty()) {
+            std::lock_guard<std::mutex> lock(_mtx);
+            for (const auto& updated : fillsCopy) {
+                auto it = _fills.find(updated.key);
+                if (it != _fills.end()) it->second = updated;
+            }
+            for (const auto& updated : strokesCopy) {
+                auto it = _strokes.find(updated.key);
+                if (it != _strokes.end()) it->second = updated;
+            }
+        }
+    }
+
+    static void SignalReadyEvent() {
+        if (HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, leapaper::kTapReadyEvtName)) {
+            SetEvent(ready);
+            CloseHandle(ready);
+        }
+    }
+
+private:
+    // Persistent SpriteVisual + cached Composition brushes per taskbar element:
+    // Switching styles or toggling enable/disable performs 2-3 COM calls with ZERO D2D shader recompilation!
+    struct FillEntry {
+        InstanceHandle key = 0;
+        ComPtr<WUX::IUIElement> fillUi;
+        ComPtr<WUX::IUIElement> hostUi;
+        ComPtr<WUC::ICompositor> compositor;
+        ComPtr<WUC::ICompositionBrush> sharedBackdrop;
+        ComPtr<WUC::ISpriteVisual> sprite;
+        ComPtr<WUC::IVisual> spriteVisual;
+        ComPtr<WUC::ICompositionBrush> cachedBlurBrush;
+        ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
+        ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
+        DWORD uiThreadId = 0;
+        uint32_t lastStyle = 0xFFFFFFFFu;
+        bool lastLight = false;
+        bool brushThemeLight = false;
+        bool spriteAttached = false;
+    };
+
+    struct StrokeEntry {
+        InstanceHandle key = 0;
+        ComPtr<WUX::IUIElement> ui;
+        DWORD uiThreadId = 0;
+        int lastShowBorder = -1;
+    };
+
+    static LRESULT CALLBACK UiDispatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            auto* site = reinterpret_cast<LeapaperTapSite*>(cs ? cs->lpCreateParams : nullptr);
+            if (site) {
+                site->AddRef();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(site));
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        auto* site = reinterpret_cast<LeapaperTapSite*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == kMsgApplyTapState) {
+            if (site) site->ApplyCurrentOnUiThread(GetCurrentThreadId(), wParam != 0);
+            return 0;
+        }
+        if (msg == kMsgDestroyDispatch) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (msg == WM_NCDESTROY) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (site) site->Release();
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static void EnsureDispatchClassRegistered() {
+        static std::atomic<bool> registered{ false };
+        if (registered.exchange(true)) return;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = UiDispatchWndProc;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = kDispatchWndClass;
+        RegisterClassW(&wc);
+    }
+
+    HWND EnsureUiWindowForCurrentThread() {
+        const DWORD tid = GetCurrentThreadId();
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            auto it = _uiWindows.find(tid);
+            if (it != _uiWindows.end() && IsWindow(it->second)) return it->second;
+        }
+        EnsureDispatchClassRegistered();
+        HWND hwnd = CreateWindowExW(
+            0, kDispatchWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, this);
+        if (hwnd) {
+            std::lock_guard<std::mutex> lock(_mtx);
+            _uiWindows[tid] = hwnd;
+        }
+        return hwnd;
+    }
+
+    void DestroyUiWindows() {
+        std::vector<HWND> hwnds;
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            for (auto& [tid, hwnd] : _uiWindows) {
+                if (hwnd && IsWindow(hwnd)) hwnds.push_back(hwnd);
+            }
+            _uiWindows.clear();
+        }
+        for (HWND h : hwnds) {
+            PostMessageW(h, kMsgDestroyDispatch, 0, 0);
+        }
+    }
+
+    void WalkSubtree(WUX::IDependencyObject* node, WUXM::IVisualTreeHelperStatics* vth, int depth) {
+        if (!node || !vth || depth > 12) return;
+        TryRegisterElement(node, reinterpret_cast<InstanceHandle>(node), vth);
+
+        INT32 count = 0;
+        if (FAILED(vth->GetChildrenCount(node, &count)) || count <= 0) return;
+        for (INT32 i = 0; i < count; ++i) {
+            ComPtr<WUX::IDependencyObject> child;
+            if (SUCCEEDED(vth->GetChild(node, i, &child)) && child) {
+                WalkSubtree(child.Get(), vth, depth + 1);
+            }
+        }
+    }
+
+    void TryRegisterElement(WUX::IDependencyObject* depObj, InstanceHandle fallbackKey, WUXM::IVisualTreeHelperStatics* vth) {
+        if (!depObj) return;
+        ComPtr<WUX::IFrameworkElement> fe;
+        if (FAILED(depObj->QueryInterface(IID_PPV_ARGS(&fe))) || !fe) return;
+
+        HSTRING hName = nullptr;
+        if (FAILED(fe->get_Name(&hName)) || !hName) return;
+        const wchar_t* name = WindowsGetStringRawBuffer(hName, nullptr);
+        const bool isFill   = (name && wcscmp(name, L"BackgroundFill") == 0);
+        const bool isStroke = (name && wcscmp(name, L"BackgroundStroke") == 0);
+        WindowsDeleteString(hName);
+
+        if (!isFill && !isStroke) return;
+        if (IsInsideHoverFlyout(depObj, vth)) return;
+
+        ComPtr<WUX::IUIElement> ui;
+        if (FAILED(depObj->QueryInterface(IID_PPV_ARGS(&ui))) || !ui) return;
+
+        EnsureUiWindowForCurrentThread();
+        const DWORD tid = GetCurrentThreadId();
+
+        ComPtr<IUnknown> unk;
+        depObj->QueryInterface(IID_PPV_ARGS(&unk));
+        InstanceHandle key = unk ? reinterpret_cast<InstanceHandle>(unk.Get()) : fallbackKey;
+
+        leapaper::TapSharedState st{};
+        bool hasState = ReadSharedState(st);
+
+        if (isFill) {
+            ComPtr<WUX::IUIElement> parentUi;
+            if (vth) {
+                ComPtr<WUX::IDependencyObject> parentDep;
+                if (SUCCEEDED(vth->GetParent(depObj, &parentDep)) && parentDep) {
+                    parentDep.As(&parentUi);
+                }
+            }
+
+            FillEntry entry{};
+            {
+                std::lock_guard<std::mutex> lock(_mtx);
+                _handleToKey[fallbackKey] = key;
+                auto it = _fills.find(key);
+                if (it == _fills.end()) {
+                    entry.key = key;
+                    entry.fillUi = ui;
+                    entry.hostUi = parentUi ? parentUi : ui;
+                    entry.uiThreadId = tid;
+                    _fills[key] = entry;
+                } else {
+                    it->second.uiThreadId = tid;
+                    if (parentUi) it->second.hostUi = parentUi;
+                    entry = it->second;
+                }
+            }
+            if (hasState) {
+                ApplyFillOnUiThread(entry, st);
+                {
+                    std::lock_guard<std::mutex> lock(_mtx);
+                    auto it = _fills.find(key);
+                    if (it != _fills.end()) it->second = entry;
+                }
+            }
+            SignalReadyEvent();
+        } else if (isStroke) {
+            StrokeEntry entry{};
+            {
+                std::lock_guard<std::mutex> lock(_mtx);
+                _handleToKey[fallbackKey] = key;
+                auto it = _strokes.find(key);
+                if (it == _strokes.end()) {
+                    entry.key = key;
+                    entry.ui = ui;
+                    entry.uiThreadId = tid;
+                    _strokes[key] = entry;
+                } else {
+                    it->second.uiThreadId = tid;
+                    entry = it->second;
+                }
+            }
+            if (hasState) {
+                ApplyStrokeOnUiThread(entry, st);
+                std::lock_guard<std::mutex> lock(_mtx);
+                auto it = _strokes.find(key);
+                if (it != _strokes.end()) it->second = entry;
+            }
+        }
+    }
+
+    void CloseSharedState() {
+        std::lock_guard<std::mutex> lock(_ipcMtx);
+        if (_ipcView) { UnmapViewOfFile(_ipcView); _ipcView = nullptr; }
+        if (_ipcMap)  { CloseHandle(_ipcMap);      _ipcMap = nullptr; }
+    }
+
+    bool ReadSharedState(leapaper::TapSharedState& out) {
+        std::lock_guard<std::mutex> lock(_ipcMtx);
+        if (!_ipcView) {
+            _ipcMap = OpenFileMappingW(FILE_MAP_READ, FALSE, leapaper::kTapIpcMapName);
+            if (!_ipcMap) return false;
+            _ipcView = MapViewOfFile(_ipcMap, FILE_MAP_READ, 0, 0, sizeof(leapaper::TapSharedState));
+            if (!_ipcView) {
+                CloseHandle(_ipcMap);
+                _ipcMap = nullptr;
+                return false;
+            }
+        }
+        const auto* shared = reinterpret_cast<const leapaper::TapSharedState*>(_ipcView);
+        uint32_t gen = shared->generation;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        out = *shared;
+        out.generation = gen;
+        return out.version == leapaper::kTapIpcVersion;
+    }
+
+    static bool EnsureSpriteAndCompositor(FillEntry& entry) {
+        if (!entry.compositor) {
+            entry.compositor = GetCompositorForElement(entry.hostUi.Get());
+            if (!entry.compositor) return false;
+        }
+        if (!entry.sharedBackdrop) {
+            ComPtr<WUC::ICompositor2> comp2;
+            if (SUCCEEDED(entry.compositor.As(&comp2)) && comp2) {
+                ComPtr<WUC::ICompositionBackdropBrush> bd;
+                if (SUCCEEDED(comp2->CreateBackdropBrush(&bd)) && bd) {
+                    bd.As(&entry.sharedBackdrop);
+                }
+            }
+        }
+        if (!entry.sprite) {
+            if (FAILED(entry.compositor->CreateSpriteVisual(&entry.sprite)) || !entry.sprite) return false;
+            entry.sprite.As(&entry.spriteVisual);
+            ComPtr<WUC::IVisual2> visual2;
+            if (SUCCEEDED(entry.spriteVisual.As(&visual2)) && visual2) {
+                WFN::Vector2 relSize{ 1.0f, 1.0f };
+                visual2->put_RelativeSizeAdjustment(relSize);
+            }
+        }
+        if (!entry.spriteAttached && entry.spriteVisual) {
+            SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get());
+            entry.spriteAttached = true;
+        }
+        return entry.sprite != nullptr && entry.spriteVisual != nullptr;
+    }
+
+    static void HideSprite(FillEntry& entry) {
+        if (entry.spriteVisual) {
+            entry.spriteVisual->put_IsVisible(FALSE);
+        }
+        if (entry.sprite) {
+            entry.sprite->put_Brush(nullptr);
+        }
+    }
+
+    static void ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st) {
+        if (!entry.fillUi || !entry.hostUi) return;
+
+        const uint32_t effStyle = (!st.enabled || st.restoreAll) ? leapaper::TAP_STYLE_NORMAL : st.style;
+        const bool light = IsSystemLightTheme();
+        if (entry.lastStyle == effStyle && entry.lastLight == light) {
+            return;
+        }
+
+        // Invalidate theme-dependent cached brushes only when system Light/Dark theme actually flips
+        if (entry.brushThemeLight != light) {
+            entry.cachedAcrylicBrush.Reset();
+            entry.cachedOpaqueBrush.Reset();
+            entry.brushThemeLight = light;
+        }
+
+        entry.lastStyle = effStyle;
+        entry.lastLight = light;
+
+        if (effStyle == leapaper::TAP_STYLE_NORMAL) {
+            HideSprite(entry);
+            entry.fillUi->put_Opacity(1.0);
+            return;
+        }
+
+        if (effStyle == leapaper::TAP_STYLE_CLEAR) {
+            HideSprite(entry);
+            entry.fillUi->put_Opacity(0.0);
+            return;
+        }
+
+        if (!EnsureSpriteAndCompositor(entry)) return;
+
+        ComPtr<WUC::ICompositionBrush> targetBrush;
+        if (effStyle == leapaper::TAP_STYLE_BLUR) {
+            if (!entry.cachedBlurBrush) {
+                entry.cachedBlurBrush = CreateBackdropEffectBrush(
+                    entry.compositor.Get(), entry.sharedBackdrop.Get(), false, light);
+            }
+            targetBrush = entry.cachedBlurBrush;
+        } else if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
+            if (!entry.cachedAcrylicBrush) {
+                entry.cachedAcrylicBrush = CreateBackdropEffectBrush(
+                    entry.compositor.Get(), entry.sharedBackdrop.Get(), true, light);
+            }
+            targetBrush = entry.cachedAcrylicBrush;
+        } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
+            if (!entry.cachedOpaqueBrush) {
+                entry.cachedOpaqueBrush = CreateOpaqueThemeBrush(entry.compositor.Get(), light);
+            }
+            targetBrush = entry.cachedOpaqueBrush;
+        }
+
+        if (targetBrush) {
+            entry.fillUi->put_Opacity(0.0);
+            entry.sprite->put_Brush(targetBrush.Get());
+            entry.spriteVisual->put_IsVisible(TRUE);
+        }
+    }
+
+    static void ApplyStrokeOnUiThread(StrokeEntry& entry, const leapaper::TapSharedState& st) {
+        if (!entry.ui) return;
+        const int wantShow = (!st.enabled || st.restoreAll || st.showBorder) ? 1 : 0;
+        if (entry.lastShowBorder == wantShow) return;
+        entry.lastShowBorder = wantShow;
+        entry.ui->put_Opacity(wantShow ? 1.0 : 0.0);
+    }
+
+    bool DispatchUpdate(bool restore) {
+        std::vector<HWND> targets;
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            targets.reserve(_uiWindows.size());
+            for (const auto& [tid, hwnd] : _uiWindows) {
+                if (hwnd && IsWindow(hwnd)) targets.push_back(hwnd);
+            }
+        }
+        for (HWND hwnd : targets) {
+            PostMessageW(hwnd, kMsgApplyTapState, restore ? 1 : 0, 0);
+        }
+        return !targets.empty();
+    }
+
+    void StartWatcher() {
+        if (_watcherThread) return;
+        _stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        AddRef();
+        _watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, this, 0, nullptr);
+        if (!_watcherThread) {
+            Release();
+        }
+    }
+
+    void StopWatcher() {
+        if (_stopEvent) SetEvent(_stopEvent);
+        if (_watcherThread) {
+            WaitForSingleObject(_watcherThread, 1500);
+            CloseHandle(_watcherThread);
+            _watcherThread = nullptr;
+        }
+        if (_stopEvent) {
+            CloseHandle(_stopEvent);
+            _stopEvent = nullptr;
+        }
+    }
+
+    static DWORD WINAPI WatcherThreadProc(LPVOID param) {
+        auto* self = reinterpret_cast<LeapaperTapSite*>(param);
+        HANDLE updateEvt = CreateEventW(nullptr, FALSE, FALSE, leapaper::kTapUpdateEvtName);
+        HANDLE hostProc = nullptr;
+        uint32_t trackedPid = 0;
+        uint32_t lastAppliedGen = 0;
+        bool restoredAfterExit = false;
+
+        while (true) {
+            bool pendingUiAttach = false;
+            leapaper::TapSharedState st{};
+            if (self->ReadSharedState(st)) {
+                restoredAfterExit = false;
+                if (st.hostPid != 0 && st.hostPid != trackedPid) {
+                    if (hostProc) { CloseHandle(hostProc); hostProc = nullptr; }
+                    hostProc = OpenProcess(SYNCHRONIZE, FALSE, st.hostPid);
+                    trackedPid = st.hostPid;
+                }
+                if (st.generation != lastAppliedGen) {
+                    if (self->DispatchUpdate(st.restoreAll != 0 || !st.enabled)) {
+                        lastAppliedGen = st.generation;
+                    } else {
+                        pendingUiAttach = true;
+                    }
+                }
+            } else if (!restoredAfterExit) {
+                if (self->DispatchUpdate(true)) {
+                    restoredAfterExit = true;
+                }
+                if (hostProc) { CloseHandle(hostProc); hostProc = nullptr; }
+                trackedPid = 0;
+            }
+
+            HANDLE handles[3]{};
+            DWORD count = 0;
+            handles[count++] = self->_stopEvent;
+            if (updateEvt) handles[count++] = updateEvt;
+            if (hostProc)  handles[count++] = hostProc;
+
+            // Zero periodic wakeups when attached and monitoring host process lifetime
+            DWORD waitMs = pendingUiAttach ? 150u : (hostProc ? INFINITE : 2000u);
+            DWORD waitRes = WaitForMultipleObjects(count, handles, FALSE, waitMs);
+            if (waitRes == WAIT_OBJECT_0) {
+                break;
+            }
+            if (hostProc && waitRes == WAIT_OBJECT_0 + (updateEvt ? 2u : 1u)) {
+                self->CloseSharedState();
+                if (self->DispatchUpdate(true)) restoredAfterExit = true;
+                CloseHandle(hostProc);
+                hostProc = nullptr;
+                trackedPid = 0;
+                lastAppliedGen = 0;
+            }
+            // If updateEvt signaled, the top of the loop reads the cached mapping and dispatches immediately.
+        }
+
+        if (hostProc) CloseHandle(hostProc);
+        if (updateEvt) CloseHandle(updateEvt);
+        self->Release();
+        return 0;
+    }
+
+    std::atomic<ULONG> _refs{ 1 };
+    ComPtr<IUnknown> _site;
+    ComPtr<IXamlDiagnostics> _xamlDiag;
+    ComPtr<IVisualTreeService3> _vts;
+
+    std::mutex _mtx;
+    std::unordered_map<DWORD, HWND> _uiWindows;
+    std::unordered_map<InstanceHandle, InstanceHandle> _handleToKey;
+    std::unordered_map<InstanceHandle, FillEntry> _fills;
+    std::unordered_map<InstanceHandle, StrokeEntry> _strokes;
+
+    std::mutex _ipcMtx;
+    HANDLE _ipcMap = nullptr;
+    const void* _ipcView = nullptr;
+
+    HANDLE _stopEvent = nullptr;
+    HANDLE _watcherThread = nullptr;
+};
+
+class TapClassFactory final : public IClassFactory {
+public:
+    TapClassFactory() { ++g_moduleRefs; }
+    ~TapClassFactory() { --g_moduleRefs; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IClassFactory) {
+            *ppv = static_cast<IClassFactory*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++_refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --_refs;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
+        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        ComPtr<LeapaperTapSite> site;
+        site.Attach(new LeapaperTapSite());
+        return site->QueryInterface(riid, ppv);
+    }
+
+    HRESULT STDMETHODCALLTYPE LockServer(BOOL fLock) override {
+        if (fLock) ++g_moduleRefs;
+        else --g_moduleRefs;
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> _refs{ 1 };
+};
+
+struct DiagAttemptCtx {
+    PFN_InitializeXamlDiagnosticsEx fn = nullptr;
+    wchar_t endpoint[48]{};
+    wchar_t dllPath[MAX_PATH]{};
+    DWORD pid = 0;
+    std::atomic<HRESULT> hr{ E_FAIL };
+};
+
+static DWORD WINAPI SingleAttemptThreadProc(LPVOID param) {
+    std::unique_ptr<std::shared_ptr<DiagAttemptCtx>> holder(
+        reinterpret_cast<std::shared_ptr<DiagAttemptCtx>*>(param));
+    if (holder && *holder) {
+        auto& ctx = *holder;
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ctx->hr.store(ctx->fn(ctx->endpoint, ctx->pid, nullptr, ctx->dllPath, leapaper::CLSID_LeapaperTaskbarTAP, nullptr));
+        CoUninitialize();
+    }
+    return 0;
+}
+
+static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
+    wchar_t selfPath[MAX_PATH]{};
+    GetModuleFileNameW(g_hInst, selfPath, MAX_PATH);
+
+    HMODULE xamlMod = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!xamlMod) xamlMod = GetModuleHandleW(L"Windows.UI.Xaml.dll");
+    if (!xamlMod) return 0;
+
+    auto initDiag = reinterpret_cast<PFN_InitializeXamlDiagnosticsEx>(
+        GetProcAddress(xamlMod, "InitializeXamlDiagnosticsEx"));
+    if (!initDiag) return 0;
+
+    DWORD selfPid = GetCurrentProcessId();
+    for (int attempt = 1; attempt <= 60; ++attempt) {
+        auto ctx = std::make_shared<DiagAttemptCtx>();
+        ctx->fn = initDiag;
+        swprintf_s(ctx->endpoint, L"VisualDiagConnection%d", attempt);
+        wcscpy_s(ctx->dllPath, selfPath);
+        ctx->pid = selfPid;
+
+        auto* threadArg = new std::shared_ptr<DiagAttemptCtx>(ctx);
+        HANDLE hAttempt = CreateThread(nullptr, 0, SingleAttemptThreadProc, threadArg, 0, nullptr);
+        if (hAttempt) {
+            WaitForSingleObject(hAttempt, 3000);
+            CloseHandle(hAttempt);
+        } else {
+            delete threadArg;
+        }
+        if (SUCCEEDED(ctx->hr.load())) break;
+        Sleep(200);
+    }
+    return 0;
+}
+
+static void StartTapInitOnce() {
+    if (g_siteReady.load()) {
+        LeapaperTapSite::SignalReadyEvent();
+        return;
+    }
+    if (g_initStarted.exchange(true)) return;
+    HMODULE hPinned = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&StartTapInitOnce),
+        &hPinned);
+    if (HANDLE hThread = CreateThread(nullptr, 0, InitXamlDiagnosticsCoordinatorProc, nullptr, 0, nullptr)) {
+        CloseHandle(hThread);
+    }
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK LeapaperTapHookProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0) {
+        StartTapInitOnce();
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_hInst = hinst;
+        DisableThreadLibraryCalls(hinst);
+    }
+    return TRUE;
+}
+
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
+    if (!ppv) return E_POINTER;
+    if (rclsid != leapaper::CLSID_LeapaperTaskbarTAP) {
+        *ppv = nullptr;
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    ComPtr<TapClassFactory> factory;
+    factory.Attach(new TapClassFactory());
+    return factory->QueryInterface(riid, ppv);
+}
+
+STDAPI DllCanUnloadNow() {
+    return g_moduleRefs.load() == 0 ? S_OK : S_FALSE;
+}
