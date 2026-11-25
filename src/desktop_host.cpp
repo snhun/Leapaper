@@ -243,19 +243,13 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
     RECT winRc = GetVisualWindowRect(rootFg);
-    const bool coversMonitor = ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98;
-
-    // Only check process name when the foreground window actually looks fullscreen or exclusive D3D
-    if (!coversMonitor) {
+    bool isFullscreen = ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98;
+    if (!isFullscreen) {
         QUERY_USER_NOTIFICATION_STATE state{};
-        if (SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-            (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)) {
-            wchar_t cls[64]{};
-            GetClassNameW(rootFg, cls, 64);
-            return !IsIgnoredOverlayOrShellProcess(rootFg, cls);
-        }
-        return false;
+        isFullscreen = SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+            (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE);
     }
+    if (!isFullscreen) return false;
 
     wchar_t cls[64]{};
     GetClassNameW(rootFg, cls, 64);
@@ -268,6 +262,13 @@ struct OcclusionCtx {
     bool covered = false;
 };
 
+static bool IsZeroAlphaLayered(HWND hwnd, LONG_PTR exStyle) {
+    if ((exStyle & WS_EX_LAYERED) == 0) return false;
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    return GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
+}
+
 static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<OcclusionCtx*>(lParam);
     if (hwnd == ctx->hostHwnd || hwnd == ctx->settingsHwnd) return TRUE;
@@ -275,10 +276,15 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
 
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return TRUE;
+    if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
+    if (IsZeroAlphaLayered(hwnd, ex)) return TRUE;
 
     // Fast local checks BEFORE any monitor or DWM IPC
     if (IsZoomed(hwnd) != FALSE) {
         if (IsShellOrDesktopWindow(hwnd) || IsWindowCloaked(hwnd)) return TRUE;
+        wchar_t cls[64]{};
+        GetClassNameW(hwnd, cls, 64);
+        if (IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
         ctx->covered = true;
         return FALSE;
     }
@@ -293,6 +299,9 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
 
     RECT winRc = GetVisualWindowRect(hwnd);
     if (ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95) {
+        wchar_t cls[64]{};
+        GetClassNameW(hwnd, cls, 64);
+        if (IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
         ctx->covered = true;
         return FALSE;
     }

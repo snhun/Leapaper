@@ -5,7 +5,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cwchar>
@@ -60,10 +59,8 @@ static bool IsWindowCloakedAttr(HWND hwnd) {
     return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
 }
 
-static bool IsExplorerWindow(HWND hwnd) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return false;
+static bool IsProcessImageName(DWORD pid, const wchar_t* targetExe) {
+    if (!pid || !targetExe) return false;
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) return false;
     wchar_t path[MAX_PATH]{};
@@ -72,10 +69,16 @@ static bool IsExplorerWindow(HWND hwnd) {
     if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
         const wchar_t* base = wcsrchr(path, L'\\');
         const wchar_t* name = base ? (base + 1) : path;
-        match = (_wcsicmp(name, L"explorer.exe") == 0);
+        match = (_wcsicmp(name, targetExe) == 0);
     }
     CloseHandle(proc);
     return match;
+}
+
+static bool IsExplorerWindow(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return IsProcessImageName(pid, L"explorer.exe");
 }
 
 struct AutoHideMonitorCtx {
@@ -621,25 +624,14 @@ void TaskbarManager::UninstallHooks() {
 }
 
 bool TaskbarManager::IsStartMenuWindow(HWND hwnd) {
-    if (!hwnd) return false;
-    if (!ClassNameEquals(hwnd, L"Windows.UI.Core.CoreWindow")) return false;
+    if (!hwnd || !ClassNameEquals(hwnd, L"Windows.UI.Core.CoreWindow")) return false;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return false;
     if (_startMenuPid != 0 && pid == _startMenuPid) return true;
 
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) return false;
-    wchar_t path[MAX_PATH]{};
-    DWORD sz = MAX_PATH;
-    bool match = false;
-    if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
-        const wchar_t* base = wcsrchr(path, L'\\');
-        const wchar_t* name = base ? (base + 1) : path;
-        match = (_wcsicmp(name, L"StartMenuExperienceHost.exe") == 0);
-    }
-    CloseHandle(proc);
+    const bool match = IsProcessImageName(pid, L"StartMenuExperienceHost.exe");
     if (match) _startMenuPid = pid;
     return match;
 }
