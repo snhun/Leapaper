@@ -154,6 +154,7 @@ private:
     bool _startMenuOpen = false;
     bool _resetting = false;
     bool _isWindows11 = false;
+    bool _isWin11XamlBuild = false;
     std::atomic<bool> _xamlTapActive{ false };
     std::atomic<bool> _tapAttachInProgress{ false };
     std::atomic<bool> _tapShuttingDown{ false };

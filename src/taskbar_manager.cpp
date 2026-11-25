@@ -36,16 +36,18 @@ static bool IsTaskbarDarkTheme() {
     return true;
 }
 
-static bool IsWindows11OrGreater() {
+static uint32_t GetWindowsBuildNumber() {
     using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll) return false;
+    if (!ntdll) return 0;
     auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
-    if (!fn) return false;
+    if (!fn) return 0;
     RTL_OSVERSIONINFOW info{};
     info.dwOSVersionInfoSize = sizeof(info);
-    if (fn(&info) != 0) return false;
-    return info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000);
+    if (fn(&info) != 0) return 0;
+    if (info.dwMajorVersion > 10) return 99999u;
+    if (info.dwMajorVersion == 10) return static_cast<uint32_t>(info.dwBuildNumber);
+    return 0;
 }
 
 static bool ClassNameEquals(HWND hwnd, const wchar_t* target) {
@@ -425,7 +427,9 @@ bool TaskbarManager::Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT s
     _startVisibilityMsg = startVisibilityMsg;
     _tapAttachedMsg = tapAttachedMsg;
     _config = config;
-    _isWindows11 = IsWindows11OrGreater();
+    const uint32_t winBuild = GetWindowsBuildNumber();
+    _isWindows11 = (winBuild >= 22000u);
+    _isWin11XamlBuild = (winBuild >= 22621u);
     _tapShuttingDown.store(false);
     s_instance = this;
     _initialized = true;
@@ -727,15 +731,23 @@ HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd) const {
 }
 
 TaskbarManager::TaskbarType TaskbarManager::DetectTaskbarType(HWND taskbarHwnd) const {
-    // Pure Win11 22H2+ XAML taskbars have DesktopWindowXamlSource bridge(s) and NO ReBarWindow32.
-    // Checking ReBarWindow32 avoids misclassifying Win11 23H2/24H2/25H2 taskbars as Mixed when
-    // secondary XAML islands (e.g., overflow/widgets/input) appear inside Shell_TrayWnd.
-    const bool hasRebar = (FindWindowExW(taskbarHwnd, nullptr, L"ReBarWindow32", nullptr) != nullptr);
+    // On Windows 11 22H2+ (build >= 22621), Shell_TrayWnd retains a hidden legacy ReBarWindow32
+    // child for Win32 compatibility, while rendering the actual taskbar via DesktopWindowXamlSource
+    // (1 or more islands). Therefore, any DesktopWindowXamlSource on build >= 22621 is XAML.
     uint32_t islands = 0;
     EnumChildWindows(taskbarHwnd, CountXamlIslandsProc, reinterpret_cast<LPARAM>(&islands));
-    if (islands >= 1) return hasRebar ? TaskbarType::Mixed : TaskbarType::XAML;
-    if (hasRebar) return TaskbarType::Classic;
-    return _isWindows11 ? TaskbarType::XAML : TaskbarType::Classic;
+    if (islands >= 1) {
+        return _isWin11XamlBuild ? TaskbarType::XAML : TaskbarType::Mixed;
+    }
+
+    if (HWND rebar = FindWindowExW(taskbarHwnd, nullptr, L"ReBarWindow32", nullptr)) {
+        RECT rc{};
+        if (IsWindowVisible(rebar) && GetWindowRect(rebar, &rc) &&
+            (rc.right - rc.left) > 10 && (rc.bottom - rc.top) > 10) {
+            return TaskbarType::Classic;
+        }
+    }
+    return _isWin11XamlBuild ? TaskbarType::XAML : TaskbarType::Classic;
 }
 
 void TaskbarManager::InsertTaskbar(HMONITOR mon, HWND hwnd) {
