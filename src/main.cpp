@@ -69,6 +69,7 @@ static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
 class LeapaperApp final : public IAppController {
 public:
     explicit LeapaperApp(HINSTANCE hInst) : _hInst(hInst) {}
+    ~LeapaperApp() { Shutdown(); }
 
     bool Initialize() {
         // Request early WM_ENDSESSION notification before explorer.exe exits on shutdown/restart
@@ -122,13 +123,18 @@ public:
         _settingsWnd = std::make_unique<SettingsWindow>(_hInst, this);
 
         auto active = ResolvePortablePath(_settings.activeWallpaper);
-        if (!active.empty() && fs::exists(active)) {
+        std::error_code existEc;
+        if (!active.empty() && fs::exists(active, existEc)) {
             _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
             // Start async MF demux/decode in parallel with Explorer desktop attachment.
             _player.LoadFile(active.wstring());
             AttachWallpaperWithRetry(false);
         } else {
-            // First launch with no wallpaper yet: show Settings UI immediately, then pre-warm D3D11/MF
+            if (!_settings.activeWallpaper.empty()) {
+                _settings.activeWallpaper.clear();
+                SaveSettings(_settings);
+            }
+            // First launch (or deleted wallpaper): show Settings UI immediately, then pre-warm D3D11/MF
             // while the user browses for a video so first playback starts immediately.
             _settingsWnd->ShowOrActivate();
             SetTimer(_trayHwnd, TIMER_PREWARM_PLAYER, 200, nullptr);
@@ -153,14 +159,15 @@ public:
     bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
 
     void ApplyWallpaper(const fs::path& fullPath) override {
-        if (!fs::exists(fullPath)) return;
+        std::error_code ec;
+        if (!fs::exists(fullPath, ec) || ec) return;
         if (_trayHwnd) KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
         _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
         _settings.activeWallpaper = ToPortablePath(fullPath);
-        // Kick off async MF source open/decode before desktop attachment and settings save.
-        _player.LoadFile(fullPath.wstring());
-        AttachWallpaperWithRetry(false);
         _manualPaused = false;
+        // Kick off async MF source open/decode before desktop attachment and settings save.
+        _player.LoadFile(fullPath.wstring(), IsEffectivelyPaused());
+        AttachWallpaperWithRetry(false);
         ApplyPauseState(false);
         SaveSettings(_settings);
         if (_trayHwnd) SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
@@ -420,6 +427,7 @@ private:
     void ShowTrayContextMenu() {
         const auto& lang = _settings.language;
         HMENU menu = CreatePopupMenu();
+        if (!menu) return;
         AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, Tr("TrayOpenSettings", lang));
         SetMenuDefaultItem(menu, IDM_OPEN_SETTINGS, FALSE);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -548,7 +556,8 @@ private:
             return 0;
         case WM_IMPORT_COPY_DONE: {
             std::unique_ptr<fs::path> copiedPath(reinterpret_cast<fs::path*>(lParam));
-            if (copiedPath && fs::exists(*copiedPath)) {
+            std::error_code ec;
+            if (copiedPath && fs::exists(*copiedPath, ec) && !ec) {
                 const std::wstring cur = g_instance->_settings.activeWallpaper;
                 if (!cur.empty() && _wcsicmp(fs::path(cur).filename().c_str(), copiedPath->filename().c_str()) == 0) {
                     g_instance->_settings.activeWallpaper = ToPortablePath(*copiedPath);
@@ -567,11 +576,13 @@ private:
             g_instance->_taskbar.OnSettingChange(static_cast<UINT>(wParam), lParam);
             return 0;
         case WM_DISPLAYCHANGE:
-            if (g_instance->HasActiveWallpaper()) {
-                g_instance->AttachWallpaperWithRetry(true);
+            if (!g_instance->_sessionLocked) {
+                if (g_instance->HasActiveWallpaper()) {
+                    g_instance->AttachWallpaperWithRetry(true);
+                }
+                g_instance->_taskbar.OnDisplayChange();
+                g_instance->SyncTaskbarKeepAliveTimer();
             }
-            g_instance->_taskbar.OnDisplayChange();
-            g_instance->SyncTaskbarKeepAliveTimer();
             return 0;
         case WM_TIMER:
             if (wParam == TIMER_EVAL_DEBOUNCE) {
@@ -650,12 +661,12 @@ private:
                 g_instance->ApplyPauseState(true);
             } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT) {
                 g_instance->_sessionLocked = false;
+                g_instance->EvaluateAutoPause();
                 if (g_instance->HasActiveWallpaper()) {
                     g_instance->AttachWallpaperWithRetry(true);
                 }
                 g_instance->_taskbar.OnSessionLockChanged(false);
                 g_instance->SyncTaskbarKeepAliveTimer();
-                g_instance->EvaluateAutoPause();
                 g_instance->ApplyPauseState(false);
             }
             return 0;
@@ -730,8 +741,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    MFStartup(MF_VERSION);
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT mfHr = MFStartup(MF_VERSION);
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
@@ -748,8 +759,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         app.Shutdown();
     }
 
-    MFShutdown();
-    CoUninitialize();
+    if (SUCCEEDED(mfHr)) MFShutdown();
+    if (SUCCEEDED(coHr)) CoUninitialize();
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }

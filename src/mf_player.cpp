@@ -332,24 +332,28 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
                     BYTE* scan0 = nullptr;
                     LONG pitch = 0;
-                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch != 0) {
-                        MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, fL, fT, fR, fB);
+                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
+                        if (scan0 && pitch != 0) {
+                            MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, fL, fT, fR, fB);
+                            measured = true;
+                        }
                         buf2d->Unlock2D();
-                        measured = true;
                     }
                 }
                 if (!measured) {
                     BYTE* data = nullptr;
                     DWORD maxLen = 0, curLen = 0;
-                    if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen)) && data && curLen >= w * h * 4u) {
-                        LONG stride = static_cast<LONG>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, w * 4u));
-                        if (stride == 0) stride = static_cast<LONG>(w * 4u);
-                        const BYTE* topRow = (stride > 0)
-                            ? data
-                            : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
-                        MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, fL, fT, fR, fB);
+                    if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
+                        if (data && curLen >= w * h * 4u) {
+                            LONG stride = static_cast<LONG>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, w * 4u));
+                            if (stride == 0) stride = static_cast<LONG>(w * 4u);
+                            const BYTE* topRow = (stride > 0)
+                                ? data
+                                : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
+                            MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, fL, fT, fR, fB);
+                            measured = true;
+                        }
                         buf->Unlock();
-                        measured = true;
                     }
                 }
 
@@ -579,6 +583,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _duration = 0.0;
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
     const uint32_t gen = ++_loadGeneration;
+    if (_cropState) _cropState->activeGen.store(gen);
     if (LookupCropCache(path, _contentCrop)) {
         _probedGeneration = gen;
     }

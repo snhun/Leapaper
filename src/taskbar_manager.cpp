@@ -249,30 +249,38 @@ void TaskbarManager::RunTapAttachWorker(DWORD explorerPid) {
         return;
     }
 
-    wchar_t tempDir[MAX_PATH]{};
-    DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
-    fs::path stageDir = (tempLen > 0 && tempLen < MAX_PATH) ? (fs::path(tempDir) / L"Leapaper") : GetAppRoot();
-    fs::create_directories(stageDir, ec);
-
     const auto srcSize = fs::file_size(srcDll, ec);
     const auto srcMtime = fs::last_write_time(srcDll, ec).time_since_epoch().count();
-    const std::wstring stagedName =
-        L"LeapaperTaskbarTAP_" + std::to_wstring(srcSize) + L"_" + std::to_wstring(srcMtime) + L".dll";
-    fs::path stageDll = stageDir / stagedName;
+    fs::path stageDll = srcDll;
 
-    for (const auto& entry : fs::directory_iterator(stageDir, ec)) {
-        if (!entry.is_regular_file()) continue;
-        const std::wstring fn = entry.path().filename().wstring();
-        if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
-            std::error_code rmEc;
-            fs::remove(entry.path(), rmEc);
+    wchar_t tempDir[MAX_PATH]{};
+    DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+    if (tempLen > 0 && tempLen < MAX_PATH) {
+        fs::path stageDir = fs::path(tempDir) / L"Leapaper";
+        fs::create_directories(stageDir, ec);
+
+        const std::wstring stagedName =
+            L"LeapaperTaskbarTAP_" + std::to_wstring(srcSize) + L"_" + std::to_wstring(srcMtime) + L".dll";
+        fs::path candidate = stageDir / stagedName;
+
+        for (const auto& entry : fs::directory_iterator(stageDir, ec)) {
+            std::error_code fEc;
+            if (!entry.is_regular_file(fEc) || fEc) continue;
+            const std::wstring fn = entry.path().filename().wstring();
+            if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
+                std::error_code rmEc;
+                fs::remove(entry.path(), rmEc);
+            }
         }
-    }
 
-    if (!fs::exists(stageDll, ec) || fs::file_size(stageDll, ec) != srcSize) {
         ec.clear();
-        if (!fs::copy_file(srcDll, stageDll, fs::copy_options::overwrite_existing, ec)) {
-            stageDll = srcDll;
+        if (fs::exists(candidate, ec) && fs::file_size(candidate, ec) == srcSize) {
+            stageDll = candidate;
+        } else {
+            ec.clear();
+            if (fs::copy_file(srcDll, candidate, fs::copy_options::overwrite_existing, ec)) {
+                stageDll = candidate;
+            }
         }
     }
 
@@ -368,6 +376,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
         CloseHandle(_tapAttachThread);
         _tapAttachThread = nullptr;
     }
+    if (_tapStopEvt) ResetEvent(_tapStopEvt);
 
     auto* args = new TapAttachArgs{ this, explorerPid };
     _tapAttachThread = CreateThread(nullptr, 0, TapAttachThreadProc, args, 0, nullptr);
@@ -513,8 +522,7 @@ void TaskbarManager::OnTaskbarCreated() {
     // Cancel any in-flight attach worker targeting the old Explorer PID so the new PID attaches immediately.
     if (_tapAttachThread && _tapAttachInProgress.load() && _tapStopEvt) {
         SetEvent(_tapStopEvt);
-        WaitForSingleObject(_tapAttachThread, 500);
-        ResetEvent(_tapStopEvt);
+        WaitForSingleObject(_tapAttachThread, 1500);
     }
     _xamlTapActive.store(false);
     _tapExplorerPid.store(0);
@@ -788,7 +796,7 @@ void TaskbarManager::ResetState() {
     while ((mainBar = FindWindowExW(nullptr, mainBar, L"Shell_TrayWnd", nullptr)) != nullptr) {
         if (IsExplorerWindow(mainBar)) {
             _taskbarType = DetectTaskbarType(mainBar);
-            if (_taskbarType == TaskbarType::XAML) {
+            if (_taskbarType == TaskbarType::XAML && _config.enabled) {
                 DWORD explorerPid = 0;
                 GetWindowThreadProcessId(mainBar, &explorerPid);
                 EnsureXamlTapAttached(explorerPid);

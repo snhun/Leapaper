@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v6";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v7";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -429,6 +429,17 @@ public:
 
         if (mutationType != Add || !_xamlDiag) return S_OK;
 
+        // Fast-reject 99%+ of unrelated Explorer XAML churn (tooltips, badges, animations, text)
+        // before invoking GetIInspectableFromHandle or RoGetActivationFactory.
+        const bool interestingName = element.Name &&
+            (wcscmp(element.Name, L"BackgroundFill") == 0 ||
+             wcscmp(element.Name, L"BackgroundStroke") == 0);
+        const bool interestingType = !element.Type ||
+            wcsstr(element.Type, L"DesktopWindowXamlSource") != nullptr ||
+            wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
+            wcsstr(element.Type, L"TaskbarBackground") != nullptr;
+        if (!interestingName && !interestingType) return S_OK;
+
         ComPtr<IInspectable> insp;
         if (FAILED(_xamlDiag->GetIInspectableFromHandle(element.Handle, &insp)) || !insp) return S_OK;
 
@@ -569,7 +580,6 @@ private:
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
         ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
         DWORD uiThreadId = 0;
-        bool spriteAttached = false;
     };
 
     struct StrokeEntry {
@@ -855,7 +865,6 @@ private:
         }
         entry.spriteVisual.Reset();
         entry.sprite.Reset();
-        entry.spriteAttached = false;
     }
 
     static void FlushHostVisualTree(WUX::IUIElement* hostUi) {
@@ -966,7 +975,6 @@ private:
             if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && SUCCEEDED(hr4)) {
                 entry.sprite = std::move(newSprite);
                 entry.spriteVisual = std::move(newVisual);
-                entry.spriteAttached = true;
                 FlushHostVisualTree(entry.hostUi.Get());
                 return true;
             }
@@ -1004,9 +1012,12 @@ private:
     void StartWatcher() {
         if (_watcherThread) return;
         _stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!_stopEvent) return;
         AddRef();
         _watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, this, 0, nullptr);
         if (!_watcherThread) {
+            CloseHandle(_stopEvent);
+            _stopEvent = nullptr;
             Release();
         }
     }
@@ -1188,9 +1199,9 @@ static DWORD WINAPI SingleAttemptThreadProc(LPVOID param) {
         reinterpret_cast<std::shared_ptr<DiagAttemptCtx>*>(param));
     if (holder && *holder) {
         auto& ctx = *holder;
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ctx->hr.store(ctx->fn(ctx->endpoint, ctx->pid, nullptr, ctx->dllPath, leapaper::CLSID_LeapaperTaskbarTAP, nullptr));
-        CoUninitialize();
+        if (SUCCEEDED(coHr)) CoUninitialize();
     }
     return 0;
 }
@@ -1199,8 +1210,12 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
     wchar_t selfPath[MAX_PATH]{};
     GetModuleFileNameW(g_hInst, selfPath, MAX_PATH);
 
-    HMODULE xamlMod = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!xamlMod) xamlMod = GetModuleHandleW(L"Windows.UI.Xaml.dll");
+    HMODULE xamlMod = GetModuleHandleW(L"Windows.UI.Xaml.dll");
+    bool loadedXaml = false;
+    if (!xamlMod) {
+        xamlMod = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        loadedXaml = (xamlMod != nullptr);
+    }
     if (!xamlMod) {
         g_initStarted.store(false);
         return 0;
@@ -1209,6 +1224,7 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
     auto initDiag = reinterpret_cast<PFN_InitializeXamlDiagnosticsEx>(
         GetProcAddress(xamlMod, "InitializeXamlDiagnosticsEx"));
     if (!initDiag) {
+        if (loadedXaml) FreeLibrary(xamlMod);
         g_initStarted.store(false);
         return 0;
     }
@@ -1234,6 +1250,7 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         Sleep(200);
     }
 
+    if (loadedXaml) FreeLibrary(xamlMod);
     // Allow future attach retries if XAML diagnostics failed to initialize this time.
     if (!g_siteReady.load()) {
         g_initStarted.store(false);

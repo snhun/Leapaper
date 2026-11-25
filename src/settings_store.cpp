@@ -56,7 +56,9 @@ fs::path GetLogsDir() { return GetDataRoot() / L"logs"; }
 std::wstring ToPortablePath(const fs::path& fullPath) {
     std::error_code ec;
     auto root = fs::weakly_canonical(GetAppRoot(), ec);
+    if (ec) return fullPath.wstring();
     auto target = fs::weakly_canonical(fullPath, ec);
+    if (ec) return fullPath.wstring();
     auto rel = fs::relative(target, root, ec);
     if (!ec && !rel.empty() && rel.wstring().rfind(L"..", 0) != 0) {
         auto s = rel.wstring();

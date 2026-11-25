@@ -509,7 +509,7 @@ void SettingsWindow::OnChooseVideo() {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = 4096;
     ofn.lpstrTitle = Tr("OpenDialogTitle", _app->Settings().language);
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (!GetOpenFileNameW(&ofn)) return;
 
@@ -520,10 +520,14 @@ void SettingsWindow::OnChooseVideo() {
         _app->ApplyWallpaper(dest);
         return;
     }
-    ec.clear();
-    if (fs::exists(dest, ec) && fs::file_size(src, ec) == fs::file_size(dest, ec) && !ec) {
-        _app->ApplyWallpaper(dest);
-        return;
+    std::error_code ecDst, ecSrcSz, ecDstSz;
+    if (fs::exists(dest, ecDst) && !ecDst) {
+        const auto srcSz = fs::file_size(src, ecSrcSz);
+        const auto dstSz = fs::file_size(dest, ecDstSz);
+        if (!ecSrcSz && !ecDstSz && srcSz == dstSz) {
+            _app->ApplyWallpaper(dest);
+            return;
+        }
     }
 
     // Start playback immediately from source (zero UI freeze), then copy to portable library in background.

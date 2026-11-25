@@ -41,8 +41,8 @@ static bool IsIgnoredOverlayOrShellProcess(HWND hwnd, const wchar_t* cls) {
     if (!pid) return false;
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) return false;
-    wchar_t path[MAX_PATH]{};
-    DWORD sz = MAX_PATH;
+    wchar_t path[512]{};
+    DWORD sz = 512;
     bool ignored = false;
     if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
         const wchar_t* base = wcsrchr(path, L'\\');
