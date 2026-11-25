@@ -37,14 +37,21 @@ static bool IsWindowCloaked(HWND hwnd) {
 
 static bool IsShellOrDesktopWindow(HWND hwnd) {
     if (!hwnd) return true;
-    if (hwnd == g_cachedProgman || hwnd == g_cachedWorkerW || hwnd == g_cachedDefView) return true;
+    if (hwnd == g_cachedProgman || hwnd == g_cachedWorkerW || hwnd == g_cachedDefView ||
+        hwnd == GetShellWindow() || hwnd == GetDesktopWindow()) {
+        return true;
+    }
     wchar_t cls[64]{};
     if (GetClassNameW(hwnd, cls, 64) > 0) {
         if (wcscmp(cls, L"Progman") == 0 ||
             wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
+            wcscmp(cls, L"SysListView32") == 0 ||
             wcscmp(cls, L"Shell_TrayWnd") == 0 ||
             wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-            wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+            wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+            wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0) {
             return true;
         }
     }
@@ -179,29 +186,34 @@ bool IsOnBatteryPower() {
 }
 
 bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == hostHwnd || fg == settingsHwnd) return false;
+
+    HWND rootFg = GetAncestor(fg, GA_ROOT);
+    if (!rootFg) rootFg = fg;
+    if (rootFg == hostHwnd || rootFg == settingsHwnd) return false;
+    if (IsShellOrDesktopWindow(fg) || IsShellOrDesktopWindow(rootFg)) return false;
+    if (!IsWindowVisible(rootFg) || IsIconic(rootFg)) return false;
+
+    LONG_PTR fgEx = GetWindowLongPtrW(rootFg, GWL_EXSTYLE);
+    if (fgEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
+    if ((fgEx & WS_EX_NOACTIVATE) != 0 && (fgEx & WS_EX_APPWINDOW) == 0) return false;
+    if (IsWindowCloaked(rootFg)) return false;
+
     QUERY_USER_NOTIFICATION_STATE state{};
     if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
         if (state == QUNS_RUNNING_D3D_FULL_SCREEN ||
             state == QUNS_BUSY ||
-            state == QUNS_PRESENTATION_MODE ||
-            state == QUNS_NOT_PRESENT) {
+            state == QUNS_PRESENTATION_MODE) {
             return true;
         }
     }
 
-    HWND fg = GetForegroundWindow();
-    if (!fg || fg == hostHwnd || fg == settingsHwnd || !IsWindowVisible(fg) || IsIconic(fg)) {
-        return false;
-    }
-    LONG_PTR fgEx = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-    if (fgEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
-    if (IsShellOrDesktopWindow(fg) || IsWindowCloaked(fg)) return false;
-
-    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    HMONITOR mon = MonitorFromWindow(rootFg, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
-    RECT winRc = GetVisualWindowRect(fg);
+    RECT winRc = GetVisualWindowRect(rootFg);
     return ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98;
 }
 
