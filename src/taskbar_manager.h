@@ -115,7 +115,7 @@ private:
     void ShutdownTapIpc();
     bool EnsureXamlTapAttached(DWORD explorerPid);
     void RunTapAttachWorker(DWORD explorerPid);
-    void PushTapState(const Appearance& app, bool restoreAll);
+    void PushTapState(const Appearance& app, bool restoreAll, bool force = false);
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
     void InsertTaskbar(HMONITOR mon, HWND hwnd);

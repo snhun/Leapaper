@@ -52,44 +52,6 @@ static void ApplyBackgroundPowerThrottling(bool enableEcoMode) {
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
 }
 
-static bool ReadPersonalizeDword(const wchar_t* valueName, DWORD& outVal) {
-    DWORD sz = sizeof(outVal);
-    return RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        valueName,
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &outVal,
-        &sz) == ERROR_SUCCESS;
-}
-
-static bool WritePersonalizeTheme(DWORD systemUsesLight, DWORD appsUseLight) {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            0,
-            KEY_SET_VALUE,
-            &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
-    RegSetValueExW(hKey, L"SystemUsesLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&systemUsesLight), sizeof(DWORD));
-    RegSetValueExW(hKey, L"AppsUseLightTheme", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&appsUseLight), sizeof(DWORD));
-    RegCloseKey(hKey);
-
-    DWORD_PTR res = 0;
-    SendMessageTimeoutW(
-        HWND_BROADCAST,
-        WM_SETTINGCHANGE,
-        0,
-        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"),
-        SMTO_ABORTIFHUNG,
-        300,
-        &res);
-    return true;
-}
-
 static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
     TaskbarConfig cfg{};
     cfg.enabled = s.taskbarEnabled;
@@ -109,7 +71,6 @@ public:
     bool Initialize() {
         SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         ApplyBackgroundPowerThrottling(false);
-        ApplyCustomTaskbarIconTheme();
         _settings = LoadSettings();
         SyncAutoStartRegistry(_settings.autoStart);
 
@@ -239,7 +200,6 @@ public:
         if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
         if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
         _taskbar.Shutdown();
-        RestoreCustomTaskbarIconTheme();
         if (_trayHwnd) {
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
@@ -257,24 +217,6 @@ public:
     }
 
 private:
-    void ApplyCustomTaskbarIconTheme() {
-        DWORD sysLight = 0, appsLight = 1;
-        const bool hasSys  = ReadPersonalizeDword(L"SystemUsesLightTheme", sysLight);
-        const bool hasApps = ReadPersonalizeDword(L"AppsUseLightTheme", appsLight);
-        if (hasSys && hasApps && sysLight == 0 && appsLight == 1) {
-            return;
-        }
-        _origSystemLight = hasSys ? sysLight : 1;
-        _origAppsLight = hasApps ? appsLight : 1;
-        _savedThemeValid = WritePersonalizeTheme(0, 1);
-    }
-
-    void RestoreCustomTaskbarIconTheme() {
-        if (!_savedThemeValid) return;
-        _savedThemeValid = false;
-        WritePersonalizeTheme(_origSystemLight, _origAppsLight);
-    }
-
     uint8_t CurrentAutoPauseMask() const {
         return static_cast<uint8_t>(
             (_settings.pauseOnFullscreen ? 1u : 0u) |
@@ -638,9 +580,6 @@ private:
     bool _sessionLocked = false;
     bool _evalPending = false;
     uint8_t _lastAutoPauseMask = 0;
-    bool _savedThemeValid = false;
-    DWORD _origSystemLight = 1;
-    DWORD _origAppsLight = 1;
 };
 
 } // namespace leapaper

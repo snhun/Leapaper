@@ -354,7 +354,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     return false;
 }
 
-void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll) {
+void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool force) {
     if (!_tapView) return;
     const uint32_t nextEnabled = (_config.enabled && !restoreAll) ? 1u : 0u;
     const uint32_t nextStyle   = static_cast<uint32_t>(app.style);
@@ -363,7 +363,8 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll) {
     const uint32_t nextRestore = restoreAll ? 1u : 0u;
 
     auto* st = reinterpret_cast<TapSharedState*>(_tapView);
-    if (st->version == kTapIpcVersion &&
+    if (!force &&
+        st->version == kTapIpcVersion &&
         st->hostPid == GetCurrentProcessId() &&
         st->enabled == nextEnabled &&
         st->style == nextStyle &&
@@ -696,7 +697,7 @@ void TaskbarManager::InsertTaskbar(HMONITOR mon, HWND hwnd) {
     if (_taskbarType == TaskbarType::Mixed) {
         info.workerWWindow = FindWindowExW(hwnd, nullptr, L"WorkerW", nullptr);
         info.innerXamlContent = FindWindowExW(hwnd, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", L"DesktopWindowXamlSource");
-    } else if (_taskbarType == TaskbarType::Classic) {
+    } else if (_taskbarType == TaskbarType::Classic || _taskbarType == TaskbarType::XAML) {
         if (HWND trayNotify = FindWindowExW(hwnd, nullptr, L"TrayNotifyWnd", nullptr)) {
             info.peekWindow = FindWindowExW(trayNotify, nullptr, L"TrayShowDesktopButtonWClass", nullptr);
         }
@@ -970,8 +971,11 @@ void TaskbarManager::RefreshAttribute(HMONITOR mon, MonitorInfo& info, bool forc
     const Appearance app = ResolveAppearance(mon, info);
 
     if (_taskbarType == TaskbarType::XAML) {
+        if (tbCopy.peekWindow && !_peekActive) {
+            ApplyAeroPeekVisibility(tbCopy, !(_config.enabled && app.style == TaskbarStyle::Clear));
+        }
         if (_tapView) {
-            PushTapState(app, false);
+            PushTapState(app, false, force);
         }
         return;
     }
@@ -998,7 +1002,14 @@ void TaskbarManager::RefreshAllAttributes(bool force) {
                     }
                 }
             }
-            PushTapState(ResolveAppearance(chosen->first, chosen->second), false);
+            const Appearance app = ResolveAppearance(chosen->first, chosen->second);
+            const bool showPeek = !(_config.enabled && app.style == TaskbarStyle::Clear);
+            for (const auto& [mon, info] : _taskbars) {
+                if (info.taskbar.peekWindow && !_peekActive) {
+                    ApplyAeroPeekVisibility(info.taskbar, showPeek);
+                }
+            }
+            PushTapState(app, false, force);
         }
         return;
     }
@@ -1009,9 +1020,14 @@ void TaskbarManager::RefreshAllAttributes(bool force) {
 
 void TaskbarManager::ReturnToStock() {
     if (_taskbarType == TaskbarType::XAML) {
+        for (const auto& [mon, info] : _taskbars) {
+            if (info.taskbar.peekWindow) {
+                ApplyAeroPeekVisibility(info.taskbar, true);
+            }
+        }
         if (_tapView) {
             Appearance normal{ TaskbarStyle::Normal, true };
-            PushTapState(normal, true);
+            PushTapState(normal, true, true);
         }
         return;
     }

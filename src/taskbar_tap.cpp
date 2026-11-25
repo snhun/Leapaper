@@ -20,7 +20,6 @@
 #include <windows.ui.xaml.media.h>
 #include <wrl/client.h>
 #include <atomic>
-#include <cstdio>
 #include <cwchar>
 #include <mutex>
 #include <unordered_map>
@@ -67,22 +66,6 @@ public:
 private:
     HSTRING _h = nullptr;
 };
-
-static bool IsSystemLightTheme() {
-    DWORD light = 0;
-    DWORD sz = sizeof(light);
-    if (RegGetValueW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            L"SystemUsesLightTheme",
-            RRF_RT_REG_DWORD,
-            nullptr,
-            &light,
-            &sz) == ERROR_SUCCESS) {
-        return light != 0;
-    }
-    return false;
-}
 
 static ComPtr<WF::IPropertyValueStatics> GetPropertyValueStatics() {
     HStringRef cls(RuntimeClass_Windows_Foundation_PropertyValue);
@@ -422,6 +405,7 @@ public:
             if (it != _handleToKey.end()) {
                 _fills.erase(it->second);
                 _strokes.erase(it->second);
+                _themeRoots.erase(it->second);
                 _handleToKey.erase(it);
             }
             return S_OK;
@@ -442,6 +426,7 @@ public:
             if (SUCCEEDED(xamlSource->get_Content(&content)) && content) {
                 ComPtr<WUX::IDependencyObject> rootDep;
                 if (SUCCEEDED(content.As(&rootDep)) && rootDep) {
+                    RegisterThemeRoot(rootDep.Get(), element.Handle);
                     WalkSubtree(rootDep.Get(), vth.Get(), 0);
                 }
             }
@@ -475,6 +460,7 @@ public:
 
         std::vector<FillEntry> fillsCopy;
         std::vector<StrokeEntry> strokesCopy;
+        std::vector<ThemeRootEntry> rootsCopy;
         {
             std::lock_guard<std::mutex> lock(_mtx);
             for (const auto& [h, entry] : _fills) {
@@ -483,8 +469,14 @@ public:
             for (const auto& [h, entry] : _strokes) {
                 if (entry.uiThreadId == tid) strokesCopy.push_back(entry);
             }
+            for (const auto& [h, entry] : _themeRoots) {
+                if (entry.uiThreadId == tid) rootsCopy.push_back(entry);
+            }
         }
 
+        for (auto& entry : rootsCopy) {
+            ApplyThemeRootOnUiThread(entry, st);
+        }
         for (auto& entry : fillsCopy) {
             ApplyFillOnUiThread(entry, st);
         }
@@ -492,7 +484,7 @@ public:
             ApplyStrokeOnUiThread(entry, st);
         }
 
-        if (!fillsCopy.empty() || !strokesCopy.empty()) {
+        if (!fillsCopy.empty() || !strokesCopy.empty() || !rootsCopy.empty()) {
             std::lock_guard<std::mutex> lock(_mtx);
             for (const auto& updated : fillsCopy) {
                 auto it = _fills.find(updated.key);
@@ -501,6 +493,10 @@ public:
             for (const auto& updated : strokesCopy) {
                 auto it = _strokes.find(updated.key);
                 if (it != _strokes.end()) it->second = updated;
+            }
+            for (const auto& updated : rootsCopy) {
+                auto it = _themeRoots.find(updated.key);
+                if (it != _themeRoots.end()) it->second = updated;
             }
         }
     }
@@ -527,9 +523,6 @@ private:
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
         ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
         DWORD uiThreadId = 0;
-        uint32_t lastStyle = 0xFFFFFFFFu;
-        bool lastLight = false;
-        bool brushThemeLight = false;
         bool spriteAttached = false;
     };
 
@@ -538,6 +531,13 @@ private:
         ComPtr<WUX::IUIElement> ui;
         DWORD uiThreadId = 0;
         int lastShowBorder = -1;
+    };
+
+    struct ThemeRootEntry {
+        InstanceHandle key = 0;
+        ComPtr<WUX::IFrameworkElement2> fe2;
+        DWORD uiThreadId = 0;
+        int lastDark = -1;
     };
 
     static LRESULT CALLBACK UiDispatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -622,6 +622,42 @@ private:
         }
     }
 
+    void RegisterThemeRoot(WUX::IDependencyObject* depObj, InstanceHandle fallbackKey) {
+        if (!depObj) return;
+        ComPtr<WUX::IFrameworkElement2> fe2;
+        if (FAILED(depObj->QueryInterface(IID_PPV_ARGS(&fe2))) || !fe2) return;
+
+        EnsureUiWindowForCurrentThread();
+        const DWORD tid = GetCurrentThreadId();
+
+        ComPtr<IUnknown> unk;
+        depObj->QueryInterface(IID_PPV_ARGS(&unk));
+        InstanceHandle key = unk ? reinterpret_cast<InstanceHandle>(unk.Get()) : fallbackKey;
+
+        ThemeRootEntry entry{};
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            _handleToKey[fallbackKey] = key;
+            auto it = _themeRoots.find(key);
+            if (it == _themeRoots.end()) {
+                entry.key = key;
+                entry.fe2 = fe2;
+                entry.uiThreadId = tid;
+                _themeRoots[key] = entry;
+            } else {
+                it->second.uiThreadId = tid;
+                entry = it->second;
+            }
+        }
+        leapaper::TapSharedState st{};
+        if (ReadSharedState(st)) {
+            ApplyThemeRootOnUiThread(entry, st);
+            std::lock_guard<std::mutex> lock(_mtx);
+            auto it = _themeRoots.find(key);
+            if (it != _themeRoots.end()) it->second = entry;
+        }
+    }
+
     void TryRegisterElement(WUX::IDependencyObject* depObj, InstanceHandle fallbackKey, WUXM::IVisualTreeHelperStatics* vth) {
         if (!depObj) return;
         ComPtr<WUX::IFrameworkElement> fe;
@@ -656,6 +692,22 @@ private:
                 ComPtr<WUX::IDependencyObject> parentDep;
                 if (SUCCEEDED(vth->GetParent(depObj, &parentDep)) && parentDep) {
                     parentDep.As(&parentUi);
+                }
+                // Walk up to the highest FrameworkElement2 ancestor (TaskbarFrame / RootGrid)
+                // so we can force ElementTheme_Dark (white taskbar icons) without editing Windows Color Mode.
+                ComPtr<WUX::IDependencyObject> cur = depObj;
+                ComPtr<WUX::IDependencyObject> topRoot;
+                for (int depth = 0; depth < 16 && cur; ++depth) {
+                    ComPtr<WUX::IDependencyObject> up;
+                    if (FAILED(vth->GetParent(cur.Get(), &up)) || !up) break;
+                    ComPtr<WUX::IFrameworkElement2> fe2Check;
+                    if (SUCCEEDED(up.As(&fe2Check)) && fe2Check) {
+                        topRoot = up;
+                    }
+                    cur = up;
+                }
+                if (topRoot) {
+                    RegisterThemeRoot(topRoot.Get(), reinterpret_cast<InstanceHandle>(topRoot.Get()));
                 }
             }
 
@@ -766,6 +818,17 @@ private:
         return entry.sprite != nullptr && entry.spriteVisual != nullptr;
     }
 
+    static void ResetFillResources(FillEntry& entry) {
+        entry.cachedBlurBrush.Reset();
+        entry.cachedAcrylicBrush.Reset();
+        entry.cachedOpaqueBrush.Reset();
+        entry.spriteVisual.Reset();
+        entry.sprite.Reset();
+        entry.sharedBackdrop.Reset();
+        entry.compositor.Reset();
+        entry.spriteAttached = false;
+    }
+
     static void HideSprite(FillEntry& entry) {
         if (entry.spriteVisual) {
             entry.spriteVisual->put_IsVisible(FALSE);
@@ -773,26 +836,27 @@ private:
         if (entry.sprite) {
             entry.sprite->put_Brush(nullptr);
         }
+        if (entry.spriteAttached && entry.hostUi) {
+            SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr);
+            entry.spriteAttached = false;
+        }
+    }
+
+    static void ApplyThemeRootOnUiThread(ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
+        if (!entry.fe2) return;
+        const int wantDark = (st.enabled && !st.restoreAll && st.style != leapaper::TAP_STYLE_NORMAL) ? 1 : 0;
+        if (entry.lastDark == wantDark) return;
+        const HRESULT hr = entry.fe2->put_RequestedTheme(
+            wantDark ? WUX::ElementTheme_Dark : WUX::ElementTheme_Default);
+        if (SUCCEEDED(hr)) {
+            entry.lastDark = wantDark;
+        }
     }
 
     static void ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st) {
         if (!entry.fillUi || !entry.hostUi) return;
 
         const uint32_t effStyle = (!st.enabled || st.restoreAll) ? leapaper::TAP_STYLE_NORMAL : st.style;
-        const bool light = IsSystemLightTheme();
-        if (entry.lastStyle == effStyle && entry.lastLight == light) {
-            return;
-        }
-
-        // Invalidate theme-dependent cached brushes only when system Light/Dark theme actually flips
-        if (entry.brushThemeLight != light) {
-            entry.cachedAcrylicBrush.Reset();
-            entry.cachedOpaqueBrush.Reset();
-            entry.brushThemeLight = light;
-        }
-
-        entry.lastStyle = effStyle;
-        entry.lastLight = light;
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
             HideSprite(entry);
@@ -806,32 +870,49 @@ private:
             return;
         }
 
-        if (!EnsureSpriteAndCompositor(entry)) return;
+        // Always re-assert brush/visibility on generation update, with automatic recovery
+        // if DWM/Explorer invalidated the Compositor or SpriteVisual.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!EnsureSpriteAndCompositor(entry)) {
+                ResetFillResources(entry);
+                continue;
+            }
 
-        ComPtr<WUC::ICompositionBrush> targetBrush;
-        if (effStyle == leapaper::TAP_STYLE_BLUR) {
-            if (!entry.cachedBlurBrush) {
-                entry.cachedBlurBrush = CreateBackdropEffectBrush(
-                    entry.compositor.Get(), entry.sharedBackdrop.Get(), false, light);
+            // Taskbar icons are forced to ElementTheme_Dark (white) while custom styles are active,
+            // so dark-tinted Acrylic/Opaque always provides crisp contrast.
+            constexpr bool kLightTint = false;
+            ComPtr<WUC::ICompositionBrush> targetBrush;
+            if (effStyle == leapaper::TAP_STYLE_BLUR) {
+                if (!entry.cachedBlurBrush) {
+                    entry.cachedBlurBrush = CreateBackdropEffectBrush(
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), false, kLightTint);
+                }
+                targetBrush = entry.cachedBlurBrush;
+            } else if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
+                if (!entry.cachedAcrylicBrush) {
+                    entry.cachedAcrylicBrush = CreateBackdropEffectBrush(
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), true, kLightTint);
+                }
+                targetBrush = entry.cachedAcrylicBrush;
+            } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
+                if (!entry.cachedOpaqueBrush) {
+                    entry.cachedOpaqueBrush = CreateOpaqueThemeBrush(entry.compositor.Get(), kLightTint);
+                }
+                targetBrush = entry.cachedOpaqueBrush;
             }
-            targetBrush = entry.cachedBlurBrush;
-        } else if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
-            if (!entry.cachedAcrylicBrush) {
-                entry.cachedAcrylicBrush = CreateBackdropEffectBrush(
-                    entry.compositor.Get(), entry.sharedBackdrop.Get(), true, light);
-            }
-            targetBrush = entry.cachedAcrylicBrush;
-        } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
-            if (!entry.cachedOpaqueBrush) {
-                entry.cachedOpaqueBrush = CreateOpaqueThemeBrush(entry.compositor.Get(), light);
-            }
-            targetBrush = entry.cachedOpaqueBrush;
-        }
 
-        if (targetBrush) {
-            entry.fillUi->put_Opacity(0.0);
-            entry.sprite->put_Brush(targetBrush.Get());
-            entry.spriteVisual->put_IsVisible(TRUE);
+            if (!targetBrush) {
+                ResetFillResources(entry);
+                continue;
+            }
+
+            HRESULT hr1 = entry.fillUi->put_Opacity(0.0);
+            HRESULT hr2 = entry.sprite->put_Brush(targetBrush.Get());
+            HRESULT hr3 = entry.spriteVisual->put_IsVisible(TRUE);
+            if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3)) {
+                return;
+            }
+            ResetFillResources(entry);
         }
     }
 
@@ -953,6 +1034,7 @@ private:
     std::unordered_map<InstanceHandle, InstanceHandle> _handleToKey;
     std::unordered_map<InstanceHandle, FillEntry> _fills;
     std::unordered_map<InstanceHandle, StrokeEntry> _strokes;
+    std::unordered_map<InstanceHandle, ThemeRootEntry> _themeRoots;
 
     std::mutex _ipcMtx;
     HANDLE _ipcMap = nullptr;
