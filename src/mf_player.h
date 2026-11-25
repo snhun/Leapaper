@@ -19,6 +19,7 @@ static constexpr UINT WM_MF_SEEKED       = WM_APP + 14;
 static constexpr UINT WM_MF_CROP_READY   = WM_APP + 15;
 
 class DCompEngineNotify;
+struct SharedCropResult;
 
 class MediaFoundationPlayer {
 public:
@@ -62,7 +63,6 @@ private:
     std::atomic<uint32_t> _loadGeneration{ 0 };
     std::atomic<bool> _shuttingDown{ false };
     MFVideoNormalizedRect _contentCrop{ 0.0f, 0.0f, 1.0f, 1.0f };
-    struct SharedCropResult;
     std::shared_ptr<SharedCropResult> _cropState;
 
     Microsoft::WRL::ComPtr<ID3D11Device> _d3dDevice;

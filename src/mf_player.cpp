@@ -93,7 +93,7 @@ public:
     }
 };
 
-struct MediaFoundationPlayer::SharedCropResult {
+struct SharedCropResult {
     std::mutex mtx;
     uint32_t generation = 0;
     MFVideoNormalizedRect rect{ 0.0f, 0.0f, 1.0f, 1.0f };
@@ -159,7 +159,7 @@ struct CropProbeArgs {
     std::wstring path;
     HWND notifyHwnd = nullptr;
     uint32_t generation = 0;
-    std::shared_ptr<MediaFoundationPlayer::SharedCropResult> result;
+    std::shared_ptr<SharedCropResult> result;
 };
 
 static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
