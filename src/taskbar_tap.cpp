@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v4";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v5";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -310,10 +310,6 @@ static ComPtr<WUC::ICompositionBrush> CreateColorBrush(WUC::ICompositor* composi
     return brush;
 }
 
-static ComPtr<WUC::ICompositionBrush> CreateClearBrush(WUC::ICompositor* compositor) {
-    return CreateColorBrush(compositor, ABI::Windows::UI::Color{ 0, 0, 0, 0 });
-}
-
 static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor) {
     return CreateColorBrush(compositor, ABI::Windows::UI::Color{ 255, 32, 32, 32 });
 }
@@ -569,7 +565,6 @@ private:
         ComPtr<WUC::ICompositionBrush> sharedBackdrop;
         ComPtr<WUC::ISpriteVisual> sprite;
         ComPtr<WUC::IVisual> spriteVisual;
-        ComPtr<WUC::ICompositionBrush> cachedClearBrush;
         ComPtr<WUC::ICompositionBrush> cachedBlurBrush;
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
         ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
@@ -831,7 +826,7 @@ private:
         return out.version == leapaper::kTapIpcVersion;
     }
 
-    static bool EnsureSpriteAndCompositor(FillEntry& entry) {
+    static bool EnsureCompositor(FillEntry& entry) {
         if (!entry.compositor) {
             entry.compositor = GetCompositorForElement(entry.hostUi.Get());
             if (!entry.compositor) return false;
@@ -845,55 +840,37 @@ private:
                 }
             }
         }
-        if (!entry.sprite) {
-            if (FAILED(entry.compositor->CreateSpriteVisual(&entry.sprite)) || !entry.sprite) return false;
-            entry.sprite.As(&entry.spriteVisual);
-            ComPtr<WUC::IVisual2> visual2;
-            if (SUCCEEDED(entry.spriteVisual.As(&visual2)) && visual2) {
-                WFN::Vector2 relSize{ 1.0f, 1.0f };
-                visual2->put_RelativeSizeAdjustment(relSize);
-            }
-        }
-        if (!entry.sprite || !entry.spriteVisual) return false;
-
-        // Only call SetElementChildVisual when not already attached: calling it again with
-        // an already-parented SpriteVisual returns E_INVALIDARG in WinRT XAML.
-        if (!entry.spriteAttached) {
-            if (FAILED(SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get()))) {
-                return false;
-            }
-            entry.spriteAttached = true;
-        }
-        return true;
+        return entry.compositor != nullptr;
     }
 
-    static void ResetFillResources(FillEntry& entry) {
-        if (entry.hostUi) {
-            SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr);
-        }
-        entry.cachedClearBrush.Reset();
-        entry.cachedBlurBrush.Reset();
-        entry.cachedAcrylicBrush.Reset();
-        entry.cachedOpaqueBrush.Reset();
-        entry.spriteVisual.Reset();
-        entry.sprite.Reset();
-        entry.sharedBackdrop.Reset();
-        entry.compositor.Reset();
-        entry.spriteAttached = false;
-    }
-
-    static void HideSprite(FillEntry& entry) {
+    static void DetachAndReleaseSprite(FillEntry& entry) {
         if (entry.spriteVisual) {
             entry.spriteVisual->put_IsVisible(FALSE);
         }
         if (entry.sprite) {
             entry.sprite->put_Brush(nullptr);
         }
-        // Always detach unconditionally so no orphaned SpriteVisual can remain on hostUi.
         if (entry.hostUi) {
             SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr);
         }
+        entry.spriteVisual.Reset();
+        entry.sprite.Reset();
         entry.spriteAttached = false;
+    }
+
+    static void FlushHostVisualTree(WUX::IUIElement* hostUi) {
+        if (!hostUi) return;
+        hostUi->InvalidateArrange();
+        hostUi->UpdateLayout();
+    }
+
+    static void ResetFillResources(FillEntry& entry) {
+        DetachAndReleaseSprite(entry);
+        entry.cachedBlurBrush.Reset();
+        entry.cachedAcrylicBrush.Reset();
+        entry.cachedOpaqueBrush.Reset();
+        entry.sharedBackdrop.Reset();
+        entry.compositor.Reset();
     }
 
     static bool ApplyThemeRootOnUiThread(const ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
@@ -911,30 +888,33 @@ private:
             : st.style;
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
-            HideSprite(entry);
+            DetachAndReleaseSprite(entry);
             if (!st.enabled || st.restoreAll || st.hostExiting) {
                 // Disabled or host exited: release all cached Composition/D2D GPU resources in explorer.exe
                 ResetFillResources(entry);
             }
             HRESULT hr = entry.fillUi->put_Opacity(1.0);
+            FlushHostVisualTree(entry.hostUi.Get());
             return !IsDeadObjectHr(hr);
         }
 
-        // Handle all 4 custom styles (Clear/Blur/Acrylic/Opaque) through the same persistent
-        // SpriteVisual brush-swap path so Blur/Opaque -> Clear commits immediately in DWM.
+        if (effStyle == leapaper::TAP_STYLE_CLEAR) {
+            DetachAndReleaseSprite(entry);
+            HRESULT hr = entry.fillUi->put_Opacity(0.0);
+            FlushHostVisualTree(entry.hostUi.Get());
+            return !IsDeadObjectHr(hr);
+        }
+
+        // For Blur / Acrylic / Opaque: keep expensive D2D effect brushes cached, but always bind a
+        // fresh SpriteVisual after detaching the old one so DWM never holds stale Effect/Color state.
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!EnsureSpriteAndCompositor(entry)) {
+            if (!EnsureCompositor(entry)) {
                 ResetFillResources(entry);
                 continue;
             }
 
             ComPtr<WUC::ICompositionBrush> targetBrush;
-            if (effStyle == leapaper::TAP_STYLE_CLEAR) {
-                if (!entry.cachedClearBrush) {
-                    entry.cachedClearBrush = CreateClearBrush(entry.compositor.Get());
-                }
-                targetBrush = entry.cachedClearBrush;
-            } else if (effStyle == leapaper::TAP_STYLE_BLUR) {
+            if (effStyle == leapaper::TAP_STYLE_BLUR) {
                 if (!entry.cachedBlurBrush) {
                     entry.cachedBlurBrush = CreateBackdropEffectBrush(
                         entry.compositor.Get(), entry.sharedBackdrop.Get(), false);
@@ -958,13 +938,33 @@ private:
                 continue;
             }
 
+            DetachAndReleaseSprite(entry);
+
+            ComPtr<WUC::ISpriteVisual> newSprite;
+            ComPtr<WUC::IVisual> newVisual;
+            if (FAILED(entry.compositor->CreateSpriteVisual(&newSprite)) || !newSprite ||
+                FAILED(newSprite.As(&newVisual)) || !newVisual) {
+                ResetFillResources(entry);
+                continue;
+            }
+            ComPtr<WUC::IVisual2> visual2;
+            if (SUCCEEDED(newVisual.As(&visual2)) && visual2) {
+                WFN::Vector2 relSize{ 1.0f, 1.0f };
+                visual2->put_RelativeSizeAdjustment(relSize);
+            }
+
             HRESULT hr1 = entry.fillUi->put_Opacity(0.0);
-            HRESULT hr2 = entry.sprite->put_Brush(targetBrush.Get());
-            HRESULT hr3 = entry.spriteVisual->put_IsVisible(TRUE);
-            if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3)) {
+            HRESULT hr2 = newSprite->put_Brush(targetBrush.Get());
+            HRESULT hr3 = newVisual->put_IsVisible(TRUE);
+            HRESULT hr4 = SetElementChildBackdropVisual(entry.hostUi.Get(), newVisual.Get());
+            if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && SUCCEEDED(hr4)) {
+                entry.sprite = std::move(newSprite);
+                entry.spriteVisual = std::move(newVisual);
+                entry.spriteAttached = true;
+                FlushHostVisualTree(entry.hostUi.Get());
                 return true;
             }
-            if (IsDeadObjectHr(hr1)) {
+            if (IsDeadObjectHr(hr1) || IsDeadObjectHr(hr4)) {
                 ResetFillResources(entry);
                 return false;
             }
