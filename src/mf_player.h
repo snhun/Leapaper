@@ -56,6 +56,7 @@ private:
     bool RebuildPipeline(HWND hostHwnd);
     bool TryRestartPlayback();
     void TearDown();
+    void MaybeStartBorderCropProbe();
     void StartBorderCropProbe(const std::wstring& path, uint32_t generation);
 
     HWND _hostHwnd = nullptr;
@@ -75,6 +76,8 @@ private:
     DWORD _lastVideoH = 0;
     std::atomic<uint32_t> _loadGeneration{ 0 };
     uint32_t _probedGeneration = 0;
+    bool _cropNeedsBind = false;
+    uint32_t _endedFallbackLoggedGen = 0;
     ULONGLONG _lastErrorRecoverTick = 0;
     ULONGLONG _lastRestartAttemptTick = 0;
     uint8_t _consecutiveErrorRecovers = 0;

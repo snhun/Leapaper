@@ -53,6 +53,15 @@ static void DiscardQueuedEngineMessages(HWND hwnd) {
     }
 }
 
+// Diagnostics are opt-in; never log on the normal playback callback path.
+static bool LoopTraceEnabled() {
+    static const bool enabled = [] {
+        wchar_t raw[2]{};
+        return GetEnvironmentVariableW(L"LEAPAPER_TRACE_LOOP", raw, ARRAYSIZE(raw)) == 1 && raw[0] == L'1';
+    }();
+    return enabled;
+}
+
 class DCompEngineNotify final : public IMFMediaEngineNotify {
     LONG _ref = 1;
     std::atomic<HWND> _notifyHwnd;
@@ -81,6 +90,21 @@ public:
         return r;
     }
     STDMETHODIMP EventNotify(DWORD event, DWORD_PTR param1, DWORD) override {
+        if (LoopTraceEnabled()) {
+            switch (event) {
+            case MF_MEDIA_ENGINE_EVENT_PLAYING:
+            case MF_MEDIA_ENGINE_EVENT_WAITING:
+            case MF_MEDIA_ENGINE_EVENT_SEEKING:
+            case MF_MEDIA_ENGINE_EVENT_SEEKED:
+            case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
+            case MF_MEDIA_ENGINE_EVENT_ENDED:
+                AppendLog(L"Media Engine loop trace: event=" + std::to_wstring(event) +
+                          L" tick=" + std::to_wstring(GetTickCount64()));
+                break;
+            default:
+                break;
+            }
+        }
         HWND hwnd = _notifyHwnd.load();
         switch (event) {
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
@@ -816,6 +840,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _lastVideoW = 0;
     _lastVideoH = 0;
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
+    _cropNeedsBind = false;
     const uint32_t gen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(gen);
     // Per-source state starts clean and is only advanced by events of the source about to be set.
@@ -831,6 +856,16 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
         _sourceFailed.store(true);
         AppendLog(L"IMFMediaEngine::SetSource failed for: " + path);
         return false;
+    }
+
+    // Keep the loop inside Media Engine. An application seek per cycle would
+    // re-prime the decoder and a pre-EOS seek would also cut off the clip's tail.
+    if (!_engineEx->GetLoop()) {
+        const HRESULT loopHr = _engineEx->SetLoop(TRUE);
+        if (FAILED(loopHr) || LoopTraceEnabled()) {
+            AppendLog(FAILED(loopHr) ? L"Media Engine: could not arm native looping."
+                                    : L"Media Engine: re-armed native looping after SetSource.");
+        }
     }
 
     // Let the asynchronous source open start before consulting the border cache.
@@ -895,7 +930,8 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
         nr = _cropState->rect;
     }
     _contentCrop = nr;
-    BindDirectCompositionSurface(true);
+    if (!_paused.load()) BindDirectCompositionSurface(true);
+    else _cropNeedsBind = true;
 }
 
 void MediaFoundationPlayer::OnMetadataReady() {
@@ -915,13 +951,18 @@ void MediaFoundationPlayer::OnFirstFrameReady() {
     _lastRestartAttemptTick = 0;
     // A decoded frame proves the source is playable (including after device loss).
     _sourceFailed.store(false);
-    _presentedFrame.store(true);
-    BindDirectCompositionSurface(true);
+    // Subsequent first-frame notifications only need a rebind if the
+    // swapchain or geometry actually changed.
+    const bool firstPresentation = !_presentedFrame.exchange(true);
+    BindDirectCompositionSurface(firstPresentation);
+    MaybeStartBorderCropProbe();
+}
+
+void MediaFoundationPlayer::MaybeStartBorderCropProbe() {
     const uint32_t gen = _loadGeneration.load();
-    if (_probedGeneration != gen && !_currentPath.empty()) {
-        _probedGeneration = gen;
-        StartBorderCropProbe(_currentPath, gen);
-    }
+    if (_paused.load() || !_presentedFrame.load() || _probedGeneration == gen || _currentPath.empty()) return;
+    _probedGeneration = gen;
+    StartBorderCropProbe(_currentPath, gen);
 }
 
 // Status semantics (both are per-load and only meaningful until the next LoadFile/Shutdown):
@@ -942,11 +983,20 @@ bool MediaFoundationPlayer::IsSourceFailed() const {
     return _sourceFailed.load(std::memory_order_acquire);
 }
 
+// ENDED is normally suppressed when native looping is enabled. Keep a fallback
+// for a real end of stream, not for stale notifications after a source switch.
 void MediaFoundationPlayer::OnPlaybackEnded() {
-    // Native looping avoids pre-emptively flushing the decoder and cutting off the end of the video.
-    if (_engineEx && !_paused.load() && _hasVideo.load() && _engineEx->IsEnded()) {
-        _engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
-        _engineEx->Play();
+    if (_shuttingDown.load() || !_engineEx || _paused.load() || !_hasVideo.load()) return;
+    // A queued ENDED may come from the source we just replaced; only act on a genuinely ended one.
+    if (!_engineEx->IsEnded()) return;
+    _engineEx->SetLoop(TRUE);
+    _engineEx->SetCurrentTime(0.0);
+    _engineEx->Play();
+    const uint32_t gen = _loadGeneration.load(std::memory_order_acquire);
+    if (_endedFallbackLoggedGen != gen) {
+        _endedFallbackLoggedGen = gen;
+        AppendLog(L"Loop used the ENDED restart path (loop flag was off for this source); "
+                  L"re-armed from the start of the source.");
     }
 }
 
@@ -1059,8 +1109,14 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
         return;
     }
     if (!_engineEx || !_hasVideo.load()) return;  // no source loaded yet: LoadFile applies autoplay
+    // A pause that landed on the last frame can leave the engine ended; resuming then has to start
+    // a new cycle explicitly, otherwise the wallpaper stays frozen on that frame forever. One state
+    // query per resume, and only an ended engine pays for the seek.
+    if (_engineEx->IsEnded()) _engineEx->SetCurrentTime(0.0);
     _engineEx->Play();
-    BindDirectCompositionSurface();
+    BindDirectCompositionSurface(_cropNeedsBind);
+    _cropNeedsBind = false;
+    MaybeStartBorderCropProbe();
 }
 
 void MediaFoundationPlayer::SetMuted(bool muted) {

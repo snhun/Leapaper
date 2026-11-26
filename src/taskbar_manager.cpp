@@ -136,7 +136,11 @@ bool TaskbarManager::InitTapIpc() {
         _tapMap = nullptr;
         return false;
     }
-    _tapUpdateEvt   = CreateEventW(nullptr, FALSE, FALSE, kTapUpdateEvtName);
+    wchar_t updateName[128]{};
+    FormatTapUpdateEventName(_tapDllHash, updateName, ARRAYSIZE(updateName));
+    _tapUpdateEvt   = CreateEventW(nullptr, FALSE, FALSE, updateName);
+    _tapLegacyUpdateEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, kTapUpdateEvtName);
+    _tapPreviousNotified = false;
     _tapRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, kTapRestoredEvtName);
     _tapStopEvt     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!_tapUpdateEvt || !_tapRestoredEvt || !_tapStopEvt) {
@@ -144,6 +148,7 @@ bool TaskbarManager::InitTapIpc() {
         UnmapViewOfFile(_tapView);
         CloseHandle(_tapMap);
         if (_tapUpdateEvt) CloseHandle(_tapUpdateEvt);
+        if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
         if (_tapRestoredEvt) CloseHandle(_tapRestoredEvt);
         if (_tapStopEvt) CloseHandle(_tapStopEvt);
         _tapMap = _tapUpdateEvt = _tapRestoredEvt = _tapStopEvt = nullptr;
@@ -153,6 +158,11 @@ bool TaskbarManager::InitTapIpc() {
 
     auto* st = reinterpret_cast<volatile TapSharedState*>(_tapView);
     if (_tapIpcExisted && st->version == kTapIpcVersion) {
+        const auto previousHash = st->expectedTapHash;
+        if (previousHash && previousHash != _tapDllHash) {
+            FormatTapUpdateEventName(previousHash, updateName, ARRAYSIZE(updateName));
+            _tapPreviousUpdateEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, updateName);
+        }
         _tapGeneration = (st->generation + 1u) & ~1u; // align to even Seqlock generation
     } else {
         _tapGeneration = 0;
@@ -193,6 +203,8 @@ void TaskbarManager::ShutdownTapIpc() {
     if (_tapView) { UnmapViewOfFile(_tapView); _tapView = nullptr; }
     if (_tapMap) { CloseHandle(_tapMap); _tapMap = nullptr; }
     if (_tapUpdateEvt) { CloseHandle(_tapUpdateEvt); _tapUpdateEvt = nullptr; }
+    if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
+    if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
     if (_tapReadyEvt) { CloseHandle(_tapReadyEvt); _tapReadyEvt = nullptr; }
     _tapReadyEvtPid = 0;
     _tapGeneration = 0;
@@ -356,7 +368,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
                 PostMessageW(arg->ctx->ownerHwnd, arg->ctx->tapAttachedMsg, 0, 0);
             }
             AppendLog(L"TaskbarManager: LeapaperTaskbarTAP attached cleanly.");
-        } else if (!isStale()) {
+        } else if (!isStale() && WaitForSingleObject(arg->dupStopEvt, 0) != WAIT_OBJECT_0) {
             arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
             AppendLog(L"TaskbarManager: Timed out waiting for LeapaperTaskbarTAP ready signal.");
         }
@@ -414,7 +426,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     arg->explorerPid = explorerPid;
     arg->dllHash = _tapDllHash;
     arg->attachToken = newToken;
-    arg->waitOldRetire = _tapIpcExisted;
+    arg->waitOldRetire = _tapIpcExisted || _tapLegacyUpdateEvt != nullptr;
     _tapIpcExisted = false;
     HANDLE curProc = GetCurrentProcess();
     if (_tapStopEvt) DuplicateHandle(curProc, _tapStopEvt, curProc, &arg->dupStopEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -517,6 +529,13 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->generation), static_cast<LONG>(nextEven));
     _tapGeneration  = nextEven;
     if (_tapUpdateEvt) SetEvent(_tapUpdateEvt);
+    // Wake a previous version once to let it retire (even when its IPC view was
+    // closed during normal exit). It must not receive each live style update.
+    if (!_tapPreviousNotified) {
+        if (_tapLegacyUpdateEvt) SetEvent(_tapLegacyUpdateEvt);
+        if (_tapPreviousUpdateEvt) SetEvent(_tapPreviousUpdateEvt);
+        _tapPreviousNotified = true;
+    }
 }
 
 bool TaskbarManager::Initialize(HWND ownerHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config) {
@@ -581,7 +600,6 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
     SyncDynamicSubscriptions();
 
     if (!_config.enabled) {
-        if (_tapStopEvt && _tapCtx && _tapCtx->IsAttachInProgress()) SetEvent(_tapStopEvt);
         CancelTransitionReassert();
         if (previous.enabled) ReturnToStock(false);
         _taskbars.clear();
@@ -606,7 +624,10 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
     if (SyncExplorerTapState(false)) {
         return;
     }
-    RefreshAllAttributes();
+    // Applying a user setting must reassert the XAML properties: Explorer can
+    // rebuild the visual tree during a theme transition without changing HWNDs.
+    RefreshAllAttributes(true);
+    ScheduleTransitionReassert();
 }
 
 void TaskbarManager::OnTaskbarCreated() {
@@ -640,7 +661,8 @@ void TaskbarManager::OnTapAttached() {
         CloseHandle(_tapAttachThread);
         _tapAttachThread = nullptr;
     }
-    if (_config.enabled && !_sessionLocked) RefreshAllAttributes();
+    if (_config.enabled && !_sessionLocked) RefreshAllAttributes(true);
+    else if (!_config.enabled) ReturnToStock(false);
 }
 
 void TaskbarManager::OnDisplayChange() {
@@ -1271,13 +1293,17 @@ void TaskbarManager::ReturnToStock(bool hostExiting) {
 void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChild) {
     if (!_initialized || _sessionLocked) return;
 
+    if (!_config.enabled) return;
     if (event == kEventSystemPeekStart || event == kEventSystemPeekEnd) {
-        _peekActive = (event == kEventSystemPeekStart);
-        if (_config.enabled) RefreshAllAttributes(true);
+        const bool peek = (event == kEventSystemPeekStart);
+        if (peek != _peekActive) {
+            _peekActive = peek;
+            // Peek only changes the selection when a dynamic style is active.
+            if (_config.dynamicMaximized || _config.dynamicStart) RefreshAllAttributes(true);
+        }
         return;
     }
-
-    if (!_config.enabled) return;
+    if (!_config.dynamicMaximized && !_config.dynamicStart) return;
 
     HWND rootHwnd = (hwnd && IsWindow(hwnd)) ? GetAncestor(hwnd, GA_ROOT) : hwnd;
     if (!rootHwnd) rootHwnd = hwnd;
@@ -1320,7 +1346,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
 
     if (_config.dynamicStart) {
-        if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_DESTROY) {
+        if (_startMenuOpen && (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_DESTROY)) {
             const bool matchesTracked = (_startMenuHwnd && hwnd == _startMenuHwnd);
             if (matchesTracked || (!_startMenuHwnd && IsStartMenuWindow(hwnd, false))) {
                 const bool physicallyGone = (event == EVENT_OBJECT_DESTROY) ||

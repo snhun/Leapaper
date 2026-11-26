@@ -82,6 +82,13 @@ inline uint64_t ComputeFileFnv64(const wchar_t* filePath) {
     return hash == 0 ? 1ULL : hash;
 }
 
+// Keep the v18 mapping for upgrading from an already-loaded DLL. Updates to the
+// live build travel on a separate auto-reset event so old watchers cannot steal them.
+inline void FormatTapUpdateEventName(uint64_t dllHash, wchar_t* outBuf, size_t outCap) {
+    swprintf_s(outBuf, outCap, L"Local\\Leapaper_TaskbarTAP_Update_%016llx",
+               static_cast<unsigned long long>(dllHash));
+}
+
 inline void FormatTapReadyEventName(uint64_t dllHash, DWORD explorerPid, wchar_t* outBuf, size_t outCap) {
     if (!outBuf || outCap == 0) return;
     swprintf_s(

@@ -19,6 +19,20 @@ public:
     void PrepareForAppExit();
 
 private:
+    // One laid-out control in content space: (0, 0) is the client origin at scroll offset zero.
+    struct Placement {
+        HWND hwnd = nullptr;
+        int x = 0, y = 0, w = 0, h = 0;
+    };
+    // Text is measured once per language/DPI change; scrolling only replays these coordinates.
+    struct LayoutPlan {
+        std::vector<Placement> items;
+        RECT cards[5]{};
+        RECT masterBox{};
+        int contentW = 0;
+        int contentH = 0;
+    };
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK ControlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                                UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
@@ -26,14 +40,29 @@ private:
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     int S(int px) const { return MulDiv(px, static_cast<int>(_dpi), 96); }
 
+    // Palette. Every color used by a custom-drawn part comes from here so the light and dark
+    // variants stay in sync (and keep a readable contrast on their own background).
+    COLORREF BgColor() const;
+    COLORREF CardBgColor() const;
+    COLORREF TextColor() const;
+    COLORREF MutedColor() const;
+    COLORREF DisabledTextColor() const;
+    COLORREF AccentColor() const;
+    COLORREF BorderColor() const;
+
     void CreateControls();
     void RecreateFonts();
     void RebuildThemeBrushes();
     void ReleaseGdiObjects();
     void ResetChildHandles();
-    void LayoutAllControls();
-    void ApplyWindowSizeAndScroll(int contentW, int contentH);
+
+    void LayoutAllControls();   // recompute metrics for the current text/DPI, then apply them
+    void RebuildLayout();
+    void ApplyPlacements();     // scroll offset only: no text measuring, no GDI object churn
+    void UpdateScrollMetrics();
+    void InvalidateLayout() { _layoutValid = false; _layoutDirty = true; }
     void ScrollTo(int y);
+    void ScrollToX(int x);
     void EnsureControlVisible(HWND ctrl);
     void RegisterTabStops();
     void FocusStep(bool backwards);
@@ -43,6 +72,7 @@ private:
     void UpdateCodecStatusLabel();
     void UpdateTaskbarControlStates();
     void PaintCards(HDC hdc);
+    void DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UINT itemState);
     void RefreshLibrary();
     void OnChooseVideo();
     void OnCheckCodecs();
@@ -59,23 +89,32 @@ private:
     HBRUSH _cardBgBrush = nullptr;
     HBRUSH _listBgBrush = nullptr;
     HPEN _cardBorderPen = nullptr;
-    HPEN _accentPen = nullptr;
+    HPEN _groupPen = nullptr;   // soft accent frame around the merged taskbar group
+    HPEN _accentPen = nullptr;  // strong accent: focus rings and check marks
+    HPEN _checkPen = nullptr;   // check-mark stroke (contrast against the accent fill)
     bool _isDark = false;
     bool _syncing = false;
     bool _inModalDialog = false;
     bool _layingOut = false;
     bool _sessionEnding = false;
-    bool _scrollEnabled = false;
+    bool _layoutValid = false;
+    bool _layoutDirty = false;
+    bool _scrollV = false;
+    bool _scrollH = false;
+    int _scrollX = 0;
     int _scrollY = 0;
+    int _contentW = 0;
     int _contentH = 0;
+    int _viewW = 0;
     int _viewH = 0;
 
-    RECT _cardRects[5]{};
-    RECT _masterBox{};              // taskbar master switch + desktop effect frame (content space)
+    LayoutPlan _plan;
     HWND _lastFocus = nullptr;
     std::vector<HWND> _tabStops;    // keyboard order, refreshed on every control creation
     std::wstring _appliedLang;
+    std::wstring _fontLang;       // language the current font set was created for
     std::vector<std::filesystem::path> _libraryFiles;
+    int _libraryActiveIdx = -1;
     CodecCheckResult _lastCodecResult;
 
     HWND _lblStatus = nullptr, _lblLang = nullptr, _cmbLang = nullptr;

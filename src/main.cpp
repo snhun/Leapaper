@@ -31,6 +31,7 @@ static constexpr UINT_PTR TIMER_IDLE_TRIM = 3;
 static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
 static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
+static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 8;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -206,7 +207,7 @@ public:
     void SetVolumeLive(int volume, bool persist) override {
         _settings.volume = volume;
         _player.SetVolume(volume);
-        if (persist) SavePreferences();
+        if (persist) QueuePreferenceSave();
     }
 
     void ApplySettingsChanged(bool languageChanged) override {
@@ -214,7 +215,7 @@ public:
         SyncTaskbarKeepAliveTimer();
         _player.SetMuted(_settings.mute);
         _player.SetVolume(_settings.volume);
-        SavePreferences();
+        QueuePreferenceSave();
         SyncAutoPauseHooks();
         const uint8_t mask = CurrentAutoPauseMask();
         if (mask != _lastAutoPauseMask) {
@@ -240,6 +241,7 @@ public:
         _taskbar.Shutdown(endingSession);
         RestoreSystemSlideshow();
         if (_hostAttached) RefreshDesktopAfterDetach();
+        FlushPreferenceSave();
 
         // Workers have independent state and write only to staging files until commit.
         const ULONGLONG importDeadline = GetTickCount64() + (endingSession ? 100u : 500u);
@@ -283,7 +285,19 @@ public:
     }
 
 private:
-    void SavePreferences() const {
+    void QueuePreferenceSave() {
+        _preferencesDirty = true;
+        if (_trayHwnd && SetTimer(_trayHwnd, TIMER_SAVE_PREFERENCES, 250, nullptr)) return;
+        SavePreferences();
+    }
+
+    void FlushPreferenceSave() {
+        if (_preferencesDirty) SavePreferences();
+    }
+
+    void SavePreferences() {
+        if (_trayHwnd) KillTimer(_trayHwnd, TIMER_SAVE_PREFERENCES);
+        _preferencesDirty = false;
         // A pending source must not replace the last known wallpaper on disk.
         AppSettings snapshot = _settings;
         snapshot.activeWallpaper = _confirmedWallpaper;
@@ -563,13 +577,8 @@ private:
         _pauseApplied = paused;
 
         // The shell notifies us of Explorer restarts; the fallback only checks active wallpaper or a missing tray icon.
-        const bool needWatchdog = !_trayIconAdded || (HasActiveWallpaper() && !_pausedByBattery) ||
-            (!_sessionRegistered && (HasActiveWallpaper() || _settings.taskbarEnabled));
-        if (needWatchdog && !_systemSuspended && !_sessionLocked) {
-            SetTimer(_trayHwnd, TIMER_WATCHDOG, paused ? 30000u : 15000u, nullptr);
-        } else {
-            KillTimer(_trayHwnd, TIMER_WATCHDOG);
-        }
+        UpdateTrayIconAndTip();
+        SyncHealthWatchdog();
         const bool needWindowPoll = _settings.pauseOnFullscreen || _settings.pauseOnMaximized;
         if (HasActiveWallpaper() && _autoPaused && !_pausedByBattery && !_manualPaused &&
             !_sessionLocked && !_systemSuspended && needWindowPoll) {
@@ -578,7 +587,20 @@ private:
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
         }
         SyncAutoPauseHooks();
-        UpdateTrayIconAndTip();
+    }
+
+    void SyncHealthWatchdog() {
+        // Use notifications for regular Explorer/display transitions. Keep a slow
+        // safety net only for active playback, absent tray icons or WTS registration.
+        const UINT interval = (_systemSuspended || _sessionLocked) ? 0u :
+            (!_trayIconAdded || !_sessionRegistered) ? 5000u :
+            (HasActiveWallpaper() && !IsEffectivelyPaused()) ? 30000u : 0u;
+        if (_watchdogInterval == interval) return;
+        if (interval) _watchdogInterval = SetTimer(_trayHwnd, TIMER_WATCHDOG, interval, nullptr) ? interval : 0u;
+        else {
+            KillTimer(_trayHwnd, TIMER_WATCHDOG);
+            _watchdogInterval = 0;
+        }
     }
 
     void EnterQuietState() {
@@ -598,17 +620,18 @@ private:
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
     }
 
-    void ScheduleDebouncedEval(bool trailingReset = false) {
-        if (!_trayHwnd || _sessionLocked || _systemSuspended) return;
-        if (!_evalPending || trailingReset) {
-            _evalPending = SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, trailingReset ? 200u : 150u, nullptr) != 0;
-        }
+    void ScheduleDebouncedEval() {
+        if (_evalPending || !_trayHwnd || _sessionLocked || _systemSuspended) return;
+        // Bound the wait from the first event, even when a window generates continuous location updates.
+        _evalPending = SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, 140u, nullptr) != 0;
     }
 
     void EvaluateAutoPause(bool applyImmediately = true) {
         if (_sessionLocked || _systemSuspended) return;
         HWND settingsHwnd = _settingsWnd ? _settingsWnd->Handle() : nullptr;
         const bool byBattery = (_settings.pauseOnBattery && IsOnBatteryPower());
+        // No shell enumeration during manual pause, or on unrelated events in taskbar-only mode.
+        if (applyImmediately && (!HasActiveWallpaper() || _manualPaused)) return;
         const bool shouldPause = byBattery ||
             IsDesktopOccluded(_hostHwnd, settingsHwnd, _settings.pauseOnFullscreen, _settings.pauseOnMaximized);
         const bool batteryChanged = (byBattery != _pausedByBattery);
@@ -676,20 +699,19 @@ private:
         }
 
         // Dispatch to AutoPause evaluator only when active and event is window-level
-        if (!g_instance->_autoPauseHooksActive) return;
+        if (!g_instance->_autoPauseHooksActive || g_instance->_evalPending) return;
         if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
 
         if (event == EVENT_SYSTEM_FOREGROUND ||
             event == EVENT_SYSTEM_MINIMIZESTART ||
             event == EVENT_SYSTEM_MINIMIZEEND ||
             event == EVENT_SYSTEM_MOVESIZEEND) {
-            if (!g_instance->_evalPending) g_instance->ScheduleDebouncedEval(false);
+            g_instance->ScheduleDebouncedEval();
         } else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd) {
             HWND fg = GetForegroundWindow();
             if ((fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) ||
                 (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE)) {
-                // Trailing-edge 200ms debounce avoids repeated EnumWindows while dragging windows (OPT-1)
-                g_instance->ScheduleDebouncedEval(true);
+                g_instance->ScheduleDebouncedEval();
             }
         }
     }
@@ -752,6 +774,7 @@ private:
             ResetDesktopHostCache();
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
+            g_instance->SyncHealthWatchdog();
             if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
                 g_instance->AttachWallpaperWithRetry(true);
             }
@@ -835,7 +858,9 @@ private:
             }
             return 0;
         case WM_TIMER:
-            if (wParam == TIMER_EVAL_DEBOUNCE) {
+            if (wParam == TIMER_SAVE_PREFERENCES) {
+                g_instance->FlushPreferenceSave();
+            } else if (wParam == TIMER_EVAL_DEBOUNCE) {
                 KillTimer(hwnd, TIMER_EVAL_DEBOUNCE);
                 g_instance->_evalPending = false;
                 g_instance->EvaluateAutoPause();
@@ -877,9 +902,7 @@ private:
                         g_instance->_player.CommitSurface();
                     }
                 }
-                if (g_instance->_trayIconAdded && !g_instance->HasActiveWallpaper() && g_instance->_sessionRegistered) {
-                    KillTimer(hwnd, TIMER_WATCHDOG);
-                }
+                g_instance->SyncHealthWatchdog();
             }
             return 0;
         case WM_POWERBROADCAST:
@@ -955,6 +978,7 @@ private:
     HWINEVENTHOOK _peekHook = nullptr;
     HWINEVENTHOOK _progmanHook = nullptr;
     UINT _currentKeepAliveMs = 0;
+    UINT _watchdogInterval = 0;
 
     AppSettings _settings;
     MediaFoundationPlayer _player;
@@ -980,6 +1004,7 @@ private:
     bool _sessionRegistered = false;
     bool _wallpaperLoaded = false;
     bool _wallpaperError = false;
+    bool _preferencesDirty = false;
     bool _pauseApplied = false;
     bool _evalPending = false;
     bool _autoPauseHooksActive = false;

@@ -152,6 +152,9 @@ private:
     HANDLE _tapMap = nullptr;
     void* _tapView = nullptr;
     HANDLE _tapUpdateEvt = nullptr;
+    HANDLE _tapLegacyUpdateEvt = nullptr;
+    HANDLE _tapPreviousUpdateEvt = nullptr;
+    bool _tapPreviousNotified = false;
     HANDLE _tapReadyEvt = nullptr;
     HANDLE _tapRestoredEvt = nullptr;
     HANDLE _tapStopEvt = nullptr;

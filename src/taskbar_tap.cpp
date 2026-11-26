@@ -590,7 +590,7 @@ public:
             localVts->AdviseVisualTreeChange(this);
         }
 
-        StartWatcher();
+        if (!StartWatcher()) return E_FAIL;
         g_siteReady.store(true);
         SignalReadyEvent();
         return S_OK;
@@ -773,10 +773,12 @@ public:
     }
 
     void ApplyCurrentOnUiThread(DWORD tid, WPARAM mode) {
-        const bool forceRestore = (mode != kApplyNormal);
         leapaper::TapSharedState st{};
-        bool valid = !forceRestore && ReadSharedState(st);
-        if (!valid || st.restoreAll || st.hostExiting || !st.enabled) {
+        const auto state = mode == kApplyNormal ? ReadSharedStateEx(st) : ReadResult::Unavailable;
+        // A writer still publishing a new configuration is not a restore request.
+        if (state == ReadResult::Busy) return;
+        if (state == ReadResult::Ok && st.expectedTapHash != GetSelfTapHash()) return;
+        if (state != ReadResult::Ok || st.restoreAll || st.hostExiting || !st.enabled) {
             st.enabled = 0;
             st.iconStyle = leapaper::TAP_ICON_AUTO;
             st.style = leapaper::TAP_STYLE_NORMAL;
@@ -896,7 +898,6 @@ public:
         for (auto& f : droppedDeadFills) {
             if (f) ResetFillResources(*f, factories.get());
         }
-
     }
 
     static void SignalReadyEvent() {
@@ -950,8 +951,6 @@ private:
         ComPtr<WUXS::IShape> fillShape;
         ComPtr<WUXM::IBrush> originalFill;
         bool fillOverridden = false;
-        bool opacityOverridden = false;
-        DOUBLE originalOpacity = 1.0;
         bool spriteAttached = false;
         ComPtr<WUC::ICompositor> compositor;
         ComPtr<WUC::ISpriteVisual> sprite;
@@ -975,8 +974,6 @@ private:
         uint64_t monitorId = 0;
         ComPtr<WUX::IUIElement> ui;
         DWORD uiThreadId = 0;
-        bool opacityOverridden = false;
-        DOUBLE originalOpacity = 1.0;
         int lastWantShow = -1;
         uint32_t lastForceNonce = 0;
     };
@@ -1073,20 +1070,6 @@ private:
         }
         for (auto& f : pendingDrops.fills) {
             if (f) ResetFillResources(*f, factoriesToDrop.get());
-        }
-        for (auto* strokes : { &strokesToDrop, &pendingDrops.strokes }) {
-            for (auto& entry : *strokes) {
-                if (entry && entry->ui) UpdateOpacity(*entry, entry->ui.Get(), false);
-            }
-        }
-        if (factoriesToDrop) {
-            leapaper::TapSharedState stock{};
-            for (auto* roots : { &rootsToDrop, &pendingDrops.roots }) {
-                for (auto& entry : *roots) {
-                    bool changed = false;
-                    if (entry) ApplyThemeRootOnUiThread(*entry, stock, *factoriesToDrop, changed);
-                }
-            }
         }
     }
 
@@ -1516,23 +1499,9 @@ private:
         entry.fillOverridden = false;
     }
 
-    template <typename Entry>
-    static HRESULT UpdateOpacity(Entry& entry, WUX::IUIElement* element, bool transparent) {
-        if (transparent && !entry.opacityOverridden) {
-            const HRESULT captured = element->get_Opacity(&entry.originalOpacity);
-            if (FAILED(captured)) return captured;
-        } else if (!transparent && !entry.opacityOverridden) {
-            return S_OK;
-        }
-        const HRESULT hr = element->put_Opacity(transparent ? 0.0 : entry.originalOpacity);
-        if (SUCCEEDED(hr)) entry.opacityOverridden = transparent;
-        return hr;
-    }
-
     static void ResetFillResources(FillEntry& entry, UiThreadFactories* factories = nullptr) {
         DetachAndReleaseSprite(entry, factories);
         RestoreOriginalShapeFill(entry, factories);
-        if (entry.fillUi) UpdateOpacity(entry, entry.fillUi.Get(), false);
         entry.cachedBlurFactory.Reset();
         entry.cachedDarkAcrylicFactory.Reset();
         entry.cachedLightAcrylicFactory.Reset();
@@ -1557,7 +1526,9 @@ private:
         const bool forced = (st.forceNonce != entry.lastForceNonce);
 
         if (!forced && !st.hostExiting && !st.restoreAll && entry.lastAppliedIconStyle == targetIconStyle) {
-            return true;
+            WUX::ElementTheme curTheme = WUX::ElementTheme_Default;
+            HRESULT hr = entry.fe2->get_RequestedTheme(&curTheme);
+            return !IsDeadObjectHr(hr);
         }
 
         if (targetIconStyle == static_cast<int>(leapaper::TAP_ICON_AUTO)) {
@@ -1632,13 +1603,13 @@ private:
         }
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
+            DetachAndReleaseSprite(entry, &factories);
+            RestoreOriginalShapeFill(entry, &factories);
             if (!st.enabled || st.restoreAll || st.hostExiting) {
                 ResetFillResources(entry, &factories);
-            } else {
-                DetachAndReleaseSprite(entry, &factories);
-                RestoreOriginalShapeFill(entry, &factories);
             }
-            const HRESULT hr = UpdateOpacity(entry, entry.fillUi.Get(), false);
+            entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+            HRESULT hr = entry.fillUi->put_Opacity(1.0);
             if (SUCCEEDED(hr) && st.enabled && !st.restoreAll && !st.hostExiting) {
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
@@ -1651,14 +1622,15 @@ private:
         if (effStyle == leapaper::TAP_STYLE_CLEAR) {
             DetachAndReleaseSprite(entry, &factories);
             RestoreOriginalShapeFill(entry, &factories);
-            const HRESULT hrOp = UpdateOpacity(entry, entry.fillUi.Get(), true);
-            if (SUCCEEDED(hrOp)) {
+            HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+            HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
+            if (SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
                 entry.lastIsDark = static_cast<int>(st.isDarkTheme);
                 entry.lastIconStyle = static_cast<int>(st.iconStyle);
             }
-            return !IsDeadObjectHr(hrOp);
+            return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
         }
 
         const bool isAcrylic = (effStyle == leapaper::TAP_STYLE_ACRYLIC);
@@ -1672,8 +1644,11 @@ private:
         // - TAP_STYLE_BLUR:    5.0px pure optical glass blur (zero tint overlay)
         // - TAP_STYLE_ACRYLIC: 30.0px deep diffusion + in-shader CLSID_D2D1Flood + CLSID_D2D1Composite frosted tint
         const bool styleOrTintChanged = (entry.lastAppliedStyle != effStyle || themeChanged || iconChanged);
-        // Switch effect brushes on the existing sprite. A failed compositor call resets the
-        // entry and retries with a fresh sprite, including when Explorer has rebuilt its tree.
+        if (styleOrTintChanged) {
+            // Re-attach a fresh SpriteVisual on style/tint transition so DWM never retains stale backdrop shader state
+            DetachAndReleaseSprite(entry, &factories);
+        }
+
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureAttachedSprite(entry, factories) || !entry.compositor) {
                 ResetFillResources(entry, &factories);
@@ -1731,8 +1706,9 @@ private:
 
             HRESULT hr2   = entry.sprite->put_Brush(targetBrush.Get());
             HRESULT hr3   = entry.spriteVisual->put_IsVisible(TRUE);
-            const HRESULT hr1 = UpdateOpacity(entry, entry.fillUi.Get(), false);
-            if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3)) {
+            HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+            HRESULT hr1   = entry.fillUi->put_Opacity(1.0);
+            if (SUCCEEDED(hrVis) && SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3)) {
                 if (!canReuseEffectBrush) {
                     CloseAndResetComPtr(entry.activeEffectBrush);
                     CloseAndResetComPtr(entry.activeBackdropBrush);
@@ -1766,7 +1742,7 @@ private:
         const int wantShow = (effBorder != 0) ? 1 : 0;
         const bool forced = (st.forceNonce != entry.lastForceNonce);
         if (!forced && !st.hostExiting && !st.restoreAll && entry.lastWantShow == wantShow) return true;
-        const HRESULT hr = UpdateOpacity(entry, entry.ui.Get(), !wantShow);
+        HRESULT hr = entry.ui->put_Opacity(wantShow ? 1.0 : 0.0);
         if (SUCCEEDED(hr)) {
             entry.lastWantShow = wantShow;
             entry.lastForceNonce = st.forceNonce;
@@ -1813,10 +1789,10 @@ private:
         ~WatcherArgs() { if (stop) CloseHandle(stop); }
     };
 
-    void StartWatcher() {
-        if (_watcherThread) return;
+    bool StartWatcher() {
+        if (_watcherThread) return true;
         _stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!_stopEvent) return;
+        if (!_stopEvent) return false;
         auto args = std::make_unique<WatcherArgs>();
         args->site = this;
         if (DuplicateHandle(GetCurrentProcess(), _stopEvent, GetCurrentProcess(), &args->stop, 0,
@@ -1824,12 +1800,13 @@ private:
             AddRef();
             auto* raw = args.release();
             _watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, raw, 0, nullptr);
-            if (_watcherThread) return;
+            if (_watcherThread) return true;
             delete raw;
             Release();
         }
         CloseHandle(_stopEvent);
         _stopEvent = nullptr;
+        return false;
     }
 
     void StopWatcher() {
@@ -1849,7 +1826,13 @@ private:
         std::unique_ptr<WatcherArgs> args(static_cast<WatcherArgs*>(param));
         auto* self = args->site;
         const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        HANDLE updateEvt = CreateEventW(nullptr, FALSE, FALSE, leapaper::kTapUpdateEvtName);
+        const uint64_t selfHash = GetSelfTapHash();
+        wchar_t updateName[128]{};
+        leapaper::FormatTapUpdateEventName(selfHash, updateName, ARRAYSIZE(updateName));
+        HANDLE updateEvt = CreateEventW(nullptr, FALSE, FALSE, updateName);
+        // Listen to the legacy upgrade event as well, for downgrades / hot swaps.
+        // Share it only when a different host version is actually starting, not on each update.
+        HANDLE legacyUpdateEvt = CreateEventW(nullptr, FALSE, FALSE, leapaper::kTapUpdateEvtName);
         HANDLE hostProc = nullptr;
         HWND hostHwnd = nullptr;
         uint32_t trackedPid = 0;
@@ -1857,7 +1840,6 @@ private:
         uint32_t lastAppliedGen = 0;
         bool restoredAfterExit = false;
 
-        const uint64_t selfHash = GetSelfTapHash();
         while (true) {
             bool pendingUiAttach = false;
             leapaper::TapSharedState st{};
@@ -1916,8 +1898,9 @@ private:
                         trackedSessionId = 0;
                         lastAppliedGen = 0;
                     } else if (st.generation != lastAppliedGen) {
-                        const WPARAM mode = (st.restoreAll != 0 || !st.enabled) ? kApplyRestore : kApplyNormal;
-                        if (self->DispatchUpdate(mode)) {
+                        // On the Explorer UI thread, always read the latest setting. An older
+                        // disable message must not restore stock after a rapid re-enable.
+                        if (self->DispatchUpdate(kApplyNormal)) {
                             lastAppliedGen = st.generation;
                         } else {
                             pendingUiAttach = true;
@@ -1934,16 +1917,18 @@ private:
                 lastAppliedGen = 0;
             }
 
-            HANDLE handles[3]{};
+            HANDLE handles[4]{};
             DWORD count = 0;
             handles[count++] = args->stop;
             if (updateEvt) handles[count++] = updateEvt;
-            if (hostProc)  handles[count++] = hostProc;
+            if (legacyUpdateEvt) handles[count++] = legacyUpdateEvt;
+            const DWORD hostIndex = count;
+            if (hostProc) handles[count++] = hostProc;
 
             DWORD waitMs = pendingUiAttach ? 150u : ((hostProc || (restoredAfterExit && updateEvt)) ? INFINITE : 10000u);
             DWORD waitRes = WaitForMultipleObjects(count, handles, FALSE, waitMs);
             if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) break;
-            if (hostProc && waitRes == WAIT_OBJECT_0 + (updateEvt ? 2u : 1u)) {
+            if (hostProc && waitRes == WAIT_OBJECT_0 + hostIndex) {
                 leapaper::TapSharedState latest{};
                 const bool superseded = self->ReadSharedState(latest) &&
                                         latest.hostExiting == 0 &&
@@ -1962,6 +1947,7 @@ private:
 
         if (hostProc) CloseHandle(hostProc);
         if (updateEvt) CloseHandle(updateEvt);
+        if (legacyUpdateEvt) CloseHandle(legacyUpdateEvt);
         self->Release();
         if (SUCCEEDED(coHr)) CoUninitialize();
         return 0;
