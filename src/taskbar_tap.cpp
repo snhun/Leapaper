@@ -41,14 +41,30 @@ HINSTANCE g_hInst = nullptr;
 std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
+std::atomic<uint64_t> g_selfTapHash{ 0 };
+wchar_t g_dispatchWndClass[64]{};
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v9";
+static uint64_t GetSelfTapHash() {
+    uint64_t h = g_selfTapHash.load(std::memory_order_acquire);
+    if (h != 0) return h;
+    wchar_t selfPath[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(g_hInst, selfPath, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        h = leapaper::ComputeFileFnv64(selfPath);
+    }
+    if (h == 0) h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_hInst)) | 1ULL;
+    g_selfTapHash.store(h, std::memory_order_release);
+    return h;
+}
+
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
-constexpr WPARAM kApplyNormal        = 0;
-constexpr WPARAM kApplyRestore       = 1;
-constexpr WPARAM kApplyRestoreAndAck = 2;
+constexpr WPARAM kApplyNormal            = 0;
+constexpr WPARAM kApplyRestore           = 1;
+constexpr WPARAM kApplyRestoreAndAck     = 2;
+constexpr WPARAM kApplyRestoreAndDestroy = 3;
+constexpr WPARAM kApplyDestroyOnly       = 4;
 
 using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
     LPCWSTR endPointName,
@@ -415,6 +431,7 @@ public:
         ParentChildRelation,
         VisualElement element,
         VisualMutationType mutationType) override {
+        if (_retired.load(std::memory_order_acquire)) return S_OK;
         if (mutationType == Remove) {
             FillEntry droppedFill{};
             StrokeEntry droppedStroke{};
@@ -572,7 +589,7 @@ public:
             }
         }
 
-        if (mode == kApplyRestoreAndAck) {
+        if (mode == kApplyRestoreAndAck || mode == kApplyRestoreAndDestroy) {
             if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 SignalRestoredEvent();
             }
@@ -580,8 +597,19 @@ public:
     }
 
     static void SignalReadyEvent() {
-        if (HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, leapaper::kTapReadyEvtName)) {
+        wchar_t evtName[96]{};
+        leapaper::FormatTapReadyEventName(GetSelfTapHash(), evtName, 96);
+        if (HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, evtName)) {
             SetEvent(ready);
+            CloseHandle(ready);
+        }
+    }
+
+    static void ResetReadyEvent() {
+        wchar_t evtName[96]{};
+        leapaper::FormatTapReadyEventName(GetSelfTapHash(), evtName, 96);
+        if (HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, evtName)) {
+            ResetEvent(ready);
             CloseHandle(ready);
         }
     }
@@ -606,7 +634,6 @@ private:
         ComPtr<WUC::IVisual> spriteVisual;
         ComPtr<WUC::ICompositionBrush> cachedBlurBrush;
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
-        ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
     };
@@ -664,7 +691,22 @@ private:
         }
         auto* site = reinterpret_cast<LeapaperTapSite*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == kMsgApplyTapState) {
-            if (site) site->ApplyCurrentOnUiThread(GetCurrentThreadId(), wParam);
+            if (site) {
+                const DWORD tid = GetCurrentThreadId();
+                if (wParam == kApplyDestroyOnly) {
+                    site->CleanupThreadEntriesOnUiThread(tid);
+                    if (site->_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        SignalRestoredEvent();
+                    }
+                    DestroyWindow(hwnd);
+                } else if (wParam == kApplyRestoreAndDestroy) {
+                    site->ApplyCurrentOnUiThread(tid, kApplyRestoreAndDestroy);
+                    site->CleanupThreadEntriesOnUiThread(tid);
+                    DestroyWindow(hwnd);
+                } else {
+                    site->ApplyCurrentOnUiThread(tid, wParam);
+                }
+            }
             return 0;
         }
         if (msg == kMsgDestroyDispatch) {
@@ -683,10 +725,12 @@ private:
     static void EnsureDispatchClassRegistered() {
         static std::atomic<bool> registered{ false };
         if (registered.exchange(true)) return;
+        swprintf_s(g_dispatchWndClass, 64, L"LeapaperTapUiDispatch_%016llx",
+                   static_cast<unsigned long long>(GetSelfTapHash()));
         WNDCLASSW wc{};
         wc.lpfnWndProc = UiDispatchWndProc;
         wc.hInstance = g_hInst;
-        wc.lpszClassName = kDispatchWndClass;
+        wc.lpszClassName = g_dispatchWndClass;
         RegisterClassW(&wc);
     }
 
@@ -699,7 +743,7 @@ private:
         }
         EnsureDispatchClassRegistered();
         HWND hwnd = CreateWindowExW(
-            0, kDispatchWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, this);
+            0, g_dispatchWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, this);
         if (hwnd) {
             std::lock_guard<std::mutex> lock(_mtx);
             _uiWindows[tid] = hwnd;
@@ -898,15 +942,16 @@ private:
                 continue;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
-            out.version     = shared->version;
-            out.hostPid     = shared->hostPid;
-            out.sessionId   = shared->sessionId;
-            out.generation  = gen1;
-            out.enabled     = shared->enabled;
-            out.style       = shared->style;
-            out.showBorder  = shared->showBorder;
-            out.restoreAll  = shared->restoreAll;
-            out.hostExiting = shared->hostExiting;
+            out.version         = shared->version;
+            out.hostPid         = shared->hostPid;
+            out.sessionId       = shared->sessionId;
+            out.expectedTapHash = shared->expectedTapHash;
+            out.generation      = gen1;
+            out.enabled         = shared->enabled;
+            out.style           = shared->style;
+            out.showBorder      = shared->showBorder;
+            out.restoreAll      = shared->restoreAll;
+            out.hostExiting     = shared->hostExiting;
             std::atomic_thread_fence(std::memory_order_acquire);
             if (shared->generation == gen1) {
                 return out.version == leapaper::kTapIpcVersion;
@@ -948,6 +993,7 @@ private:
 
     static void FlushHostVisualTree(WUX::IUIElement* hostUi) {
         if (!hostUi) return;
+        hostUi->InvalidateMeasure();
         hostUi->InvalidateArrange();
         hostUi->UpdateLayout();
     }
@@ -956,7 +1002,6 @@ private:
         DetachAndReleaseSprite(entry);
         entry.cachedBlurBrush.Reset();
         entry.cachedAcrylicBrush.Reset();
-        entry.cachedOpaqueBrush.Reset();
         entry.sharedBackdrop.Reset();
         entry.compositor.Reset();
         entry.lastAppliedStyle = UINT32_MAX;
@@ -1036,10 +1081,9 @@ private:
                 }
                 targetBrush = entry.cachedAcrylicBrush;
             } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
-                if (!entry.cachedOpaqueBrush) {
-                    entry.cachedOpaqueBrush = CreateOpaqueThemeBrush(entry.compositor.Get());
-                }
-                targetBrush = entry.cachedOpaqueBrush;
+                // CompositionColorBrush is trivial (no D2D shader); always create a fresh brush
+                // so switching Opaque -> Other -> Opaque never reuses a stale DWM brush.
+                targetBrush = CreateOpaqueThemeBrush(entry.compositor.Get());
             }
 
             if (!targetBrush) {
@@ -1047,6 +1091,9 @@ private:
                 continue;
             }
 
+            // Toggle fillUi Collapsed -> Visible across detach/attach so XAML always marks the
+            // visual tree dirty and commits the new SpriteVisual (especially static Opaque ColorBrush).
+            entry.fillUi->put_Visibility(WUX::Visibility_Collapsed);
             DetachAndReleaseSprite(entry);
 
             ComPtr<WUC::ISpriteVisual> newSprite;
@@ -1062,12 +1109,12 @@ private:
                 visual2->put_RelativeSizeAdjustment(relSize);
             }
 
-            entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-            HRESULT hr1 = entry.fillUi->put_Opacity(0.0);
             HRESULT hr2 = newSprite->put_Brush(targetBrush.Get());
             HRESULT hr3 = newVisual->put_IsVisible(TRUE);
             HRESULT hr4 = SetElementChildBackdropVisual(entry.hostUi.Get(), newVisual.Get());
-            if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && SUCCEEDED(hr4)) {
+            HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+            HRESULT hr1 = entry.fillUi->put_Opacity(0.0);
+            if (SUCCEEDED(hrVis) && SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && SUCCEEDED(hr4)) {
                 entry.sprite = std::move(newSprite);
                 entry.spriteVisual = std::move(newVisual);
                 entry.lastAppliedStyle = effStyle;
@@ -1099,11 +1146,19 @@ private:
                 if (hwnd && IsWindow(hwnd)) targets.push_back(hwnd);
             }
         }
-        if (mode == kApplyRestoreAndAck) {
+        const bool trackAck = (mode == kApplyRestoreAndAck ||
+                               mode == kApplyRestoreAndDestroy ||
+                               mode == kApplyDestroyOnly);
+        if (trackAck) {
             _pendingRestoreAcks.store(static_cast<LONG>(targets.size()), std::memory_order_release);
         }
+        if (mode == kApplyRestoreAndDestroy || mode == kApplyDestroyOnly) {
+            std::lock_guard<std::mutex> lock(_mtx);
+            _uiWindows.clear();
+            _handleToKey.clear();
+        }
         for (HWND hwnd : targets) {
-            if (!PostMessageW(hwnd, kMsgApplyTapState, mode, 0) && mode == kApplyRestoreAndAck) {
+            if (!PostMessageW(hwnd, kMsgApplyTapState, mode, 0) && trackAck) {
                 if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     SignalRestoredEvent();
                 }
@@ -1147,10 +1202,28 @@ private:
         uint32_t lastAppliedGen = 0;
         bool restoredAfterExit = false;
 
+        const uint64_t selfHash = GetSelfTapHash();
         while (true) {
             bool pendingUiAttach = false;
             leapaper::TapSharedState st{};
             if (self->ReadSharedState(st)) {
+                if (st.expectedTapHash != 0 && st.expectedTapHash != selfHash) {
+                    // A newer LeapaperTaskbarTAP.dll build has taken over: retire cleanly
+                    // without requiring an explorer.exe restart.
+                    self->_retired.store(true, std::memory_order_release);
+                    g_siteReady.store(false, std::memory_order_release);
+                    g_initStarted.store(false, std::memory_order_release);
+                    ResetReadyEvent();
+                    const WPARAM retireMode = restoredAfterExit ? kApplyDestroyOnly : kApplyRestoreAndDestroy;
+                    if (!self->DispatchUpdate(retireMode)) {
+                        SignalRestoredEvent();
+                    }
+                    self->CloseSharedState();
+                    if (self->_vts) {
+                        self->_vts->UnadviseVisualTreeChange(self);
+                    }
+                    break;
+                }
                 if (st.hostExiting != 0) {
                     // Host is shutting down cleanly: restore stock brushes, ack host, and release IPC handles
                     // immediately so no stale mapping lingers for the next Leapaper launch.
@@ -1247,6 +1320,7 @@ private:
     const void* _ipcView = nullptr;
 
     std::atomic<LONG> _pendingRestoreAcks{ 0 };
+    std::atomic<bool> _retired{ false };
     HANDLE _stopEvent = nullptr;
     HANDLE _watcherThread = nullptr;
 };

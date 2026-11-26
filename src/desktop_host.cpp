@@ -265,15 +265,109 @@ static bool IsZeroAlphaLayered(HWND hwnd, LONG_PTR exStyle) {
     return GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
 }
 
+static HWND GetDesktopTopLevelWindow() {
+    if (g_cachedDefView && IsWindow(g_cachedDefView)) {
+        if (HWND top = GetAncestor(g_cachedDefView, GA_ROOT)) return top;
+    }
+    if (g_cachedProgman && IsWindow(g_cachedProgman)) {
+        if (FindWindowExW(g_cachedProgman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            return g_cachedProgman;
+        }
+    }
+    EnumCtx ctx{};
+    EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.defView && IsWindow(ctx.defView)) {
+        if (HWND top = GetAncestor(ctx.defView, GA_ROOT)) return top;
+    }
+    return GetShellWindow();
+}
+
+static bool IsDesktopFocusWindow(HWND hwnd, HWND desktopTop) {
+    if (!hwnd) return false;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    if (desktopTop && (hwnd == desktopTop || root == desktopTop)) return true;
+    if (hwnd == GetShellWindow() || root == GetShellWindow() ||
+        hwnd == g_cachedProgman || root == g_cachedProgman ||
+        hwnd == g_cachedDefView || hwnd == g_cachedWorkerW) {
+        return true;
+    }
+    wchar_t cls[64]{};
+    if (GetClassNameW(root, cls, 64) > 0) {
+        if (wcscmp(cls, L"Progman") == 0 ||
+            wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
+            wcscmp(cls, L"SysListView32") == 0) {
+            return true;
+        }
+        if (wcscmp(cls, L"WorkerW") == 0 &&
+            FindWindowExW(root, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct FullscreenAboveDesktopCtx {
+    HWND hostHwnd;
+    HWND settingsHwnd;
+    HWND desktopTop;
+    bool desktopReachedFirst = false;
+};
+
+static BOOL CALLBACK EnumFullscreenAboveDesktopProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<FullscreenAboveDesktopCtx*>(lParam);
+    if (ctx->desktopTop && hwnd == ctx->desktopTop) {
+        // Reached the Desktop in top-to-bottom Z-order before any fullscreen window (Show Desktop active).
+        ctx->desktopReachedFirst = true;
+        return FALSE;
+    }
+    if (hwnd == ctx->hostHwnd || hwnd == ctx->settingsHwnd) return TRUE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return TRUE;
+    if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
+    if (IsZeroAlphaLayered(hwnd, ex)) return TRUE;
+
+    RECT rawRc{};
+    if (!GetWindowRect(hwnd, &rawRc) || (rawRc.right - rawRc.left) < 400 || (rawRc.bottom - rawRc.top) < 300) return TRUE;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(mon, &mi) || ComputeOverlapRatio(rawRc, mi.rcMonitor) < 0.95) return TRUE;
+
+    wchar_t cls[64]{};
+    if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
+    if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
+    if (IsWindowCloakedAttr(hwnd)) return TRUE;
+
+    RECT winRc = GetVisualWindowRect(hwnd);
+    if (ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98 && !IsIgnoredOverlayOrShellProcess(hwnd, cls)) {
+        // Found a real fullscreen/borderless app ABOVE the Desktop.
+        return FALSE;
+    }
+    return TRUE;
+}
+
 bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
-    // Check exclusive D3D / presentation state first so overlays (e.g. NVIDIA Overlay) cannot short-circuit it.
+    HWND desktopTop = GetDesktopTopLevelWindow();
+    HWND fg = GetForegroundWindow();
+    // When the user explicitly switches view to the Desktop (e.g. Win+D / Show Desktop),
+    // allow the wallpaper to play even if a borderless fullscreen game remains unminimized behind it.
+    if (fg && IsDesktopFocusWindow(fg, desktopTop)) return false;
+
+    if (desktopTop) {
+        FullscreenAboveDesktopCtx fsCtx{ hostHwnd, settingsHwnd, desktopTop, false };
+        EnumWindows(EnumFullscreenAboveDesktopProc, reinterpret_cast<LPARAM>(&fsCtx));
+        if (fsCtx.desktopReachedFirst) return false;
+    }
+
+    // Check exclusive D3D / presentation state so overlays (e.g. NVIDIA Overlay) cannot short-circuit it.
     QUERY_USER_NOTIFICATION_STATE quns{};
     if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
         (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE)) {
         return true;
     }
 
-    HWND fg = GetForegroundWindow();
     if (!fg || fg == hostHwnd || fg == settingsHwnd) return false;
 
     HWND rootFg = GetAncestor(fg, GA_ROOT);
@@ -303,11 +397,15 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
 struct OcclusionCtx {
     HWND hostHwnd;
     HWND settingsHwnd;
+    HWND desktopTop;
     bool covered = false;
 };
 
 static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<OcclusionCtx*>(lParam);
+    // EnumWindows walks top-to-bottom Z-order: anything behind desktopTop (e.g. during Show Desktop)
+    // is obscured by the Desktop itself and cannot cover the wallpaper.
+    if (ctx->desktopTop && hwnd == ctx->desktopTop) return FALSE;
     if (hwnd == ctx->hostHwnd || hwnd == ctx->settingsHwnd) return TRUE;
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
 
@@ -349,7 +447,8 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
 }
 
 bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd) {
-    OcclusionCtx ctx{ hostHwnd, settingsHwnd, false };
+    HWND desktopTop = GetDesktopTopLevelWindow();
+    OcclusionCtx ctx{ hostHwnd, settingsHwnd, desktopTop, false };
     EnumWindows(EnumOcclusionProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.covered;
 }

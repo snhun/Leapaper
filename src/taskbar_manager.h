@@ -134,9 +134,10 @@ private:
     HMONITOR QueryStartMenuMonitor() const;
 
     void SyncDynamicSubscriptions();
-    void InstallHooks(bool needMaximized, bool needForeground);
+    void InstallHooks(bool needMaximized, bool needStart);
     void UninstallHooks();
     bool IsStartMenuWindow(HWND hwnd);
+    bool IsStartMenuVisibleNow() const;
     void InitAppVisibility();
     void ShutdownAppVisibility();
 
@@ -161,7 +162,9 @@ private:
     bool _isTaskbarDark = true;
     std::shared_ptr<TapAttachContext> _tapCtx;
     uint64_t _tapSessionId = 0;
+    uint64_t _tapDllHash = 0;
     uint32_t _tapGeneration = 0;
+    bool _tapIpcExisted = false;
     ULONGLONG _lastTapRetryTick = 0;
     TaskbarType _taskbarType = TaskbarType::Unknown;
 
@@ -174,9 +177,10 @@ private:
     HANDLE _tapAttachThread = nullptr;
 
     HMONITOR _startMonitor = nullptr;
+    HWND _startMenuHwnd = nullptr;
     DWORD _startMenuPid = 0;
     bool _hooksHaveMax = false;
-    bool _hooksHaveFg = false;
+    bool _hooksHaveStart = false;
 
     std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
     std::unordered_set<HWND> _normalTaskbars;

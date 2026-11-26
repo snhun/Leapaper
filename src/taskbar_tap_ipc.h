@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include <cstdio>
 
 namespace leapaper {
 
@@ -9,11 +10,11 @@ static constexpr CLSID CLSID_LeapaperTaskbarTAP = {
     0x9d8a2f41, 0x6b7e, 0x4c19, { 0x9a, 0x42, 0x5e, 0x1c, 0x8d, 0x3b, 0x7f, 0x10 }
 };
 
-static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v9";
-static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v9";
-static constexpr const wchar_t* kTapReadyEvtName    = L"Local\\Leapaper_TaskbarTAP_Ready_v9";
-static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v9";
-static constexpr uint32_t kTapIpcVersion            = 9;
+static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v10";
+static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v10";
+static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v10_";
+static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v10";
+static constexpr uint32_t kTapIpcVersion            = 10;
 
 enum TapBrushStyle : uint32_t {
     TAP_STYLE_NORMAL  = 0,
@@ -27,6 +28,7 @@ struct TapSharedState {
     uint32_t version;
     uint32_t hostPid;
     uint64_t sessionId;
+    uint64_t expectedTapHash; // FNV-1a 64-bit hash of the active LeapaperTaskbarTAP.dll bytes
     uint32_t generation;
     uint32_t enabled;
     uint32_t style;       // TapBrushStyle
@@ -34,5 +36,31 @@ struct TapSharedState {
     uint32_t restoreAll;  // 1 = restore stock brushes immediately
     uint32_t hostExiting; // 1 = host is exiting; restore and close IPC mapping cleanly
 };
+
+inline uint64_t ComputeFileFnv64(const wchar_t* filePath) {
+    if (!filePath || !*filePath) return 0;
+    HANDLE h = CreateFileW(
+        filePath, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    uint64_t hash = 14695981039346656037ULL;
+    uint8_t buf[16384];
+    DWORD bytesRead = 0;
+    while (ReadFile(h, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        for (DWORD i = 0; i < bytesRead; ++i) {
+            hash ^= static_cast<uint64_t>(buf[i]);
+            hash *= 1099511628211ULL;
+        }
+    }
+    CloseHandle(h);
+    return hash == 0 ? 1ULL : hash;
+}
+
+inline void FormatTapReadyEventName(uint64_t dllHash, wchar_t* outBuf, size_t outCap) {
+    if (!outBuf || outCap == 0) return;
+    swprintf_s(outBuf, outCap, L"%s%016llx", kTapReadyEvtPrefix, static_cast<unsigned long long>(dllHash));
+}
 
 } // namespace leapaper

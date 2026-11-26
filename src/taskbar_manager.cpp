@@ -145,22 +145,26 @@ TaskbarManager::~TaskbarManager() {
 
 bool TaskbarManager::InitTapIpc() {
     if (_tapMap) return true;
+    const fs::path srcDll = GetAppRoot() / L"LeapaperTaskbarTAP.dll";
+    _tapDllHash = ComputeFileFnv64(srcDll.c_str());
     _tapMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TapSharedState), kTapIpcMapName);
     if (!_tapMap) return false;
-    const bool existed = (GetLastError() == ERROR_ALREADY_EXISTS);
+    _tapIpcExisted = (GetLastError() == ERROR_ALREADY_EXISTS);
     _tapView = MapViewOfFile(_tapMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TapSharedState));
     if (!_tapView) {
         CloseHandle(_tapMap);
         _tapMap = nullptr;
         return false;
     }
+    wchar_t readyEvtName[96]{};
+    FormatTapReadyEventName(_tapDllHash, readyEvtName, 96);
     _tapUpdateEvt   = CreateEventW(nullptr, FALSE, FALSE, kTapUpdateEvtName);
-    _tapReadyEvt    = CreateEventW(nullptr, TRUE, FALSE, kTapReadyEvtName);
+    _tapReadyEvt    = CreateEventW(nullptr, TRUE, FALSE, readyEvtName);
     _tapRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, kTapRestoredEvtName);
     _tapStopEvt     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
     auto* st = reinterpret_cast<volatile TapSharedState*>(_tapView);
-    if (existed && st->version == kTapIpcVersion) {
+    if (_tapIpcExisted && st->version == kTapIpcVersion) {
         _tapGeneration = (st->generation + 1u) & ~1u; // align to even Seqlock generation
     } else {
         _tapGeneration = 0;
@@ -208,12 +212,16 @@ void TaskbarManager::ShutdownTapIpc() {
 struct TaskbarManager::TapAttachWorkerArg {
     std::shared_ptr<TaskbarManager::TapAttachContext> ctx;
     DWORD explorerPid = 0;
+    uint64_t dllHash = 0;
+    bool waitOldRetire = false;
     HANDLE dupStopEvt = nullptr;
     HANDLE dupReadyEvt = nullptr;
+    HANDLE dupRestoredEvt = nullptr;
 
     ~TapAttachWorkerArg() {
         if (dupStopEvt) CloseHandle(dupStopEvt);
         if (dupReadyEvt) CloseHandle(dupReadyEvt);
+        if (dupRestoredEvt) CloseHandle(dupRestoredEvt);
     }
 };
 
@@ -233,7 +241,6 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         }
 
         const auto srcSize = fs::file_size(srcDll, ec);
-        const auto srcMtime = fs::last_write_time(srcDll, ec).time_since_epoch().count();
         fs::path stageDll = srcDll;
 
         wchar_t tempDir[MAX_PATH]{};
@@ -242,8 +249,9 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             fs::path stageDir = fs::path(tempDir) / L"Leapaper";
             fs::create_directories(stageDir, ec);
 
-            const std::wstring stagedName =
-                L"LeapaperTaskbarTAP_" + std::to_wstring(srcSize) + L"_" + std::to_wstring(srcMtime) + L".dll";
+            wchar_t hexHash[24]{};
+            swprintf_s(hexHash, L"%016llx", static_cast<unsigned long long>(arg->dllHash));
+            const std::wstring stagedName = std::wstring(L"LeapaperTaskbarTAP_") + hexHash + L".dll";
             fs::path candidate = stageDir / stagedName;
 
             for (const auto& entry : fs::directory_iterator(stageDir, ec)) {
@@ -257,13 +265,23 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             }
 
             ec.clear();
-            if (fs::exists(candidate, ec) && fs::file_size(candidate, ec) == srcSize) {
+            if (fs::exists(candidate, ec) && fs::file_size(candidate, ec) == srcSize &&
+                ComputeFileFnv64(candidate.c_str()) == arg->dllHash) {
                 stageDll = candidate;
             } else {
                 ec.clear();
                 if (fs::copy_file(srcDll, candidate, fs::copy_options::overwrite_existing, ec)) {
                     stageDll = candidate;
                 }
+            }
+        }
+
+        if (arg->waitOldRetire && arg->dupRestoredEvt && arg->dupStopEvt && !isStale()) {
+            // Give any retiring older TAP DLL build a brief window to restore & unadvise before hot-swapping.
+            HANDLE retireHandles[2]{ arg->dupStopEvt, arg->dupRestoredEvt };
+            if (WaitForMultipleObjects(2, retireHandles, FALSE, 250) == WAIT_OBJECT_0 || isStale()) {
+                arg->ctx->attachInProgress.store(false);
+                return 0;
             }
         }
 
@@ -343,10 +361,15 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     if (!explorerPid || !InitTapIpc() || !_tapCtx) return false;
     if (_tapCtx->xamlTapActive.load() && _tapCtx->tapExplorerPid.load() == explorerPid) return true;
 
+    const bool alreadyReady = (_tapReadyEvt && WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0);
+    if (!alreadyReady && _tapRestoredEvt) {
+        ResetEvent(_tapRestoredEvt);
+    }
+
     Appearance initial{ _config.desktopStyle, !_config.hideTaskbarLine };
     PushTapState(initial, !_config.enabled, true);
 
-    if (_tapReadyEvt && WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0) {
+    if (alreadyReady) {
         _tapCtx->tapExplorerPid.store(explorerPid);
         _tapCtx->xamlTapActive.store(true);
         return true;
@@ -366,9 +389,13 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     auto arg = std::make_unique<TapAttachWorkerArg>();
     arg->ctx = _tapCtx;
     arg->explorerPid = explorerPid;
+    arg->dllHash = _tapDllHash;
+    arg->waitOldRetire = _tapIpcExisted;
+    _tapIpcExisted = false;
     HANDLE curProc = GetCurrentProcess();
     if (_tapStopEvt) DuplicateHandle(curProc, _tapStopEvt, curProc, &arg->dupStopEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
     if (_tapReadyEvt) DuplicateHandle(curProc, _tapReadyEvt, curProc, &arg->dupReadyEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (_tapRestoredEvt) DuplicateHandle(curProc, _tapRestoredEvt, curProc, &arg->dupRestoredEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
 
     TapAttachWorkerArg* rawArg = arg.release();
     _tapAttachThread = CreateThread(nullptr, 0, TapAttachThreadProc, rawArg, 0, nullptr);
@@ -392,6 +419,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         st->version == kTapIpcVersion &&
         st->hostPid == GetCurrentProcessId() &&
         st->sessionId == _tapSessionId &&
+        st->expectedTapHash == _tapDllHash &&
         st->enabled == nextEnabled &&
         st->style == nextStyle &&
         st->showBorder == nextBorder &&
@@ -403,12 +431,13 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
 
     // Odd/even Seqlock: odd = write in progress, even = stable committed snapshot
     const uint32_t nextEven = (_tapGeneration + 2u) & ~1u;
-    st->generation  = nextEven - 1u;
+    st->generation      = nextEven - 1u;
     std::atomic_thread_fence(std::memory_order_release);
-    st->version     = kTapIpcVersion;
-    st->hostPid     = GetCurrentProcessId();
-    st->sessionId   = _tapSessionId;
-    st->enabled     = nextEnabled;
+    st->version         = kTapIpcVersion;
+    st->hostPid         = GetCurrentProcessId();
+    st->sessionId       = _tapSessionId;
+    st->expectedTapHash = _tapDllHash;
+    st->enabled         = nextEnabled;
     st->style       = nextStyle;
     st->showBorder  = nextBorder;
     st->restoreAll  = nextRestore;
@@ -484,7 +513,6 @@ UINT TaskbarManager::KeepAliveIntervalMs() const {
 void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
     if (_initialized && config == _config) return;
     const bool wasEnabled = _config.enabled;
-    const bool wasDynMax = _config.dynamicMaximized;
     _config = config;
     if (!_initialized) return;
 
@@ -499,7 +527,7 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
         ResetState();
         return;
     }
-    if (_config.dynamicMaximized && (!wasEnabled || !wasDynMax)) {
+    if (_config.dynamicMaximized) {
         ScanMaximizedWindows();
     }
 
@@ -575,6 +603,13 @@ void TaskbarManager::OnSessionLockChanged(bool locked) {
 
 void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
     if (!_initialized) return;
+    if (visible) {
+        if (HWND fg = GetForegroundWindow(); fg && IsStartMenuWindow(fg)) {
+            _startMenuHwnd = fg;
+        }
+    } else {
+        _startMenuHwnd = nullptr;
+    }
     if (_startMenuOpen == visible) return;
     _startMenuOpen = visible;
     _startMonitor = visible ? QueryStartMenuMonitor() : nullptr;
@@ -643,10 +678,9 @@ void TaskbarManager::TickKeepAlive() {
 void TaskbarManager::SyncDynamicSubscriptions() {
     const bool needMaxHooks = _config.enabled && _config.dynamicMaximized;
     const bool needStart = _config.enabled && _config.dynamicStart;
-    const bool needFgHook = needMaxHooks || needStart;
 
-    if (needMaxHooks || needFgHook) {
-        InstallHooks(needMaxHooks, needFgHook);
+    if (needMaxHooks || needStart) {
+        InstallHooks(needMaxHooks, needStart);
     } else {
         UninstallHooks();
     }
@@ -661,31 +695,32 @@ void TaskbarManager::SyncDynamicSubscriptions() {
     } else {
         ShutdownAppVisibility();
         _startMenuOpen = false;
+        _startMenuHwnd = nullptr;
         _startMonitor = nullptr;
     }
 }
 
-void TaskbarManager::InstallHooks(bool needMaximized, bool needForeground) {
-    if (_hooksHaveMax == needMaximized && _hooksHaveFg == needForeground && !_hooks.empty()) return;
+void TaskbarManager::InstallHooks(bool needMaximized, bool needStart) {
+    if (_hooksHaveMax == needMaximized && _hooksHaveStart == needStart && !_hooks.empty()) return;
     UninstallHooks();
     auto addHook = [this](DWORD minEvt, DWORD maxEvt) {
         if (HWINEVENTHOOK h = SetWinEventHook(minEvt, maxEvt, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)) {
             _hooks.push_back(h);
         }
     };
-    if (needForeground) {
+    if (needMaximized || needStart) {
         addHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+        addHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
+        addHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
+        addHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
     }
     if (needMaximized) {
         addHook(kEventSystemPeekStart, kEventSystemPeekEnd);
         addHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
-        addHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
-        addHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
         addHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
-        addHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
     }
     _hooksHaveMax = needMaximized;
-    _hooksHaveFg = needForeground;
+    _hooksHaveStart = needStart;
 }
 
 void TaskbarManager::UninstallHooks() {
@@ -694,7 +729,7 @@ void TaskbarManager::UninstallHooks() {
     }
     _hooks.clear();
     _hooksHaveMax = false;
-    _hooksHaveFg = false;
+    _hooksHaveStart = false;
 }
 
 bool TaskbarManager::IsStartMenuWindow(HWND hwnd) {
@@ -708,6 +743,19 @@ bool TaskbarManager::IsStartMenuWindow(HWND hwnd) {
     const bool match = IsProcessImageName(pid, L"StartMenuExperienceHost.exe");
     if (match) _startMenuPid = pid;
     return match;
+}
+
+bool TaskbarManager::IsStartMenuVisibleNow() const {
+    if (_startMenuHwnd && IsWindow(_startMenuHwnd)) {
+        return IsWindowVisible(_startMenuHwnd) != FALSE && !IsWindowCloakedAttr(_startMenuHwnd);
+    }
+    if (_appVisibility) {
+        BOOL vis = FALSE;
+        if (SUCCEEDED(_appVisibility->IsLauncherVisible(&vis))) {
+            return vis != FALSE;
+        }
+    }
+    return false;
 }
 
 void TaskbarManager::InitAppVisibility() {
@@ -805,6 +853,7 @@ void TaskbarManager::ResetState() {
     _lastAccentState.clear();
     _peekActive = false;
     _startMenuOpen = false;
+    _startMenuHwnd = nullptr;
     _startMonitor = nullptr;
     _startMenuPid = 0;
     _isTaskbarDark = IsTaskbarDarkTheme();
@@ -1004,8 +1053,8 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
     auto itState = _lastAccentState.find(taskbarHwnd);
     const bool stateChanged = (itState == _lastAccentState.end() || itState->second != state);
 
-    // Flush via TRANSPARENTGRADIENT when entering Blur/Acrylic from another state so DWM updates immediately.
-    if ((state == ACCENT_ENABLE_BLURBEHIND || state == ACCENT_ENABLE_ACRYLICBLURBEHIND) && stateChanged) {
+    // Flush via TRANSPARENTGRADIENT when switching AccentState so DWM updates immediately.
+    if (state != ACCENT_ENABLE_TRANSPARENTGRADIENT && stateChanged) {
         ACCENT_POLICY flush{};
         flush.AccentState = ACCENT_ENABLE_TRANSPARENTGRADIENT;
         flush.AccentFlags = 2u;
@@ -1149,22 +1198,55 @@ void CALLBACK TaskbarManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
         return;
     }
 
-    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
     if (!self->_config.enabled) return;
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
         if (self->_config.dynamicStart) {
-            const bool isStart = self->IsStartMenuWindow(hwnd);
+            const bool isStart = hwnd
+                ? (self->IsStartMenuWindow(hwnd) && IsWindowVisible(hwnd) != FALSE && !IsWindowCloakedAttr(hwnd))
+                : self->IsStartMenuVisibleNow();
+            if (isStart) {
+                self->_startMenuHwnd = hwnd;
+            }
             if (isStart != self->_startMenuOpen) {
                 self->_startMenuOpen = isStart;
                 self->_startMonitor = isStart ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+                if (!isStart) self->_startMenuHwnd = nullptr;
                 self->RefreshAllAttributes(false);
             }
         }
-        if (self->_config.dynamicMaximized && IsZoomed(hwnd) != FALSE && !self->IsTrackedMaximized(hwnd)) {
+        if (hwnd && self->_config.dynamicMaximized && IsZoomed(hwnd) != FALSE && !self->IsTrackedMaximized(hwnd)) {
             self->InsertWindow(hwnd, true);
         }
         return;
+    }
+
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+
+    if (self->_config.dynamicStart) {
+        if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_DESTROY) {
+            const bool isStartHwnd = (self->_startMenuHwnd && hwnd == self->_startMenuHwnd) ||
+                                     self->IsStartMenuWindow(hwnd);
+            if (isStartHwnd) {
+                if (event == EVENT_OBJECT_DESTROY) self->_startMenuHwnd = nullptr;
+                if (self->_startMenuOpen) {
+                    self->_startMenuOpen = false;
+                    self->_startMonitor = nullptr;
+                    self->RefreshAllAttributes(false);
+                }
+                return;
+            }
+        } else if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED) {
+            if (self->IsStartMenuWindow(hwnd) && IsWindowVisible(hwnd) != FALSE && !IsWindowCloakedAttr(hwnd)) {
+                self->_startMenuHwnd = hwnd;
+                if (!self->_startMenuOpen) {
+                    self->_startMenuOpen = true;
+                    self->_startMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    self->RefreshAllAttributes(false);
+                }
+                return;
+            }
+        }
     }
 
     if (!self->_config.dynamicMaximized) return;
