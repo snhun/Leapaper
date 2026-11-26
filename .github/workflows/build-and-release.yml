@@ -45,13 +45,16 @@ jobs:
         run: |
           cmake --build build-${{ matrix.arch }} --config Release --parallel
 
-      - name: Package green portable ZIP
+      - name: Prepare portable package & Release ZIP
+        id: pkg
         shell: pwsh
         run: |
           $ver = "${{ inputs.version }}".TrimStart('v', 'V')
-          $folder = "Leapaper-$ver-${{ matrix.rid }}-portable"
-          $stage = "artifacts/stage/$folder"
-          New-Item -ItemType Directory -Force -Path "$stage/data/config", "$stage/data/wallpapers", "$stage/data/logs" | Out-Null
+          $pkgName = "Leapaper-$ver-${{ matrix.rid }}-portable"
+          "pkg_name=$pkgName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+
+          $stage = "artifacts/stage/$pkgName"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build-${{ matrix.arch }}/Release/Leapaper.exe" "$stage/Leapaper.exe" -Force
           Copy-Item "build-${{ matrix.arch }}/Release/LeapaperTaskbarTAP.dll" "$stage/LeapaperTaskbarTAP.dll" -Force
 
@@ -59,46 +62,28 @@ jobs:
           $dllKb = [Math]::Round((Get-Item "$stage/LeapaperTaskbarTAP.dll").Length / 1KB, 1)
           Write-Host "Leapaper.exe size: $exeKb KB | LeapaperTaskbarTAP.dll size: $dllKb KB"
 
-          New-Item -ItemType Directory -Force -Path "artifacts/dist" | Out-Null
-          $zipPath = Join-Path (Resolve-Path "artifacts/dist") "$folder.zip"
-          Push-Location "artifacts/stage"
-          & 7z a -tzip -mx=9 $zipPath $folder | Out-Null
-          Pop-Location
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          $zipPath = Join-Path (Resolve-Path "release-assets") "$pkgName.zip"
+          & 7z a -tzip -mx=9 $zipPath "$stage/Leapaper.exe" "$stage/LeapaperTaskbarTAP.dll" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "7z failed" }
-          $zipKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
-          Write-Host "Portable ZIP size: $zipKb KB"
 
-      - name: Upload portable artifact
+          $zipKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkgName.zip" | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding utf8NoBOM
+          Write-Host "Portable ZIP size: $zipKb KB | SHA256: $hash"
+
+      - name: Upload portable artifact (single-layer ZIP)
         uses: actions/upload-artifact@v6
         with:
-          name: portable-${{ matrix.rid }}
-          path: artifacts/dist/*.zip
+          name: ${{ steps.pkg.outputs.pkg_name }}
+          path: |
+            artifacts/stage/${{ steps.pkg.outputs.pkg_name }}/Leapaper.exe
+            artifacts/stage/${{ steps.pkg.outputs.pkg_name }}/LeapaperTaskbarTAP.dll
+          compression-level: 9
           retention-days: 14
 
-  release:
-    name: Publish GitHub Release
-    if: ${{ inputs.publish_release }}
-    needs: [ build ]
-    runs-on: windows-latest
-    steps:
-      - name: Download portable artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: release-assets
-          pattern: portable-*
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        shell: pwsh
-        run: |
-          $lines = Get-ChildItem -Path release-assets -Filter "*.zip" -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          }
-          $lines | Out-File -FilePath release-assets/SHA256SUMS.txt -Encoding utf8NoBOM
-          Get-Content release-assets/SHA256SUMS.txt
-
       - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ inputs.version }}
@@ -110,7 +95,7 @@ jobs:
           body: |
             - 纯 C++20 / Win32 + Windows Media Foundation + DirectComposition 零拷贝硬件直出，绿色免安装（无需 .NET 或第三方运行库）。
             - 系统流畅度优先：低 GPU 优先级直连主屏显卡，播放期自动无损裁剪视频自带黑边/白边并等比全屏铺满，自动暂停系统壁纸幻灯片防止切图闪烁（退出或关机自动恢复），支持片尾预跳转无缝循环与 D3D11 设备丢失自恢复。
-            - Windows 11 (x64) 原生 XAML TAP 任务栏引擎：参考 TranslucentTB 通过 `LeapaperTaskbarTAP.dll` 原生驱动完全透明、`CreateBackdropBrush` 高斯模糊与 XAML `AcrylicBrush` 亚克力效果，支持隐藏顶部分割线及独立切换浅色/深色/跟随系统任务栏图标，空闲零唤醒且退出自动还原。
+            - Windows 11 (x64) 原生 XAML TAP 任务栏引擎：参考 TranslucentTB 通过 `LeapaperTaskbarTAP.dll` 原生驱动完全透明、`CreateBackdropBrush` 光学高斯模糊与深层磨砂亚克力效果，支持隐藏顶部分割线及独立切换浅色/深色/跟随系统任务栏图标，空闲零唤醒且退出自动还原。
             - 支持按需开启事件驱动最大化样式与开始菜单样式、全屏/最大化/电池/锁屏自动暂停及显存裁剪。
             - 便携包校验值见 `SHA256SUMS.txt`。
           files: |
