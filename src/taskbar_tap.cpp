@@ -386,8 +386,10 @@ static HRESULT SetElementChildBackdropVisual(WUX::IUIElement* ui, WUC::IVisual* 
     return preview->SetElementChildVisual(ui, visual);
 }
 
-static ComPtr<WUC::ICompositionEffectFactory> CreateBlurEffectFactory(
+static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     WUC::ICompositor* compositor,
+    float blurRadius,
+    UINT32 optimization,
     UiThreadFactories& factories) {
     if (!compositor) return nullptr;
     auto* pv = factories.GetPropVal();
@@ -400,17 +402,18 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBlurEffectFactory(
     ComPtr<WGE::IGraphicsEffectSource> backdropSource;
     if (FAILED(srcParam.As(&backdropSource)) || !backdropSource) return nullptr;
 
-    // TranslucentTB XamlBlurBrush: pure GaussianBlur over transparent backdrop (BlurAmount = 9.0f)
+    // TranslucentTB-style pure GaussianBlur over ICompositor2::CreateBackdropBrush():
+    // - Blur:    crisp 6.0px optical glass blur (zero tint overlay)
+    // - Acrylic: deep 30.0px diffusion paired with a frosted CompositionColorBrush overlay child visual
     ComPtr<BlurEffectNode> blurNode;
     blurNode.Attach(new BlurEffectNode(CLSID_D2D1GaussianBlur));
-    blurNode->AddProperty(MakeFloatProp(pv, 9.0f));
-    blurNode->AddProperty(MakeUInt32Prop(pv, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
+    blurNode->AddProperty(MakeFloatProp(pv, blurRadius));
+    blurNode->AddProperty(MakeUInt32Prop(pv, optimization));
     blurNode->AddProperty(MakeUInt32Prop(pv, D2D1_BORDER_MODE_HARD));
     blurNode->AddSource(backdropSource);
 
     ComPtr<WGE::IGraphicsEffect> rootEffect;
     blurNode.As(&rootEffect);
-
     ComPtr<WUC::ICompositionEffectFactory> effectFactory;
     if (FAILED(compositor->CreateEffectFactory(rootEffect.Get(), &effectFactory)) || !effectFactory) return nullptr;
     return effectFactory;
@@ -450,32 +453,6 @@ static ComPtr<WUC::ICompositionBrush> CreateFreshBlurBrush(
     ComPtr<WUC::ICompositionBrush> outBrush;
     effectBrush.As(&outBrush);
     return outBrush;
-}
-
-// Native Windows 11 XAML AcrylicBrush (mirrors TranslucentTB SetTaskbarAppearance Acrylic):
-// Backdrop source + subtle translucent tint over completely transparent base.
-static ComPtr<WUXM::IBrush> CreateXamlAcrylicBrush(bool isDarkTheme) {
-    HStringRef cls(RuntimeClass_Windows_UI_Xaml_Media_AcrylicBrush);
-    ComPtr<IInspectable> insp;
-    if (FAILED(RoActivateInstance(cls.Get(), &insp)) || !insp) return nullptr;
-    ComPtr<WUXM::IAcrylicBrush> acrylic;
-    if (FAILED(insp.As(&acrylic)) || !acrylic) return nullptr;
-
-    const BYTE c = isDarkTheme ? 24 : 244;
-    ABI::Windows::UI::Color tintCol{ 255, c, c, c };
-    ABI::Windows::UI::Color fallbackCol{ 48, c, c, c };
-    acrylic->put_BackgroundSource(WUXM::AcrylicBackgroundSource_Backdrop);
-    acrylic->put_AlwaysUseFallback(FALSE);
-    acrylic->put_TintColor(tintCol);
-    acrylic->put_TintOpacity(0.15);
-    ComPtr<WUXM::IXamlCompositionBrushBase> compBrushBase;
-    if (SUCCEEDED(acrylic.As(&compBrushBase)) && compBrushBase) {
-        compBrushBase->put_FallbackColor(fallbackCol);
-    }
-
-    ComPtr<WUXM::IBrush> out;
-    acrylic.As(&out);
-    return out;
 }
 
 static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
@@ -864,10 +841,11 @@ public:
     }
 
 private:
-    // TranslucentTB-aligned Win11 XAML taskbar appearance:
+    // TranslucentTB-aligned Win11 XAML taskbar appearance (all effects layered over transparent base):
     // - Clear:   Opacity = 0.0 (Visibility_Visible)
-    // - Blur:    Transparent Fill + SpriteVisual on fillUi using ICompositor2::CreateBackdropBrush() + GaussianBlur(9.0f)
-    // - Acrylic: Native XAML AcrylicBrush (BackgroundSource = Backdrop, TintOpacity = 0.15) on BackgroundFill
+    // - Blur:    Transparent Fill + SpriteVisual using CreateBackdropBrush() + GaussianBlur(6.0f), no tint veil
+    // - Acrylic: Transparent Fill + SpriteVisual using CreateBackdropBrush() + deep GaussianBlur(30.0f)
+    //            + frosted CompositionColorBrush child SpriteVisual (dark smoked / light milky frost)
     // - Normal:  ClearValue(Shape::FillProperty) + originalFill fallback, Opacity = 1.0
     struct FillEntry {
         InstanceHandle key = 0;
@@ -877,19 +855,23 @@ private:
         ComPtr<WUX::IUIElement> fillUi;
         ComPtr<WUXS::IShape> fillShape;
         ComPtr<WUXM::IBrush> originalFill;
-        ComPtr<WUXM::IBrush> xamlAcrylicBrush;
         bool fillOverridden = false;
         bool spriteAttached = false;
         ComPtr<WUC::ICompositor> compositor;
         ComPtr<WUC::ISpriteVisual> sprite;
         ComPtr<WUC::IVisual> spriteVisual;
+        ComPtr<WUC::ISpriteVisual> tintSprite;
+        ComPtr<WUC::IVisual> tintVisual;
+        ComPtr<WUC::ICompositionColorBrush> tintColorBrush;
         ComPtr<WUC::ICompositionBrush> activeEffectBrush;
         ComPtr<WUC::ICompositionBackdropBrush> activeBackdropBrush;
         ComPtr<WUC::ICompositionEffectFactory> cachedBlurFactory;
+        ComPtr<WUC::ICompositionEffectFactory> cachedAcrylicFactory;
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
         uint32_t lastForceNonce = 0;
         int lastIsDark = -1;
+        int lastIconStyle = -1;
     };
 
     struct StrokeEntry {
@@ -1351,7 +1333,20 @@ private:
     }
 
     static void DetachAndReleaseSprite(FillEntry& entry, UiThreadFactories* factories = nullptr) {
+        if (entry.tintSprite) {
+            entry.tintSprite->put_Brush(nullptr);
+        }
+        if (entry.tintVisual) {
+            entry.tintVisual->put_IsVisible(FALSE);
+        }
         if (entry.sprite) {
+            ComPtr<WUC::IContainerVisual> container;
+            if (SUCCEEDED(entry.sprite.As(&container)) && container) {
+                ComPtr<WUC::IVisualCollection> children;
+                if (SUCCEEDED(container->get_Children(&children)) && children) {
+                    children->RemoveAll();
+                }
+            }
             entry.sprite->put_Brush(nullptr);
         }
         if (entry.spriteVisual) {
@@ -1361,6 +1356,9 @@ private:
             SetElementChildBackdropVisual(entry.fillUi.Get(), nullptr, factories);
             entry.spriteAttached = false;
         }
+        CloseAndResetComPtr(entry.tintColorBrush);
+        CloseAndResetComPtr(entry.tintVisual);
+        CloseAndResetComPtr(entry.tintSprite);
         CloseAndResetComPtr(entry.activeEffectBrush);
         CloseAndResetComPtr(entry.activeBackdropBrush);
         CloseAndResetComPtr(entry.spriteVisual);
@@ -1388,6 +1386,30 @@ private:
             entry.sprite = std::move(newSprite);
             entry.spriteVisual = std::move(newVisual);
             entry.spriteAttached = false;
+        }
+        if (!entry.tintSprite || !entry.tintVisual) {
+            ComPtr<WUC::ISpriteVisual> newTint;
+            ComPtr<WUC::IVisual> newTintVis;
+            if (SUCCEEDED(entry.compositor->CreateSpriteVisual(&newTint)) && newTint &&
+                SUCCEEDED(newTint.As(&newTintVis)) && newTintVis) {
+                ComPtr<WUC::IVisual2> tintVis2;
+                if (SUCCEEDED(newTintVis.As(&tintVis2)) && tintVis2) {
+                    WFN::Vector2 relSize{ 1.0f, 1.0f };
+                    tintVis2->put_RelativeSizeAdjustment(relSize);
+                }
+                newTintVis->put_IsVisible(FALSE);
+                ComPtr<WUC::IContainerVisual> container;
+                ComPtr<WUC::IVisualCollection> children;
+                if (SUCCEEDED(entry.sprite.As(&container)) && container &&
+                    SUCCEEDED(container->get_Children(&children)) && children &&
+                    SUCCEEDED(children->InsertAtTop(newTintVis.Get()))) {
+                    entry.tintSprite = std::move(newTint);
+                    entry.tintVisual = std::move(newTintVis);
+                } else {
+                    CloseAndResetComPtr(newTintVis);
+                    CloseAndResetComPtr(newTint);
+                }
+            }
         }
         if (!entry.spriteAttached) {
             if (FAILED(SetElementChildBackdropVisual(entry.fillUi.Get(), entry.spriteVisual.Get(), &factories))) {
@@ -1424,11 +1446,12 @@ private:
         DetachAndReleaseSprite(entry, factories);
         RestoreOriginalShapeFill(entry, factories);
         entry.cachedBlurFactory.Reset();
-        entry.xamlAcrylicBrush.Reset();
+        entry.cachedAcrylicFactory.Reset();
         entry.compositor.Reset();
         entry.lastAppliedStyle = UINT32_MAX;
         entry.lastForceNonce = 0;
         entry.lastIsDark = -1;
+        entry.lastIconStyle = -1;
     }
 
     static bool ApplyThemeRootOnUiThread(
@@ -1513,8 +1536,10 @@ private:
 
         const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
         const bool themeChanged = (entry.lastIsDark != static_cast<int>(st.isDarkTheme));
-        if (!forced && !themeChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
-            if (effStyle != leapaper::TAP_STYLE_BLUR || (entry.sprite && entry.spriteAttached)) {
+        const bool iconChanged  = (entry.lastIconStyle != static_cast<int>(st.iconStyle));
+        if (!forced && !themeChanged && !iconChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
+            if ((effStyle != leapaper::TAP_STYLE_BLUR && effStyle != leapaper::TAP_STYLE_ACRYLIC) ||
+                (entry.sprite && entry.spriteAttached)) {
                 return true;
             }
         }
@@ -1531,6 +1556,7 @@ private:
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
                 entry.lastIsDark = static_cast<int>(st.isDarkTheme);
+                entry.lastIconStyle = static_cast<int>(st.iconStyle);
             }
             return !IsDeadObjectHr(hr);
         }
@@ -1544,47 +1570,44 @@ private:
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
                 entry.lastIsDark = static_cast<int>(st.isDarkTheme);
+                entry.lastIconStyle = static_cast<int>(st.iconStyle);
             }
             return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
         }
 
-        if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
-            DetachAndReleaseSprite(entry, &factories);
-            if (entry.fillShape) {
-                if (!entry.xamlAcrylicBrush || themeChanged) {
-                    entry.xamlAcrylicBrush = CreateXamlAcrylicBrush(st.isDarkTheme != 0);
-                }
-                if (entry.xamlAcrylicBrush) {
-                    HRESULT hrFill = entry.fillShape->put_Fill(entry.xamlAcrylicBrush.Get());
-                    HRESULT hrVis  = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-                    HRESULT hrOp   = entry.fillUi->put_Opacity(1.0);
-                    if (SUCCEEDED(hrFill) && SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
-                        entry.fillOverridden = true;
-                        entry.lastAppliedStyle = effStyle;
-                        entry.lastForceNonce = st.forceNonce;
-                        entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                        return true;
-                    }
-                    return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
-                }
-            }
-            // Fallback to Blur if AcrylicBrush activation is unavailable
-        }
+        const bool isAcrylic = (effStyle == leapaper::TAP_STYLE_ACRYLIC);
+        const bool isDark = (st.isDarkTheme != 0);
+        // Match Acrylic frosted tint polarity to effective icon contrast so icons always stay crisp
+        const bool darkFrost = (st.iconStyle == leapaper::TAP_ICON_LIGHT)
+            ? true
+            : (st.iconStyle == leapaper::TAP_ICON_DARK ? false : isDark);
 
-        // TAP_STYLE_BLUR (or Acrylic fallback):
-        // Transparent fill on BackgroundFill + child SpriteVisual using ICompositor2::CreateBackdropBrush() + GaussianBlur(9.0f)
+        // Unified TranslucentTB-aligned CreateBackdropBrush() pipeline over transparent Fill:
+        // - TAP_STYLE_BLUR:    6.0px pure optical glass blur, zero tint overlay
+        // - TAP_STYLE_ACRYLIC: 30.0px deep blur + frosted CompositionColorBrush child overlay
         DetachAndReleaseSprite(entry, &factories);
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureAttachedSprite(entry, factories) || !entry.compositor) {
                 ResetFillResources(entry, &factories);
                 continue;
             }
-            if (!entry.cachedBlurFactory) {
-                entry.cachedBlurFactory = CreateBlurEffectFactory(entry.compositor.Get(), factories);
+            ComPtr<WUC::ICompositionEffectFactory> targetFactory;
+            if (isAcrylic) {
+                if (!entry.cachedAcrylicFactory) {
+                    entry.cachedAcrylicFactory = CreateBackdropEffectFactory(
+                        entry.compositor.Get(), 30.0f, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, factories);
+                }
+                targetFactory = entry.cachedAcrylicFactory;
+            } else {
+                if (!entry.cachedBlurFactory) {
+                    entry.cachedBlurFactory = CreateBackdropEffectFactory(
+                        entry.compositor.Get(), 6.0f, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, factories);
+                }
+                targetFactory = entry.cachedBlurFactory;
             }
             ComPtr<WUC::ICompositionBackdropBrush> bdBrush;
             ComPtr<WUC::ICompositionBrush> targetBrush = CreateFreshBlurBrush(
-                entry.compositor.Get(), entry.cachedBlurFactory.Get(), &bdBrush);
+                entry.compositor.Get(), targetFactory.Get(), &bdBrush);
             if (!targetBrush) {
                 ResetFillResources(entry, &factories);
                 continue;
@@ -1597,6 +1620,29 @@ private:
                     }
                 }
             }
+
+            if (entry.tintSprite && entry.tintVisual) {
+                if (isAcrylic) {
+                    if (!entry.tintColorBrush) {
+                        entry.compositor->CreateColorBrush(&entry.tintColorBrush);
+                    }
+                    if (entry.tintColorBrush) {
+                        const ABI::Windows::UI::Color tintCol = darkFrost
+                            ? ABI::Windows::UI::Color{ 132, 20, 24, 32 }
+                            : ABI::Windows::UI::Color{ 152, 244, 247, 252 };
+                        entry.tintColorBrush->put_Color(tintCol);
+                        ComPtr<WUC::ICompositionBrush> tintBrush;
+                        if (SUCCEEDED(entry.tintColorBrush.As(&tintBrush)) && tintBrush) {
+                            entry.tintSprite->put_Brush(tintBrush.Get());
+                            entry.tintVisual->put_IsVisible(TRUE);
+                        }
+                    }
+                } else {
+                    entry.tintSprite->put_Brush(nullptr);
+                    entry.tintVisual->put_IsVisible(FALSE);
+                }
+            }
+
             HRESULT hr2   = entry.sprite->put_Brush(targetBrush.Get());
             HRESULT hr3   = entry.spriteVisual->put_IsVisible(TRUE);
             HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
@@ -1607,6 +1653,7 @@ private:
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
                 entry.lastIsDark = static_cast<int>(st.isDarkTheme);
+                entry.lastIconStyle = static_cast<int>(st.iconStyle);
                 return true;
             }
             CloseAndResetComPtr(targetBrush);

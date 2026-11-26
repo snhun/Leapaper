@@ -165,15 +165,14 @@ void SettingsWindow::LayoutAllControls() {
     const auto& lang = _app->Settings().language;
 
     const int margin    = S(10);
-    const int cardW     = S(596);
+    const int cardW     = S(576);
     const int padX      = S(14);
     const int x         = margin + padX;
-    const int cw        = cardW - padX * 2; // 568
-    const int comboW    = S(130);
-    const int gap       = S(6);
+    const int cw        = cardW - padX * 2; // 548
+    const int gap       = S(2);
     const int btnPad    = S(28);
     const int btnGap    = S(8);
-    const int chkBoxW   = S(20);
+    const int chkBoxW   = S(18);
 
     HDWP hdwp = BeginDeferWindowPos(38);
     auto place = [&](HWND ctrl, int cx, int cy, int w, int h) {
@@ -218,39 +217,66 @@ void SettingsWindow::LayoutAllControls() {
     int c0Bot = y + S(84);
     _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
 
-    // Card 1: Taskbar & Transparency (balanced 2-column x 3-row aligned grid)
+    // Card 1: Taskbar & Transparency (tight 3-column aligned 2-row layout, snug combo widths)
     int c1Top = c0Bot + S(10);
     y = c1Top + S(12);
     place(_lblSecTaskbar, x, y, cw, S(20));
-    y += S(26);
+    y += S(25);
 
-    const int colGap    = S(24);
-    const int colW      = (cw - colGap) / 2;
-    const int col1X     = x;
-    const int col2X     = x + colW + colGap;
-    const int col1CmbX  = col1X + colW - comboW;
-    const int col2CmbX  = x + cw - comboW;
-    const int colLblW   = colW - comboW - gap;
+    int maxStyleTxt = 0;
+    for (const char* k : { "TbStyleNormal", "TbStyleClear", "TbStyleBlur", "TbStyleAcrylic" }) {
+        maxStyleTxt = std::max(maxStyleTxt, MeasureTextWidth(_fontRegular, Tr(k, lang)));
+    }
+    int maxIconTxt = 0;
+    for (const char* k : { "TbIconAuto", "TbIconLight", "TbIconDark" }) {
+        maxIconTxt = std::max(maxIconTxt, MeasureTextWidth(_fontRegular, Tr(k, lang)));
+    }
+    int styleCmbW = std::clamp(maxStyleTxt + S(22), S(68), S(90));
+    int iconCmbW  = std::clamp(maxIconTxt  + S(22), S(68), S(104));
 
-    // Row 1: Primary switches
-    place(_chkTbEnable,   col1X, y + S(2), colW, S(22));
-    place(_chkTbHideLine, col2X, y + S(2), colW, S(22));
+    // Measure Row 2 first so Row 1 Column 2 aligns cleanly with Maximized below it
+    const int wDesk  = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(1);
+    const int wMax   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel", lang)) + S(1);
+    const int wStart = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(1);
+    const int fixedLbls = wDesk + wMax + wStart + gap * 3;
+    if (fixedLbls + styleCmbW * 3 + S(12) > cw) {
+        styleCmbW = std::max(S(64), (cw - fixedLbls - S(12)) / 3);
+    }
+    const int g1W = wDesk  + gap + styleCmbW;
+    const int g2W = wMax   + gap + styleCmbW;
+    const int g3W = wStart + gap + styleCmbW;
+    const int row2Gap = std::max(S(6), (cw - g1W - g2W - g3W) / 2);
+
+    const int deskCmbX  = x + wDesk + gap;
+    const int dynMaxX   = x + g1W + row2Gap;
+    const int maxCmbX   = dynMaxX + wMax + gap;
+    const int startCmbX = x + cw - styleCmbW;
+    const int dynStartX = startCmbX - gap - wStart;
+
+    // Row 1: [x] Enable transparency | [x] Hide border line | Taskbar Icons: [Combo]
+    const int wEnable   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbEnable",      lang)) + S(2);
+    const int wHideLine = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbHideLine",    lang)) + S(2);
+    const int wIconLbl  = MeasureTextWidth(_fontRegular, Tr("TbIconStyleLabel", lang)) + S(1);
+    const int iconCmbX  = x + cw - iconCmbW;
+    const int iconLblX  = iconCmbX - gap - wIconLbl;
+    const int minHideX  = x + wEnable + S(10);
+    const int maxHideX  = std::max(minHideX, iconLblX - wHideLine - S(10));
+    const int hideX     = std::clamp(dynMaxX, minHideX, maxHideX);
+    place(_chkTbEnable,    x,        y + S(2), wEnable,   S(22));
+    place(_chkTbHideLine,  hideX,    y + S(2), wHideLine, S(22));
+    place(_lblTbIconStyle, iconLblX, y + S(4), wIconLbl,  S(20));
+    place(_cmbTbIconStyle, iconCmbX, y,        iconCmbW,  S(120));
     y += S(30);
 
-    // Row 2: Desktop style | Taskbar icon style
-    place(_lblTbDesktop,   col1X,    y + S(4), colLblW, S(20));
-    place(_cmbTbDesktop,   col1CmbX, y,        comboW,  S(140));
-    place(_lblTbIconStyle, col2X,    y + S(4), colLblW, S(20));
-    place(_cmbTbIconStyle, col2CmbX, y,        comboW,  S(120));
-    y += S(32);
+    // Row 2: Desktop: [Combo] | [x] Maximized: [Combo] | [x] Start menu: [Combo]
+    place(_lblTbDesktop,  x,         y + S(4), wDesk,     S(20));
+    place(_cmbTbDesktop,  deskCmbX,  y,        styleCmbW, S(140));
+    place(_chkTbDynMax,   dynMaxX,   y + S(2), wMax,      S(22));
+    place(_cmbTbMax,      maxCmbX,   y,        styleCmbW, S(140));
+    place(_chkTbDynStart, dynStartX, y + S(2), wStart,    S(22));
+    place(_cmbTbStart,    startCmbX, y,        styleCmbW, S(140));
 
-    // Row 3: Dynamic maximized style | Dynamic start menu style
-    place(_chkTbDynMax,   col1X,    y + S(2), colLblW, S(22));
-    place(_cmbTbMax,      col1CmbX, y,        comboW,  S(140));
-    place(_chkTbDynStart, col2X,    y + S(2), colLblW, S(22));
-    place(_cmbTbStart,    col2CmbX, y,        comboW,  S(140));
-
-    int c1Bot = y + S(36);
+    int c1Bot = y + S(32);
     _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
 
     // Card 2: Audio & Power Guard
@@ -272,8 +298,9 @@ void SettingsWindow::LayoutAllControls() {
     y += S(28);
     place(_chkFull, x, y, cw, S(22));
     y += S(24);
-    place(_chkMax, x,          y, S(280), S(22));
-    place(_chkBat, x + S(288), y, S(280), S(22));
+    const int halfW = (cw - S(10)) / 2;
+    place(_chkMax, x,                y, halfW, S(22));
+    place(_chkBat, x + halfW + S(10), y, halfW, S(22));
     int c2Bot = y + S(32);
     _cardRects[2] = { margin, c2Top, margin + cardW, c2Bot };
 
@@ -304,7 +331,7 @@ void SettingsWindow::LayoutAllControls() {
 
     // Fit window size cleanly to cards while clamping to active monitor workArea for small/high-DPI screens (P1-5)
     DWORD winStyle = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE));
-    RECT fitRc{ 0, 0, S(616), c4Bot + S(10) };
+    RECT fitRc{ 0, 0, S(596), c4Bot + S(10) };
     AdjustWindowRectExForDpi(&fitRc, winStyle, FALSE, 0, _dpi);
     int fitW = fitRc.right - fitRc.left;
     int fitH = fitRc.bottom - fitRc.top;
@@ -371,7 +398,7 @@ void SettingsWindow::ShowOrActivate() {
     }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(616), S(696) };
+    RECT rc{ 0, 0, S(636), S(664) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, _dpi);
 
     int w = std::min<int>(rc.right - rc.left, workArea.right - workArea.left - 24);
@@ -916,8 +943,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     std::wstring text(static_cast<size_t>(len) + 1, L'\0');
                     if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(text.data())) != CB_ERR) {
                         RECT textRc = dis->rcItem;
-                        textRc.left  += S(10);
-                        textRc.right -= S(10);
+                        textRc.left  += S(6);
+                        textRc.right -= S(4);
                         SetBkMode(hdc, TRANSPARENT);
                         SetTextColor(hdc, fg);
                         HGDIOBJ oldFont = SelectObject(hdc, dis->CtlID == ID_CMB_LANG ? _fontSmall : _fontRegular);
