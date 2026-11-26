@@ -468,7 +468,10 @@ static ComPtr<WUXM::IBrush> CreateXamlAcrylicBrush(bool isDarkTheme) {
     acrylic->put_AlwaysUseFallback(FALSE);
     acrylic->put_TintColor(tintCol);
     acrylic->put_TintOpacity(0.15);
-    acrylic->put_FallbackColor(fallbackCol);
+    ComPtr<WUXM::IXamlCompositionBrushBase> compBrushBase;
+    if (SUCCEEDED(acrylic.As(&compBrushBase)) && compBrushBase) {
+        compBrushBase->put_FallbackColor(fallbackCol);
+    }
 
     ComPtr<WUXM::IBrush> out;
     acrylic.As(&out);
