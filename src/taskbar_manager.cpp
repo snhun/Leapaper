@@ -247,7 +247,7 @@ void TaskbarManager::ShutdownTapIpc() {
     }
 }
 
-struct TapAttachWorkerArg {
+struct TaskbarManager::TapAttachWorkerArg {
     std::shared_ptr<TaskbarManager::TapAttachContext> ctx;
     DWORD explorerPid = 0;
     HANDLE dupStopEvt = nullptr;
@@ -388,8 +388,6 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
     }
     return 0;
 }
-
-void TaskbarManager::RunTapAttachWorker(const std::shared_ptr<TapAttachContext>&) {}
 
 bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     if (!explorerPid || !InitTapIpc() || !_tapCtx) return false;

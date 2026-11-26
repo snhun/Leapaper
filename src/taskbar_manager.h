@@ -105,6 +105,7 @@ private:
 
     class StartVisibilitySink;
     struct TapAttachContext;
+    struct TapAttachWorkerArg;
 
     void ResetState();
     void ReturnToStock(bool hostExiting = false);
@@ -119,7 +120,6 @@ private:
     bool InitTapIpc();
     void ShutdownTapIpc();
     bool EnsureXamlTapAttached(DWORD explorerPid);
-    static void RunTapAttachWorker(const std::shared_ptr<TapAttachContext>& ctx);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false);
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
