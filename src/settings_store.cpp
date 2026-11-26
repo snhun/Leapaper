@@ -114,7 +114,12 @@ AppSettings LoadSettings() {
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
-        if (k == "language") s.language = Utf8ToWide(v);
+        if (k == "language") {
+            std::wstring lang = Utf8ToWide(v);
+            if (lang == L"zh-CN" || lang == L"en-US" || lang == L"system") {
+                s.language = std::move(lang);
+            }
+        }
         else if (k == "autoStart") s.autoStart = (v == "1" || v == "true");
         else if (k == "mute") s.mute = (v == "1" || v == "true");
         else if (k == "volume") s.volume = std::clamp(std::atoi(v.c_str()), 0, 100);

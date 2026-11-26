@@ -6,7 +6,7 @@
 namespace leapaper {
 
 struct AppSettings {
-    std::wstring language = L"system";
+    std::wstring language = L"zh-CN";
     bool autoStart = false;
     bool mute = true;
     int volume = 35;

@@ -1,8 +1,11 @@
+#pragma code_page(65001)
 #include "resource.h"
 #include <winresrc.h>
 
 IDI_APP_ICON    ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/app.ico"
 IDI_PAUSED_ICON ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/tray-paused.ico"
+
+LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION @LEAPAPER_VER_COMMA@
@@ -15,18 +18,20 @@ VS_VERSION_INFO VERSIONINFO
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "040904b0"
+        BLOCK "080404b0"
         BEGIN
-            VALUE "FileDescription", "Leapaper Live Wallpaper"
+            VALUE "CompanyName", "Yaxshi"
+            VALUE "FileDescription", "跃然壁纸"
             VALUE "FileVersion", "@LEAPAPER_VER_4@"
             VALUE "InternalName", "Leapaper"
+            VALUE "LegalCopyright", "snhun@qq.com"
             VALUE "OriginalFilename", "Leapaper.exe"
-            VALUE "ProductName", "Leapaper"
+            VALUE "ProductName", "跃然壁纸"
             VALUE "ProductVersion", "@LEAPAPER_VER_4@"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x0409, 1200
+        VALUE "Translation", 0x0804, 1200
     END
 END
