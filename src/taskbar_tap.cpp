@@ -346,7 +346,7 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
 
         ComPtr<D2DEffectNode> compositeNode;
         compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
-        compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
+        compositeNode->AddProperty(MakeUInt32Prop(pv, D2D1_COMPOSITE_MODE_SOURCE_OVER));
         ComPtr<WGE::IGraphicsEffectSource> blurSrc, floodSrc;
         blurNode.As(&blurSrc);
         floodNode.As(&floodSrc);
