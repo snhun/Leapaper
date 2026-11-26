@@ -4,8 +4,8 @@
 
 **跃然壁纸（Leapaper）**是面向 Windows 11 x64 的便携软件，支持本地视频动态壁纸和任务栏透明。使用 C++20、Win32、Media Foundation 与 DirectComposition，无需安装 .NET 或第三方运行库。将程序和配套 DLL 放在同一可写文件夹内即可使用。
 
-- **视频壁纸**：支持 MP4、MOV、MKV、WebM 和 WMV，实际可播格式取决于系统解码器。通过无窗口交换链输出，按画面比例铺满桌面；识别到内嵌黑边或白边时自动裁边。新视频出首帧后才保存为启动壁纸，读取失败时优先回到本次运行中上一个已成功播放的视频。
-- **任务栏透明**：「启用任务栏透明」与默认桌面效果在同一区域。关闭后保留所选样式，再次启用不必重选。可选完全透明、模糊、亚克力或系统默认，另有图标样式、顶部分割线和按最大化窗口／开始菜单切换样式。高级模糊效果的开销高于完全透明。
+- **视频壁纸**：支持 MP4、MOV、MKV、WebM 和 WMV，实际可播格式取决于系统解码器。等比铺满桌面，识别到内嵌黑白边时自动裁边。循环时在片尾前最多约 100 毫秒跳回开头；不足 1 秒的视频或错过跳转点时使用系统原生循环。新视频出首帧后才保存为启动壁纸，读取失败时优先回到本次运行中上一个已成功播放的视频。
+- **任务栏透明**：「启用任务栏透明」旁可直接选择样式；关闭时保留选项。支持完全透明、模糊、亚克力和系统默认，可另设图标、顶边线及最大化／开始菜单样式。
 - **暂停策略**：全屏、最大化窗口、电池供电可分别设置为自动暂停；锁屏和休眠也暂停。仅使用任务栏时不会初始化视频解码或 D3D 播放管线。
 - **退出与恢复**：正常退出、注销或系统关机时尝试还原 Explorer 任务栏和 Windows 幻灯片。强制结束、系统崩溃或突然断电时无法执行退出代码；下次从同一便携目录启动时会检查恢复标记和未完成的导入，不覆盖现有壁纸文件。
 - **便携数据**：配置、壁纸库和日志在程序旁的 `data/` 目录。移动便携目录时请一起保留；不用为设置升级删除旧 INI。
@@ -14,8 +14,8 @@
 
 Leapaper is a portable Windows 11 x64 live wallpaper and taskbar transparency app built with C++20, Win32, Media Foundation and DirectComposition. Keep the app and its companion DLL together in a writable folder.
 
-- Local videos use a windowless swapchain, native looping and optional automatic border cropping. A new startup selection is saved only after a decoded frame, and a failed switch can fall back to the last playable wallpaper in the current run.
-- **Enable taskbar transparency** controls the desktop effect and keeps your selection when turned off. Clear, blur, acrylic and system defaults are available, with optional Start menu and maximized-window styles. The video pipeline is not initialized for taskbar-only use.
+- Local videos use a windowless swapchain and automatic border detection. Playback seeks to the beginning up to about 100 ms before the end, with native looping as a fallback. A new startup selection is saved only after a decoded frame, and a failed switch can fall back to the last playable wallpaper in the current run.
+- The style picker sits next to **Enable taskbar transparency** and keeps its selection when turned off. Clear, blur, acrylic and system defaults are available, with optional Start menu and maximized-window styles. The video pipeline is not initialized for taskbar-only use.
 - Explorer appearance and slideshow settings are restored on normal exit or session end when possible. After an abrupt stop, the next launch from the same folder processes recovery markers and partially imported files.
 
 ## Build & Release

@@ -28,7 +28,6 @@ private:
     struct LayoutPlan {
         std::vector<Placement> items;
         RECT cards[5]{};
-        RECT masterBox{};
         int contentW = 0;
         int contentH = 0;
     };
@@ -89,7 +88,6 @@ private:
     HBRUSH _cardBgBrush = nullptr;
     HBRUSH _listBgBrush = nullptr;
     HPEN _cardBorderPen = nullptr;
-    HPEN _groupPen = nullptr;   // soft accent frame around the merged taskbar group
     HPEN _accentPen = nullptr;  // strong accent: focus rings and check marks
     HPEN _checkPen = nullptr;   // check-mark stroke (contrast against the accent fill)
     bool _isDark = false;
@@ -120,7 +118,7 @@ private:
     HWND _lblStatus = nullptr, _lblLang = nullptr, _cmbLang = nullptr;
     HWND _lblSecWp = nullptr, _lblCurWp = nullptr, _btnImport = nullptr, _btnPause = nullptr, _btnOpenDir = nullptr;
     HWND _lblLib = nullptr, _listLib = nullptr;
-    HWND _lblSecTaskbar = nullptr, _chkTbEnable = nullptr, _lblTbDesktop = nullptr, _cmbTbDesktop = nullptr;
+    HWND _lblSecTaskbar = nullptr, _chkTbEnable = nullptr, _cmbTbDesktop = nullptr;
     HWND _chkTbDynMax = nullptr, _cmbTbMax = nullptr, _chkTbDynStart = nullptr, _cmbTbStart = nullptr;
     HWND _chkTbHideLine = nullptr, _lblTbIconStyle = nullptr, _cmbTbIconStyle = nullptr;
     HWND _lblSecAudioPerf = nullptr, _chkMute = nullptr, _lblVol = nullptr, _trkVol = nullptr, _lblVolVal = nullptr;

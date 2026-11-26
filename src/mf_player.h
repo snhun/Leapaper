@@ -15,6 +15,8 @@ namespace leapaper {
 static constexpr UINT WM_MF_BIND_SURFACE = WM_APP + 10;
 static constexpr UINT WM_MF_META_READY   = WM_APP + 11;
 static constexpr UINT WM_MF_ENDED        = WM_APP + 12;
+static constexpr UINT WM_MF_LOOP_MARKER  = WM_APP + 13;
+static constexpr UINT WM_MF_SEEKED       = WM_APP + 14;
 static constexpr UINT WM_MF_CROP_READY   = WM_APP + 15;
 static constexpr UINT WM_MF_ERROR        = WM_APP + 16;
 
@@ -34,6 +36,8 @@ public:
     void OnMetadataReady();
     void OnFirstFrameReady();
     void OnPlaybackEnded();
+    void OnLoopMarker();
+    void OnSeekCompleted();
     void OnCropReady(uint32_t generation);
     void OnPlaybackError();
     void BindDirectCompositionSurface(bool forceUpdate = false);
@@ -56,6 +60,8 @@ private:
     bool RebuildPipeline(HWND hostHwnd);
     bool TryRestartPlayback();
     void TearDown();
+    void ArmLoopMarker();
+    void CancelLoopMarker();
     void MaybeStartBorderCropProbe();
     void StartBorderCropProbe(const std::wstring& path, uint32_t generation);
 
@@ -78,6 +84,7 @@ private:
     uint32_t _probedGeneration = 0;
     bool _cropNeedsBind = false;
     uint32_t _endedFallbackLoggedGen = 0;
+    double _loopMarkerTime = 0.0;
     ULONGLONG _lastErrorRecoverTick = 0;
     ULONGLONG _lastRestartAttemptTick = 0;
     uint8_t _consecutiveErrorRecovers = 0;

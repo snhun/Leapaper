@@ -747,6 +747,12 @@ private:
             case WM_MF_ENDED:
                 g_instance->_player.OnPlaybackEnded();
                 return 0;
+            case WM_MF_LOOP_MARKER:
+                g_instance->_player.OnLoopMarker();
+                return 0;
+            case WM_MF_SEEKED:
+                g_instance->_player.OnSeekCompleted();
+                return 0;
             case WM_MF_CROP_READY:
                 g_instance->_player.OnCropReady(static_cast<uint32_t>(wParam));
                 return 0;

@@ -118,6 +118,12 @@ public:
         case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
             if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_BIND_SURFACE, 0, 0);
             break;
+        case MF_MEDIA_ENGINE_EVENT_TIMELINE_MARKER:
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_LOOP_MARKER, 0, 0);
+            break;
+        case MF_MEDIA_ENGINE_EVENT_SEEKED:
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_SEEKED, 0, 0);
+            break;
         case MF_MEDIA_ENGINE_EVENT_ENDED:
             if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ENDED, 0, 0);
             break;
@@ -667,8 +673,7 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, _notify.Get());
     attrs->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, _dxgiManager.Get());
 
-    // Use standard buffered hardware playback (no REAL_TIME_MODE) so DWM/UI stays completely smooth
-    // and native SetLoop(TRUE) pre-rolls frame 0 without flushing the decoder pipeline.
+    // Keep buffered hardware playback; no software rendering or real-time mode.
     ComPtr<IMFMediaEngine> baseEngine;
     hr = factory->CreateInstance(0, attrs.Get(), &baseEngine);
     if (FAILED(hr) || FAILED(baseEngine.As(&_engineEx))) {
@@ -841,6 +846,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _lastVideoH = 0;
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
     _cropNeedsBind = false;
+    CancelLoopMarker();
     const uint32_t gen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(gen);
     // Per-source state starts clean and is only advanced by events of the source about to be set.
@@ -858,8 +864,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
         return false;
     }
 
-    // Keep the loop inside Media Engine. An application seek per cycle would
-    // re-prime the decoder and a pre-EOS seek would also cut off the clip's tail.
+    // Native looping is the fallback for very short clips and missed markers.
     if (!_engineEx->GetLoop()) {
         const HRESULT loopHr = _engineEx->SetLoop(TRUE);
         if (FAILED(loopHr) || LoopTraceEnabled()) {
@@ -934,6 +939,43 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
     else _cropNeedsBind = true;
 }
 
+void MediaFoundationPlayer::CancelLoopMarker() {
+    if (_loopMarkerTime > 0.0 && _engineEx) _engineEx->CancelTimelineMarkerTimer();
+    _loopMarkerTime = 0.0;
+}
+
+void MediaFoundationPlayer::ArmLoopMarker() {
+    if (!_engineEx || _paused.load() || !_hasVideo.load() || !_presentedFrame.load() ||
+        _loopMarkerTime > 0.0 || _engineEx->IsSeeking()) return;
+    const double duration = _engineEx->GetDuration();
+    const double position = _engineEx->GetCurrentTime();
+    // One media-time callback per cycle, with no polling. Keep the skipped tail
+    // small on short clips, and fall back to the native loop for sub-second media.
+    if (!std::isfinite(duration) || duration < 1.0 || !std::isfinite(position)) return;
+    const double marker = duration - std::min(0.100, duration * 0.04);
+    if (marker - position < 0.020) return;
+    if (SUCCEEDED(_engineEx->SetTimelineMarkerTimer(marker))) _loopMarkerTime = marker;
+}
+
+void MediaFoundationPlayer::OnLoopMarker() {
+    if (!_engineEx || _paused.load() || !_hasVideo.load() || _loopMarkerTime <= 0.0 || _engineEx->IsSeeking()) return;
+    const double at = _engineEx->GetCurrentTime();
+    const double duration = _engineEx->GetDuration();
+    // A queued marker from before pause or from an old source must not seek a new clip.
+    if (!std::isfinite(at) || at + 0.035 < _loopMarkerTime || at >= duration) return;
+    _loopMarkerTime = 0.0;
+    if (SUCCEEDED(_engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE)) && LoopTraceEnabled()) {
+        AppendLog(L"Early loop: position=" + std::to_wstring(at) + L" duration=" + std::to_wstring(duration));
+    }
+}
+
+void MediaFoundationPlayer::OnSeekCompleted() {
+    if (!_engineEx) return;
+    // Native fallback and explicit seeks can both invalidate a pending marker.
+    CancelLoopMarker();
+    ArmLoopMarker();
+}
+
 void MediaFoundationPlayer::OnMetadataReady() {
     if (!_engineEx || !_hasVideo.load()) return;
     if (!_engineEx->HasVideo()) {
@@ -955,6 +997,7 @@ void MediaFoundationPlayer::OnFirstFrameReady() {
     // swapchain or geometry actually changed.
     const bool firstPresentation = !_presentedFrame.exchange(true);
     BindDirectCompositionSurface(firstPresentation);
+    ArmLoopMarker();
     MaybeStartBorderCropProbe();
 }
 
@@ -989,6 +1032,7 @@ void MediaFoundationPlayer::OnPlaybackEnded() {
     if (_shuttingDown.load() || !_engineEx || _paused.load() || !_hasVideo.load()) return;
     // A queued ENDED may come from the source we just replaced; only act on a genuinely ended one.
     if (!_engineEx->IsEnded()) return;
+    CancelLoopMarker();
     _engineEx->SetLoop(TRUE);
     _engineEx->SetCurrentTime(0.0);
     _engineEx->Play();
@@ -1093,6 +1137,7 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
     const bool wasPaused = _paused.exchange(paused);
     if (wasPaused == paused && (paused || _engineEx)) return;
     if (paused) {
+        CancelLoopMarker();
         if (_engineEx) _engineEx->Pause();
         return;
     }
@@ -1114,6 +1159,7 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
     // query per resume, and only an ended engine pays for the seek.
     if (_engineEx->IsEnded()) _engineEx->SetCurrentTime(0.0);
     _engineEx->Play();
+    ArmLoopMarker();
     BindDirectCompositionSurface(_cropNeedsBind);
     _cropNeedsBind = false;
     MaybeStartBorderCropProbe();
@@ -1143,6 +1189,7 @@ void MediaFoundationPlayer::Shutdown() {
 
 void MediaFoundationPlayer::TearDown() {
     _shuttingDown.store(true);
+    CancelLoopMarker();
     const uint32_t nextGen = ++_loadGeneration;
     if (_cropState) {
         _cropState->activeGen.store(nextGen);

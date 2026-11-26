@@ -37,34 +37,33 @@ constexpr StrEntry kStrings[] = {
     {"TrayExit", L"退出跃然壁纸", L"Exit Leapaper"},                                  // [shared]
 
     // ---- status line ----
-    {"StatusRunning", L"正在播放视频壁纸", L"Playing video wallpaper"},
-    {"StatusPaused", L"已暂停视频壁纸", L"Video wallpaper paused"},
-    {"StatusLoading", L"正在载入视频壁纸…", L"Loading video wallpaper…"},
+    {"StatusRunning", L"正在播放", L"Playing"},
+    {"StatusPaused", L"已暂停", L"Paused"},
+    {"StatusLoading", L"正在载入…", L"Loading…"},
     {"StatusFailed", L"视频无法播放，请检查文件或解码器", L"Cannot play this video. Check the file or codec."},
-    {"StatusIdle", L"就绪 · 可导入视频壁纸", L"Ready · Import a video wallpaper"},
+    {"StatusIdle", L"未播放", L"Not playing"},
 
     // ---- wallpaper & local library ----
-    {"SecWallpaper", L"壁纸与本地库", L"Wallpaper & Local Library"},
+    {"SecWallpaper", L"视频壁纸", L"Video Wallpaper"},
     // The container list mirrors the file-picker filter; WMV is accepted there and must stay listed.
-    {"NoWallpaper", L"未选择视频壁纸 · 支持 MP4 / MOV / MKV / WebM / WMV", L"No wallpaper selected · MP4 / MOV / MKV / WebM / WMV"},
+    {"NoWallpaper", L"未选择视频 · MP4 / MOV / MKV / WebM / WMV", L"No video selected · MP4 / MOV / MKV / WebM / WMV"},
     {"BtnImport", L"导入视频…", L"Import Video…"},
     {"BtnPause", L"暂停 / 恢复", L"Pause / Resume"},
     {"BtnOpenDir", L"打开目录", L"Open Folder"},
-    {"LibraryLabel", L"本地壁纸库（点选即切换）", L"Local library (click to apply)"},
+    {"LibraryLabel", L"本地壁纸库", L"Local library"},
     {"OpenDialogTitle", L"选择视频壁纸", L"Select Video Wallpaper"},
 
     // ---- taskbar transparency ----
     // Section title, master switch and its effect share one naming family: 任务栏透明 / transparency.
     {"SecTaskbar", L"任务栏透明", L"Taskbar Transparency"},
     {"OptTbEnable", L"启用任务栏透明", L"Enable taskbar transparency"},
-    {"TbEffectLabel", L"桌面效果：", L"Desktop effect:"},
-    {"OptTbHideLine", L"隐藏顶部分割线", L"Hide top border"},
+    {"OptTbHideLine", L"隐藏顶边线", L"Hide top line"},
     {"TbIconStyleLabel", L"图标样式：", L"Icon style:"},
     {"TbIconAuto", L"跟随系统", L"Auto"},
     {"TbIconLight", L"浅色", L"Light"},
     {"TbIconDark", L"深色", L"Dark"},
-    {"OptTbMaxEffect", L"最大化时使用其他效果", L"Use another effect when maximized"},
-    {"OptTbStartEffect", L"开始菜单使用其他效果", L"Use another effect for the Start menu"},
+    {"OptTbMaxEffect", L"最大化时切换", L"Switch when maximized"},
+    {"OptTbStartEffect", L"打开开始菜单时切换", L"Switch for Start menu"},
     // Style names are shared with the tray submenu; keep them short enough for a menu item.
     {"TbStyleNormal", L"系统默认", L"System default"},                                // [shared]
     {"TbStyleClear", L"完全透明", L"Transparent"},                                    // [shared]
@@ -73,17 +72,17 @@ constexpr StrEntry kStrings[] = {
 
     // ---- audio & power saving ----
     {"SecAudioPerf", L"音频与省电", L"Audio & Power Saving"},
-    {"OptMute", L"静音播放", L"Mute playback"},
+    {"OptMute", L"静音", L"Mute"},
     {"VolLabel", L"音量：", L"Volume:"},
-    {"OptFullscreen", L"全屏应用运行时暂停", L"Pause for fullscreen apps"},
-    {"OptMaximized", L"最大化窗口遮挡桌面时暂停", L"Pause behind maximized windows"},
+    {"OptFullscreen", L"全屏时暂停", L"Pause on fullscreen"},
+    {"OptMaximized", L"最大化时暂停", L"Pause when maximized"},
     {"OptBattery", L"电池供电时暂停", L"Pause on battery"},
 
     // ---- video codecs ----
     {"SecCodec", L"视频解码", L"Video Codecs"},
     {"BtnCheckCodec", L"检测解码器", L"Check Codecs"},
     {"BtnInstallCodec", L"安装缺失解码器", L"Install Missing Codecs"},
-    {"CodecHint", L"尚未检测 · 支持 H.264 / HEVC / AV1 / VP9", L"Not checked · Supports H.264 / HEVC / AV1 / VP9"},
+    {"CodecHint", L"待检测：H.264 / HEVC / AV1 / VP9", L"Not checked: H.264 / HEVC / AV1 / VP9"},
     {"CodecAllOk", L"解码器已就绪（H.264 / HEVC / AV1 / VP9）", L"Decoders ready (H.264 / HEVC / AV1 / VP9)"},
     {"CodecMissingPrefix", L"缺少解码扩展：", L"Missing codec extensions: "},
     {"CodecInstalling", L"正在通过 winget 或 Microsoft Store 安装…", L"Installing via winget or Microsoft Store…"},

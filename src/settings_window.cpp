@@ -144,6 +144,15 @@ void FillRectColor(HDC hdc, const RECT& rc, COLORREF color) {
     FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 
+RECT MonitorWorkArea(HWND hwnd) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return mi.rcWork;
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    return work;
+}
+
 bool IsOwnerDrawComboId(int id) {
     return id == ID_CMB_LANG || id == ID_CMB_TB_DESKTOP || id == ID_CMB_TB_MAX ||
            id == ID_CMB_TB_START || id == ID_CMB_TB_ICON_STYLE;
@@ -172,7 +181,6 @@ void SettingsWindow::ReleaseGdiObjects() {
     if (_cardBgBrush)   { DeleteObject(_cardBgBrush);   _cardBgBrush = nullptr; }
     if (_listBgBrush)   { DeleteObject(_listBgBrush);   _listBgBrush = nullptr; }
     if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
-    if (_groupPen)      { DeleteObject(_groupPen);      _groupPen = nullptr; }
     if (_accentPen)     { DeleteObject(_accentPen);     _accentPen = nullptr; }
     if (_checkPen)      { DeleteObject(_checkPen);      _checkPen = nullptr; }
 }
@@ -213,7 +221,6 @@ void SettingsWindow::RebuildThemeBrushes() {
     if (_cardBgBrush)   { DeleteObject(_cardBgBrush);   _cardBgBrush = nullptr; }
     if (_listBgBrush)   { DeleteObject(_listBgBrush);   _listBgBrush = nullptr; }
     if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
-    if (_groupPen)      { DeleteObject(_groupPen);      _groupPen = nullptr; }
     if (_accentPen)     { DeleteObject(_accentPen);     _accentPen = nullptr; }
     if (_checkPen)      { DeleteObject(_checkPen);      _checkPen = nullptr; }
     _bgBrush       = CreateSolidBrush(BgColor());
@@ -222,7 +229,6 @@ void SettingsWindow::RebuildThemeBrushes() {
     _cardBorderPen = CreatePen(PS_SOLID, 1, BorderColor());
     // The frame around the merged taskbar group is a hint, not a focus cue: keep it soft so the
     // stronger accent stays meaningful for keyboard focus and checked boxes.
-    _groupPen      = CreatePen(PS_SOLID, 1, _isDark ? RGB(58, 100, 160) : RGB(176, 203, 235));
     _accentPen     = CreatePen(PS_SOLID, std::max<int>(1, S(1)), AccentColor());
     _checkPen      = CreatePen(PS_SOLID, std::max<int>(1, S(2)), _isDark ? RGB(16, 22, 32) : RGB(255, 255, 255));
 }
@@ -260,7 +266,6 @@ void SettingsWindow::RecreateFonts() {
     setFont(_listLib, newReg);
     setFont(_lblSecTaskbar, newBold);
     setFont(_chkTbEnable, newReg);
-    setFont(_lblTbDesktop, newReg);
     setFont(_cmbTbDesktop, newReg);
     setFont(_chkTbHideLine, newReg);
     setFont(_lblTbIconStyle, newReg);
@@ -331,7 +336,6 @@ void SettingsWindow::CreateControls() {
 
     _lblSecTaskbar = CreateWindowW(L"STATIC",   L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _chkTbEnable   = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_ENABLE, _hInst, nullptr);
-    _lblTbDesktop  = CreateWindowW(L"STATIC",   L"", kRightLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _cmbTbDesktop  = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_DESKTOP, _hInst, nullptr);
     _chkTbHideLine = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_HIDE_LINE, _hInst, nullptr);
     _lblTbIconStyle = CreateWindowW(L"STATIC",  L"", kRightLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
@@ -544,7 +548,6 @@ void SettingsWindow::RebuildLayout() {
 
     // ---- intrinsic widths -------------------------------------------------------------------
     const int wEnable    = chkW("OptTbEnable");
-    const int wEffect    = textW(_fontRegular, Tr("TbEffectLabel", lang)) + S(2);
     const int wHideLine  = chkW("OptTbHideLine");
     const int wIconLbl   = textW(_fontRegular, Tr("TbIconStyleLabel", lang)) + S(2);
     const int wDynMax    = chkW("OptTbMaxEffect");
@@ -578,143 +581,123 @@ void SettingsWindow::RebuildLayout() {
     const int langLblW = textW(_fontSmall, Tr("LangLabel", lang)) + S(4);
     const int topBarW  = std::max<int>(S(160), wStatusTs) + S(12) + langLblW + S(8) + langComboW;
 
-    // ---- row requirements -------------------------------------------------------------------
-    const int gapLbl    = S(8);   // right-aligned label -> its combo
-    const int gapCtrl   = S(16);  // left checkbox -> right-hand control on the same row
-    const int groupPadX = S(12);  // frame inset around the merged taskbar group
-    const int rowMasterW = wEnable + gapCtrl + wEffect + gapLbl + styleCmbW + groupPadX * 2;
-    const int rowIconW   = wHideLine + gapCtrl + wIconLbl + gapLbl + iconCmbW;
-    const int rowDynW    = std::max(wDynMax, wDynStart) + gapCtrl + styleCmbW;
-    const int rowBtnsW   = wImport + gap + wPause + gap + wOpenDir;
-    const int rowVolW    = wMute + S(12) + wVolLbl + S(8) + S(120) + S(8) + wVolVal;
-    const int rowGuardW  = wMaxChk + S(20) + wBatChk;
-    const int rowCodecW  = wCheck + S(12) + wInstall;
-
-    const int cw = std::max({ S(kMinContentW), rowMasterW, rowIconW, rowDynW, rowBtnsW, wLibLbl,
-                              rowVolW, wFull, rowGuardW, rowCodecW, wAutoStart, wNoWp, topBarW });
-
-    // ---- horizontal frame --------------------------------------------------------------------
+    const int gapLbl = S(8);
+    const int gapCtrl = S(12);
+    const int rowBtnsW = wImport + gap + wPause + gap + wOpenDir;
+    const int rowVolW = wMute + S(12) + wVolLbl + S(8) + S(120) + S(8) + wVolVal;
+    const int rowGuardW = wMaxChk + S(20) + wBatChk;
+    const int rowCodecW = wCheck + S(12) + wInstall;
+    const int taskbarW = std::max({wEnable + gapCtrl + styleCmbW,
+        wHideLine + gapCtrl + wIconLbl + gapLbl + iconCmbW,
+        std::max(wDynMax, wDynStart) + gapCtrl + styleCmbW});
+    const int leftMin = std::max({ S(kMinContentW), rowBtnsW, wLibLbl, wNoWp, rowVolW, wFull, rowGuardW });
+    const int rightMin = std::max({ S(300), taskbarW, rowCodecW, wAutoStart });
     const int margin = S(kMargin);
-    const int padX   = S(kCardPadX);
-    const int cardW  = cw + padX * 2;
-    const int x      = margin + padX;
-    const int right  = x + cw;
-    const int fieldYOff = 0;  // 20 px field + 6 px frame = one 26 px row
+    const int pad = S(kCardPadX);
+    const int gutter = S(12);
+    const int sectionGap = S(kCardGap);
+    const int wideWidth = leftMin + rightMin + 4 * pad + 2 * margin + gutter;
+    const RECT work = MonitorWorkArea(_hwnd);
+    const bool wide = work.right - work.left >= wideWidth + S(36);
+    const int singleWidth = std::max({ leftMin, rightMin, topBarW }) + 2 * pad;
+    const int leftWidth = wide ? leftMin + 2 * pad : singleWidth;
+    const int rightWidth = wide ? rightMin + 2 * pad : singleWidth;
+    const int width = leftWidth + (wide ? gutter + rightWidth : 0);
+    const int leftX = margin;
+    const int rightX = wide ? margin + leftWidth + gutter : margin;
+    const int topY = S(kTopInset);
+    const int langCmbX = margin + width - pad - langComboW;
+    const int langLblX = langCmbX - gapLbl - langLblW;
+    place(_lblStatus, leftX + pad, topY + S(1), langLblX - leftX - pad - gapCtrl, S(kTopBarH));
+    place(_lblLang, langLblX, topY + S(1), langLblW, S(kTopBarH));
+    place(_cmbLang, langCmbX, topY, langComboW, S(kComboDropH));
 
-    // ---- top strip: status (left) + language (right) -----------------------------------------
-    const int topY     = S(kTopInset);
-    // The combo's visible field is 26 px (20 px content + its 6 px frame); the 24 px labels sit one
-    // pixel lower so their text shares the field's centre line.
-    const int topTextY = topY + S(1);
-    const int langCmbX = right - langComboW;
-    const int langLblX = langCmbX - S(8) - langLblW;
-    const int statusW  = std::max<int>(S(160), langLblX - x - S(12));
-    place(_lblStatus, x, topTextY, statusW, S(kTopBarH));
-    place(_lblLang,   langLblX, topTextY, langLblW, S(kTopBarH));
-    place(_cmbLang,   langCmbX, topY, langComboW, S(kComboDropH));
-
-    // ---- card 0: wallpaper & local library ---------------------------------------------------
-    int cTop = topY + S(kTopBarH) + S(10);
-    int y = cTop + S(kCardPadTop);
-    place(_lblSecWp, x, y, cw, S(20));
-    y += S(20) + S(2);
-    place(_lblCurWp, x, y, cw, S(20));
-    y += S(20) + S(2);
-    place(_btnImport,  x,                                      y, wImport,  btnH);
-    place(_btnPause,   x + wImport + gap,                      y, wPause,   btnH);
-    place(_btnOpenDir, x + wImport + gap + wPause + gap,        y, wOpenDir, btnH);
-    y += btnH + S(4);
-    place(_lblLib,  x, y, cw, S(20));
-    y += S(20) + S(2);
-    place(_listLib, x, y, cw, S(kListH));
-    y += S(kListH) + S(kCardPadBottom);
-    _plan.cards[0] = { margin, cTop, margin + cardW, y };
-
-    // ---- card 1: taskbar transparency --------------------------------------------------------
-    cTop = y + S(kCardGap);
-    y = cTop + S(kCardPadTop);
-    place(_lblSecTaskbar, x, y, cw, S(20));
-    y += S(20) + S(4);
-
-    // The master switch and the effect it applies share one framed group that spans the card.
-    const int boxTop    = y;
-    const int rowY      = boxTop + S(6);
-    const int innerX    = x + groupPadX;
-    const int innerRight = right - groupPadX;
-    const int effectCmbX = innerRight - styleCmbW;
-    const int effectLblX = effectCmbX - gapLbl - wEffect;
-    place(_chkTbEnable,  innerX,    rowY, wEnable, rowH);
-    place(_lblTbDesktop, effectLblX, rowY, wEffect, rowH);
-    place(_cmbTbDesktop, effectCmbX, rowY + fieldYOff, styleCmbW, S(kComboDropH));
-    const int boxBot = rowY + rowH + S(6);
-    _plan.masterBox = { x, boxTop, right, boxBot };
-    y = boxBot + S(6);
-
-    // Hide the top border line · icon style (label and combo share the right-hand column).
-    place(_chkTbHideLine, x, y, wHideLine, rowH);
-    const int iconCmbX = right - iconCmbW;
-    const int iconLblX = iconCmbX - gapLbl - wIconLbl;
-    place(_lblTbIconStyle, iconLblX, y, wIconLbl, rowH);
-    place(_cmbTbIconStyle, iconCmbX, y + fieldYOff, iconCmbW, S(kComboDropH));
-    y += rowH + S(4);
-
-    // Advanced: own effect while a window is maximized / while the Start menu is open.
-    place(_chkTbDynMax, x, y, wDynMax, rowH);
-    place(_cmbTbMax, right - styleCmbW, y + fieldYOff, styleCmbW, S(kComboDropH));
-    y += rowH + S(4);
-
-    place(_chkTbDynStart, x, y, wDynStart, rowH);
-    place(_cmbTbStart, right - styleCmbW, y + fieldYOff, styleCmbW, S(kComboDropH));
-    y += rowH + S(kCardPadBottom);
-    _plan.cards[1] = { margin, cTop, margin + cardW, y };
-
-    // ---- card 2: audio & power saving --------------------------------------------------------
-    cTop = y + S(kCardGap);
-    y = cTop + S(kCardPadTop);
-    place(_lblSecAudioPerf, x, y, cw, S(20));
-    y += S(20) + S(4);
-
-    place(_chkMute, x, y, wMute, rowH);
-    const int volLblX  = x + wMute + S(12);
-    const int trkX     = volLblX + wVolLbl + S(8);
-    const int volValX  = right - wVolVal;
-    const int trkW     = std::max<int>(S(120), volValX - S(8) - trkX);
-    place(_lblVol,    volLblX, y, wVolLbl, rowH);
-    place(_trkVol,    trkX,    y, trkW,    rowH);
-    place(_lblVolVal, volValX, y, wVolVal, rowH);
-    y += rowH + S(2);
-
-    place(_chkFull, x, y, wFull, rowH);
-    y += rowH + S(2);
-
-    place(_chkMax, x, y, wMaxChk, rowH);
-    place(_chkBat, x + wMaxChk + S(20), y, wBatChk, rowH);
-    y += rowH + S(kCardPadBottom);
-    _plan.cards[2] = { margin, cTop, margin + cardW, y };
-
-    // ---- card 3: video codecs ----------------------------------------------------------------
-    cTop = y + S(kCardGap);
-    y = cTop + S(kCardPadTop);
-    place(_lblSecCodec, x, y, cw, S(20));
-    y += S(20) + S(4);
-    place(_btnCheckCodec,   x,                y, wCheck,   btnH);
-    place(_btnInstallCodec, x + wCheck + S(12), y, wInstall, btnH);
-    y += btnH + S(4);
-    place(_lblCodecStatus, x, y, cw, S(20));
-    y += S(20) + S(kCardPadBottom);
-    _plan.cards[3] = { margin, cTop, margin + cardW, y };
-
-    // ---- card 4: general ---------------------------------------------------------------------
-    cTop = y + S(kCardGap);
-    y = cTop + S(kCardPadTop);
-    place(_lblSecGeneral, x, y, cw, S(20));
-    y += S(20) + S(4);
-    place(_chkAutoStart, x, y, wAutoStart, rowH);
-    y += rowH + S(kCardPadBottom);
-    _plan.cards[4] = { margin, cTop, margin + cardW, y };
-
-    _plan.contentW = cardW + margin * 2;
-    _plan.contentH = y + S(kCardGap);   // bottom margin below the last card
+    auto section = [&](HWND title, int x, int w, int top) {
+        const int headerY = top + S(kCardPadTop);
+        place(title, x + pad, headerY, w - 2 * pad, S(20));
+        return headerY + S(24);
+    };
+    auto wallpaper = [&](int top) {
+        const int x = leftX + pad, cw = leftWidth - 2 * pad;
+        int y = section(_lblSecWp, leftX, leftWidth, top);
+        place(_lblCurWp, x, y, cw, S(20));
+        y += S(24);
+        place(_btnImport, x, y, wImport, btnH);
+        place(_btnPause, x + wImport + gap, y, wPause, btnH);
+        place(_btnOpenDir, x + wImport + wPause + gap * 2, y, wOpenDir, btnH);
+        y += btnH + S(6);
+        place(_lblLib, x, y, cw, S(20));
+        y += S(22);
+        const int listH = S(wide ? 100 : kListH);
+        place(_listLib, x, y, cw, listH);
+        return y + listH + S(kCardPadBottom);
+    };
+    auto taskbar = [&](int top) {
+        const int x = rightX + pad, right = rightX + rightWidth - pad;
+        int y = section(_lblSecTaskbar, rightX, rightWidth, top);
+        place(_chkTbEnable, x, y, wEnable, rowH);
+        place(_cmbTbDesktop, x + wEnable + gapLbl, y, styleCmbW, S(kComboDropH));
+        y += rowH + S(4);
+        const int iconCmbX = right - iconCmbW;
+        place(_chkTbHideLine, x, y, wHideLine, rowH);
+        place(_lblTbIconStyle, iconCmbX - gapLbl - wIconLbl, y, wIconLbl, rowH);
+        place(_cmbTbIconStyle, iconCmbX, y, iconCmbW, S(kComboDropH));
+        y += rowH + S(4);
+        place(_chkTbDynMax, x, y, wDynMax, rowH);
+        place(_cmbTbMax, right - styleCmbW, y, styleCmbW, S(kComboDropH));
+        y += rowH + S(4);
+        place(_chkTbDynStart, x, y, wDynStart, rowH);
+        place(_cmbTbStart, right - styleCmbW, y, styleCmbW, S(kComboDropH));
+        return y + rowH + S(kCardPadBottom);
+    };
+    auto audio = [&](int top) {
+        const int x = leftX + pad, right = leftX + leftWidth - pad;
+        int y = section(_lblSecAudioPerf, leftX, leftWidth, top);
+        const int volLblX = x + wMute + gapCtrl;
+        const int trkX = volLblX + wVolLbl + gapLbl;
+        const int volValX = right - wVolVal;
+        place(_chkMute, x, y, wMute, rowH);
+        place(_lblVol, volLblX, y, wVolLbl, rowH);
+        place(_trkVol, trkX, y, volValX - gapLbl - trkX, rowH);
+        place(_lblVolVal, volValX, y, wVolVal, rowH);
+        y += rowH + S(2);
+        place(_chkFull, x, y, wFull, rowH);
+        y += rowH + S(2);
+        place(_chkMax, x, y, wMaxChk, rowH);
+        place(_chkBat, x + wMaxChk + S(20), y, wBatChk, rowH);
+        return y + rowH + S(kCardPadBottom);
+    };
+    auto codecs = [&](int top) {
+        const int x = rightX + pad;
+        int y = section(_lblSecCodec, rightX, rightWidth, top);
+        place(_btnCheckCodec, x, y, wCheck, btnH);
+        place(_btnInstallCodec, x + wCheck + gapCtrl, y, wInstall, btnH);
+        y += btnH + S(4);
+        place(_lblCodecStatus, x, y, rightWidth - 2 * pad, S(20));
+        return y + S(20) + S(kCardPadBottom);
+    };
+    auto general = [&](int top) {
+        const int y = section(_lblSecGeneral, rightX, rightWidth, top);
+        place(_chkAutoStart, rightX + pad, y, wAutoStart, rowH);
+        return y + rowH + S(kCardPadBottom);
+    };
+    const int bodyTop = topY + S(kTopBarH) + S(10);
+    const int wpBottom = wallpaper(bodyTop);
+    const int tbTop = wide ? bodyTop : wpBottom + sectionGap;
+    const int tbBottom = taskbar(tbTop);
+    const int audioTop = (wide ? wpBottom : tbBottom) + sectionGap;
+    const int audioBottom = audio(audioTop);
+    const int codecTop = (wide ? tbBottom : audioBottom) + sectionGap;
+    const int codecBottom = codecs(codecTop);
+    const int generalTop = codecBottom + sectionGap;
+    const int generalBottom = general(generalTop);
+    _plan.cards[0] = { leftX, bodyTop, leftX + leftWidth, wpBottom };
+    _plan.cards[1] = { rightX, tbTop, rightX + rightWidth, tbBottom };
+    _plan.cards[2] = { leftX, audioTop, leftX + leftWidth, audioBottom };
+    _plan.cards[3] = { rightX, codecTop, rightX + rightWidth, codecBottom };
+    _plan.cards[4] = { rightX, generalTop, rightX + rightWidth, generalBottom };
+    _plan.contentW = width + 2 * margin;
+    _plan.contentH = std::max(audioBottom, generalBottom) + margin;
 
     if (measureDc) ReleaseDC(_hwnd, measureDc);
     _layoutValid = true;
@@ -725,17 +708,8 @@ void SettingsWindow::UpdateScrollMetrics() {
     _contentW = _plan.contentW;
     _contentH = _plan.contentH;
 
-    // Never grow past the working area of the monitor the window currently lives on: at 125 %/150 %
-    // DPI on small screens the card stack is taller than the screen, so the body scrolls instead.
-    RECT work{};
-    if (HMONITOR mon = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST)) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
-    }
-    if (IsRectEmpty(&work)) {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    }
+    // On smaller work areas preserve access to all controls with scrollbars.
+    const RECT work = MonitorWorkArea(_hwnd);
     int workW = work.right - work.left;
     int workH = work.bottom - work.top;
     if (workW <= 0) workW = S(1024);
@@ -982,18 +956,6 @@ void SettingsWindow::PaintCards(HDC hdc) {
         RoundRect(hdc, rr.left, rr.top, rr.right, rr.bottom, rad, rad);
     }
 
-    // Frame around the merged "enable + effect" group so it reads as one setting.
-    const RECT& mb = _plan.masterBox;
-    if (mb.right > mb.left && mb.bottom > mb.top) {
-        RECT g{ mb.left - _scrollX, mb.top - _scrollY, mb.right - _scrollX, mb.bottom - _scrollY };
-        if (g.bottom > client.top && g.top < client.bottom) {
-            SelectObject(hdc, _groupPen);
-            SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            const int grad = S(8);
-            RoundRect(hdc, g.left, g.top, g.right, g.bottom, grad, grad);
-            SelectObject(hdc, _cardBgBrush);
-        }
-    }
     SelectObject(hdc, oldBrush);
     SelectObject(hdc, oldPen);
 }
@@ -1102,7 +1064,6 @@ void SettingsWindow::UpdateTaskbarControlStates() {
 
     if (wasOn != (on != FALSE)) {
         // The labels next to those controls dim with them instead of looking actionable.
-        InvalidateRect(_lblTbDesktop, nullptr, FALSE);
         InvalidateRect(_lblTbIconStyle, nullptr, FALSE);
     }
 }
@@ -1209,7 +1170,6 @@ void SettingsWindow::ApplyLocalization() {
 
     SetWindowTextW(_lblSecTaskbar, Tr("SecTaskbar", lang));
     SetWindowTextW(_chkTbEnable, Tr("OptTbEnable", lang));
-    SetWindowTextW(_lblTbDesktop, Tr("TbEffectLabel", lang));
     SetWindowTextW(_chkTbHideLine, Tr("OptTbHideLine", lang));
     SetWindowTextW(_lblTbIconStyle, Tr("TbIconStyleLabel", lang));
     SetWindowTextW(_chkTbDynMax, Tr("OptTbMaxEffect", lang));
@@ -1453,7 +1413,7 @@ void SettingsWindow::ResetChildHandles() {
     _lblStatus = _lblLang = _cmbLang = nullptr;
     _lblSecWp = _lblCurWp = _btnImport = _btnPause = _btnOpenDir = nullptr;
     _lblLib = _listLib = nullptr;
-    _lblSecTaskbar = _chkTbEnable = _lblTbDesktop = _cmbTbDesktop = nullptr;
+    _lblSecTaskbar = _chkTbEnable = _cmbTbDesktop = nullptr;
     _chkTbDynMax = _cmbTbMax = _chkTbDynStart = _cmbTbStart = nullptr;
     _chkTbHideLine = _lblTbIconStyle = _cmbTbIconStyle = nullptr;
     _lblSecAudioPerf = _chkMute = _lblVol = _trkVol = _lblVolVal = nullptr;
@@ -1614,20 +1574,17 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     RebuildThemeBrushes();
                     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
                 }
-            } else if (_wcsicmp(area, L"WorkArea") == 0 && _layoutValid) {
-                // The taskbar moved or resized: the work area cap for the scroll view changed.
-                UpdateScrollMetrics();
-                ApplyPlacements();
             }
+        }
+        if (wParam == SPI_SETWORKAREA && _layoutValid) {
+            LayoutAllControls();
         }
         return 0;
     }
 
     case WM_DISPLAYCHANGE:
-        if (_layoutValid) {
-            UpdateScrollMetrics();
-            ApplyPlacements();
-        }
+    case WM_EXITSIZEMOVE:
+        if (_layoutValid) LayoutAllControls();
         return 0;
 
     case WM_PAINT: {
@@ -1738,7 +1695,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                                 ctrl == _lblCodecStatus || ctrl == _lblVolVal);
         // A label that describes a disabled control dims with it; otherwise the row reads as if
         // the setting were still active.
-        const bool isDimmed  = (ctrl == _lblTbDesktop || ctrl == _lblTbIconStyle) &&
+        const bool isDimmed  = ctrl == _lblTbIconStyle &&
                                _app && !_app->Settings().taskbarEnabled;
         const bool volDimmed = (ctrl == _lblVol) && _app && _app->Settings().mute;
 
