@@ -57,7 +57,7 @@ jobs:
           $pkgName = "Leapaper-$ver-${{ matrix.rid }}-portable"
           "pkg_name=$pkgName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
 
-          $stage = "artifacts/stage/$pkgName"
+          $stage = "artifacts/stage/Leapaper"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build-${{ matrix.arch }}/Release/Leapaper.exe" "$stage/Leapaper.exe" -Force
           Copy-Item "build-${{ matrix.arch }}/Release/LeapaperTaskbarTAP.dll" "$stage/LeapaperTaskbarTAP.dll" -Force
@@ -67,9 +67,35 @@ jobs:
           Write-Host "Leapaper.exe size: $exeKb KB | LeapaperTaskbarTAP.dll size: $dllKb KB"
 
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
-          $zipPath = Join-Path (Resolve-Path "release-assets") "$pkgName.zip"
-          & 7z a -tzip -mx=9 $zipPath "$stage/Leapaper.exe" "$stage/LeapaperTaskbarTAP.dll" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          $zipPath = Join-Path (Get-Item -LiteralPath 'release-assets').FullName "$pkgName.zip"
+          $packageFiles = @('Leapaper.exe', 'LeapaperTaskbarTAP.dll')
+          $expected = @($packageFiles | ForEach-Object { "Leapaper/$_" })
+          # Zip entry names are explicit and independent of the staging path.
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipStream = [System.IO.File]::Create($zipPath)
+          $archive = $null
+          try {
+            $archive = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+            foreach ($file in $packageFiles) {
+              $source = (Get-Item -LiteralPath (Join-Path $stage $file)).FullName
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, "Leapaper/$file", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+          } finally {
+            if ($archive) { $archive.Dispose() }
+            $zipStream.Dispose()
+          }
+
+          # Fail before publishing if the archive has unexpected entries.
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $files = @($archive.Entries | ForEach-Object { $_.FullName })
+            if ($files.Count -ne $expected.Count -or (Compare-Object $expected $files -CaseSensitive)) {
+              throw "Unexpected ZIP layout: $($files -join ', ')"
+            }
+          } finally {
+            $archive.Dispose()
+          }
 
           $zipKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
@@ -80,9 +106,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pkg.outputs.pkg_name }}
-          path: |
-            artifacts/stage/${{ steps.pkg.outputs.pkg_name }}/Leapaper.exe
-            artifacts/stage/${{ steps.pkg.outputs.pkg_name }}/LeapaperTaskbarTAP.dll
+          path: artifacts/stage
           compression-level: 9
           retention-days: 14
 
