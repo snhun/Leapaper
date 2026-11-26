@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v7";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v8";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -267,25 +267,27 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
     blurNode->AddSource(backdropSource);
 
-    constexpr float baseRgb = 28.0f / 255.0f;
-    const float tintAlpha = isAcrylic ? 0.36f : 0.0f;
-
-    ComPtr<D2DEffectNode> floodNode;
-    floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
-    floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, tintAlpha));
-
-    ComPtr<D2DEffectNode> compositeNode;
-    compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
-    compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
-    ComPtr<WGE::IGraphicsEffectSource> blurSrc;
-    ComPtr<WGE::IGraphicsEffectSource> floodSrc;
-    blurNode.As(&blurSrc);
-    floodNode.As(&floodSrc);
-    compositeNode->AddSource(blurSrc);
-    compositeNode->AddSource(floodSrc);
-
     ComPtr<WGE::IGraphicsEffect> rootEffect;
-    compositeNode.As(&rootEffect);
+    if (!isAcrylic) {
+        // Pure Blur needs no 0%-alpha Flood + Composite passes, saving 2 D2D GPU shader stages per frame.
+        blurNode.As(&rootEffect);
+    } else {
+        constexpr float baseRgb = 28.0f / 255.0f;
+        ComPtr<D2DEffectNode> floodNode;
+        floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
+        floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, 0.36f));
+
+        ComPtr<D2DEffectNode> compositeNode;
+        compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
+        compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
+        ComPtr<WGE::IGraphicsEffectSource> blurSrc;
+        ComPtr<WGE::IGraphicsEffectSource> floodSrc;
+        blurNode.As(&blurSrc);
+        floodNode.As(&floodSrc);
+        compositeNode->AddSource(blurSrc);
+        compositeNode->AddSource(floodSrc);
+        compositeNode.As(&rootEffect);
+    }
 
     ComPtr<WUC::ICompositionEffectFactory> effectFactory;
     if (FAILED(compositor->CreateEffectFactory(rootEffect.Get(), &effectFactory)) || !effectFactory) return nullptr;
@@ -372,12 +374,10 @@ public:
             g_initStarted.store(false);
             StopWatcher();
             CloseSharedState();
+            // Release XAML STA objects on their owning UI threads via kMsgDestroyDispatch
             DestroyUiWindows();
             {
                 std::lock_guard<std::mutex> lock(_mtx);
-                _fills.clear();
-                _strokes.clear();
-                _themeRoots.clear();
                 _handleToKey.clear();
             }
             if (_vts) {
@@ -419,10 +419,14 @@ public:
             std::lock_guard<std::mutex> lock(_mtx);
             auto it = _handleToKey.find(element.Handle);
             if (it != _handleToKey.end()) {
-                _fills.erase(it->second);
-                _strokes.erase(it->second);
-                _themeRoots.erase(it->second);
-                _handleToKey.erase(it);
+                const InstanceHandle targetKey = it->second;
+                _fills.erase(targetKey);
+                _strokes.erase(targetKey);
+                _themeRoots.erase(targetKey);
+                for (auto hit = _handleToKey.begin(); hit != _handleToKey.end(); ) {
+                    if (hit->second == targetKey) hit = _handleToKey.erase(hit);
+                    else ++hit;
+                }
             }
             return S_OK;
         }
@@ -503,7 +507,7 @@ public:
         }
 
         std::vector<InstanceHandle> deadRoots;
-        for (const auto& entry : rootsCopy) {
+        for (auto& entry : rootsCopy) {
             if (!ApplyThemeRootOnUiThread(entry, st)) {
                 deadRoots.push_back(entry.key);
             }
@@ -523,8 +527,12 @@ public:
             }
         }
 
-        if (!fillsCopy.empty() || !deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
+        if (!rootsCopy.empty() || !fillsCopy.empty() || !deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
             std::lock_guard<std::mutex> lock(_mtx);
+            for (const auto& updated : rootsCopy) {
+                auto it = _themeRoots.find(updated.key);
+                if (it != _themeRoots.end()) it->second.lastWantDark = updated.lastWantDark;
+            }
             for (const auto& updated : fillsCopy) {
                 auto it = _fills.find(updated.key);
                 if (it != _fills.end()) it->second = updated;
@@ -592,7 +600,36 @@ private:
         InstanceHandle key = 0;
         ComPtr<WUX::IFrameworkElement2> fe2;
         DWORD uiThreadId = 0;
+        int lastWantDark = -1;
     };
+
+    void CleanupThreadEntriesOnUiThread(DWORD tid) {
+        std::vector<FillEntry> fillsToDrop;
+        std::vector<StrokeEntry> strokesToDrop;
+        std::vector<ThemeRootEntry> rootsToDrop;
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            for (auto it = _fills.begin(); it != _fills.end(); ) {
+                if (it->second.uiThreadId == tid) {
+                    fillsToDrop.push_back(std::move(it->second));
+                    it = _fills.erase(it);
+                } else ++it;
+            }
+            for (auto it = _strokes.begin(); it != _strokes.end(); ) {
+                if (it->second.uiThreadId == tid) {
+                    strokesToDrop.push_back(std::move(it->second));
+                    it = _strokes.erase(it);
+                } else ++it;
+            }
+            for (auto it = _themeRoots.begin(); it != _themeRoots.end(); ) {
+                if (it->second.uiThreadId == tid) {
+                    rootsToDrop.push_back(std::move(it->second));
+                    it = _themeRoots.erase(it);
+                } else ++it;
+            }
+        }
+        for (auto& f : fillsToDrop) ResetFillResources(f);
+    }
 
     static LRESULT CALLBACK UiDispatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (msg == WM_NCCREATE) {
@@ -610,6 +647,7 @@ private:
             return 0;
         }
         if (msg == kMsgDestroyDispatch) {
+            if (site) site->CleanupThreadEntriesOnUiThread(GetCurrentThreadId());
             DestroyWindow(hwnd);
             return 0;
         }
@@ -706,6 +744,9 @@ private:
         leapaper::TapSharedState st{};
         if (ReadSharedState(st)) {
             ApplyThemeRootOnUiThread(entry, st);
+            std::lock_guard<std::mutex> lock(_mtx);
+            auto it = _themeRoots.find(key);
+            if (it != _themeRoots.end()) it->second.lastWantDark = entry.lastWantDark;
         }
     }
 
@@ -828,12 +869,29 @@ private:
                 return false;
             }
         }
-        const auto* shared = reinterpret_cast<const leapaper::TapSharedState*>(_ipcView);
-        const uint32_t gen = shared->generation;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        out = *shared;
-        out.generation = gen;
-        return out.version == leapaper::kTapIpcVersion;
+        const auto* shared = reinterpret_cast<const volatile leapaper::TapSharedState*>(_ipcView);
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint32_t gen1 = shared->generation;
+            if ((gen1 & 1u) != 0 && tries < 3) {
+                SwitchToThread();
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            out.version     = shared->version;
+            out.hostPid     = shared->hostPid;
+            out.sessionId   = shared->sessionId;
+            out.generation  = gen1;
+            out.enabled     = shared->enabled;
+            out.style       = shared->style;
+            out.showBorder  = shared->showBorder;
+            out.restoreAll  = shared->restoreAll;
+            out.hostExiting = shared->hostExiting;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (shared->generation == gen1) {
+                return out.version == leapaper::kTapIpcVersion;
+            }
+        }
+        return false;
     }
 
     static bool EnsureCompositor(FillEntry& entry) {
@@ -882,10 +940,12 @@ private:
         entry.compositor.Reset();
     }
 
-    static bool ApplyThemeRootOnUiThread(const ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
+    static bool ApplyThemeRootOnUiThread(ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
         if (!entry.fe2) return false;
-        const bool wantDark = (st.enabled && !st.restoreAll && !st.hostExiting && st.style != leapaper::TAP_STYLE_NORMAL);
+        const int wantDark = (st.enabled && !st.restoreAll && !st.hostExiting && st.style != leapaper::TAP_STYLE_NORMAL) ? 1 : 0;
+        if (entry.lastWantDark == wantDark) return true;
         HRESULT hr = entry.fe2->put_RequestedTheme(wantDark ? WUX::ElementTheme_Dark : WUX::ElementTheme_Default);
+        if (SUCCEEDED(hr)) entry.lastWantDark = wantDark;
         return !IsDeadObjectHr(hr);
     }
 
@@ -1208,7 +1268,11 @@ static DWORD WINAPI SingleAttemptThreadProc(LPVOID param) {
 
 static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
     wchar_t selfPath[MAX_PATH]{};
-    GetModuleFileNameW(g_hInst, selfPath, MAX_PATH);
+    DWORD selfLen = GetModuleFileNameW(g_hInst, selfPath, MAX_PATH);
+    if (selfLen == 0 || selfLen >= MAX_PATH) {
+        g_initStarted.store(false);
+        return 0;
+    }
 
     HMODULE xamlMod = GetModuleHandleW(L"Windows.UI.Xaml.dll");
     bool loadedXaml = false;
@@ -1239,15 +1303,16 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         ctx->pid = selfPid;
 
         auto* threadArg = new std::shared_ptr<DiagAttemptCtx>(ctx);
+        DWORD waitRes = WAIT_FAILED;
         HANDLE hAttempt = CreateThread(nullptr, 0, SingleAttemptThreadProc, threadArg, 0, nullptr);
         if (hAttempt) {
-            WaitForSingleObject(hAttempt, 3000);
+            waitRes = WaitForSingleObject(hAttempt, 3000);
             CloseHandle(hAttempt);
         } else {
             delete threadArg;
         }
         if (SUCCEEDED(ctx->hr.load()) || g_siteReady.load()) break;
-        Sleep(200);
+        Sleep(waitRes == WAIT_OBJECT_0 ? 50u : 200u);
     }
 
     if (loadedXaml) FreeLibrary(xamlMod);

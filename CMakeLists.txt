@@ -80,6 +80,7 @@ target_link_libraries(Leapaper PRIVATE
     comdlg32
     comctl32
     ole32
+    oleaut32
     uuid
     advapi32
     dwmapi

@@ -7,6 +7,11 @@ namespace leapaper {
 
 static constexpr UINT WM_IMPORT_COPY_DONE = WM_APP + 40;
 
+struct ImportCopyDonePayload {
+    std::filesystem::path src;
+    std::filesystem::path dest;
+};
+
 class IAppController {
 public:
     virtual ~IAppController() = default;

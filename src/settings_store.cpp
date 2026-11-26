@@ -12,27 +12,49 @@ namespace leapaper {
 
 static std::mutex g_logMtx;
 
-static std::string WideToUtf8(const std::wstring& w) {
+static int ParseIntOrDefault(const std::string& s, int fallback, int minVal, int maxVal) {
+    if (s.empty()) return fallback;
+    char* end = nullptr;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0') return fallback;
+    return std::clamp(static_cast<int>(v), minVal, maxVal);
+}
+
+static std::wstring GetCurrentExePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (buf.size() <= 32768) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    return {};
+}
+
+std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), len, nullptr, nullptr);
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string s(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
     return s;
 }
 
-static std::wstring Utf8ToWide(const std::string& s) {
+std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), len);
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), len);
     return w;
 }
 
 const fs::path& GetAppRoot() {
     static const fs::path kRoot = []() {
-        wchar_t buf[1024]{};
-        GetModuleFileNameW(nullptr, buf, 1024);
-        return fs::path(buf).parent_path();
+        return fs::path(GetCurrentExePath()).parent_path();
     }();
     return kRoot;
 }
@@ -122,15 +144,15 @@ AppSettings LoadSettings() {
         }
         else if (k == "autoStart") s.autoStart = (v == "1" || v == "true");
         else if (k == "mute") s.mute = (v == "1" || v == "true");
-        else if (k == "volume") s.volume = std::clamp(std::atoi(v.c_str()), 0, 100);
+        else if (k == "volume") s.volume = ParseIntOrDefault(v, s.volume, 0, 100);
         else if (k == "pauseOnFullscreen") s.pauseOnFullscreen = (v == "1" || v == "true");
         else if (k == "pauseOnMaximized") s.pauseOnMaximized = (v == "1" || v == "true");
         else if (k == "pauseOnBattery") s.pauseOnBattery = (v == "1" || v == "true");
         else if (k == "activeWallpaper") s.activeWallpaper = Utf8ToWide(v);
         else if (k == "taskbarEnabled") s.taskbarEnabled = (v == "1" || v == "true");
-        else if (k == "taskbarDesktopStyle") s.taskbarDesktopStyle = std::clamp(std::atoi(v.c_str()), 0, 4);
-        else if (k == "taskbarMaximizedStyle") s.taskbarMaximizedStyle = std::clamp(std::atoi(v.c_str()), 0, 4);
-        else if (k == "taskbarStartStyle") s.taskbarStartStyle = std::clamp(std::atoi(v.c_str()), 0, 4);
+        else if (k == "taskbarDesktopStyle") s.taskbarDesktopStyle = ParseIntOrDefault(v, s.taskbarDesktopStyle, 0, 4);
+        else if (k == "taskbarMaximizedStyle") s.taskbarMaximizedStyle = ParseIntOrDefault(v, s.taskbarMaximizedStyle, 0, 4);
+        else if (k == "taskbarStartStyle") s.taskbarStartStyle = ParseIntOrDefault(v, s.taskbarStartStyle, 0, 4);
         else if (k == "taskbarDynamicMaximized") s.taskbarDynamicMaximized = (v == "1" || v == "true");
         else if (k == "taskbarDynamicStart") s.taskbarDynamicStart = (v == "1" || v == "true");
         else if (k == "taskbarHideLine") s.taskbarHideLine = (v == "1" || v == "true");
@@ -179,19 +201,25 @@ void SyncAutoStartRegistry(bool enabled) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
         return;
 
-    wchar_t curVal[1024]{};
-    DWORD curBytes = sizeof(curVal);
+    DWORD curBytes = 0;
     DWORD curType = 0;
-    const bool exists = (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType,
-                                          reinterpret_cast<LPBYTE>(curVal), &curBytes) == ERROR_SUCCESS &&
-                         curType == REG_SZ);
+    bool exists = false;
+    std::wstring curVal;
+    if (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType, nullptr, &curBytes) == ERROR_SUCCESS &&
+        curType == REG_SZ && curBytes >= sizeof(wchar_t)) {
+        curVal.resize(curBytes / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType,
+                             reinterpret_cast<LPBYTE>(curVal.data()), &curBytes) == ERROR_SUCCESS) {
+            while (!curVal.empty() && curVal.back() == L'\0') curVal.pop_back();
+            exists = true;
+        }
+    }
 
     if (enabled) {
-        wchar_t exePath[1024]{};
-        DWORD len = GetModuleFileNameW(nullptr, exePath, 1024);
-        if (len > 0 && len < 1024) {
-            std::wstring cmd = std::wstring(L"\"") + exePath + L"\"";
-            if (!exists || _wcsicmp(curVal, cmd.c_str()) != 0) {
+        std::wstring exePath = GetCurrentExePath();
+        if (!exePath.empty()) {
+            std::wstring cmd = L"\"" + exePath + L"\"";
+            if (!exists || _wcsicmp(curVal.c_str(), cmd.c_str()) != 0) {
                 RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                                static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
             }
@@ -205,12 +233,12 @@ void SyncAutoStartRegistry(bool enabled) {
 void AppendLog(const std::wstring& msg) {
     std::lock_guard<std::mutex> lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
-    std::error_code ec;
-    auto mode = std::ios::binary | std::ios::app;
-    if (fs::exists(logPath, ec) && fs::file_size(logPath, ec) > 262144) {
-        mode = std::ios::binary | std::ios::trunc;
+    std::error_code ecExists, ecSize;
+    if (fs::exists(logPath, ecExists) && !ecExists && fs::file_size(logPath, ecSize) > 262144 && !ecSize) {
+        auto oldLog = GetLogsDir() / L"leapaper.log.old";
+        MoveFileExW(logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
-    std::ofstream out(logPath, mode);
+    std::ofstream out(logPath, std::ios::binary | std::ios::app);
     if (!out.is_open()) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);

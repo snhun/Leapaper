@@ -19,13 +19,15 @@ public:
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     int S(int px) const { return MulDiv(px, _dpi, 96); }
     int MeasureTextWidth(HFONT font, const wchar_t* text) const;
-    void LayoutDynamicControls();
+    void RecreateFonts();
+    void LayoutAllControls();
     void CreateControls();
     void ReleaseGdiObjects();
     void ApplyLocalization();
+    void UpdateCodecStatusLabel();
     void UpdateTaskbarControlStates();
     void PaintCards(HDC hdc);
     void RefreshLibrary();
@@ -48,13 +50,7 @@ private:
     bool _syncing = false;
 
     RECT _cardRects[5]{};
-    int _topBarY = 0;
-    int _wpBtnY = 0;
-    int _tbRow1Y = 0;
-    int _tbRow2Y = 0;
-    int _audioRowY = 0;
-    int _codecBtnY = 0;
-
+    std::wstring _appliedLang;
     std::vector<std::filesystem::path> _libraryFiles;
     CodecCheckResult _lastCodecResult;
 

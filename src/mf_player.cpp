@@ -88,6 +88,7 @@ public:
             break;
         case MF_MEDIA_ENGINE_EVENT_ERROR:
             AppendLog(L"Media Foundation playback error code: " + std::to_wstring(param1));
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ERROR, param1, 0);
             break;
         default:
             break;
@@ -115,11 +116,8 @@ static std::string BuildCropCacheKey(const std::wstring& path) {
     fs::path p(path);
     auto sz = fs::file_size(p, ec);
     if (ec) return {};
-    std::wstring fn = p.filename().wstring();
-    int len = WideCharToMultiByte(CP_UTF8, 0, fn.c_str(), static_cast<int>(fn.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string utf8(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, fn.c_str(), static_cast<int>(fn.size()), utf8.data(), len, nullptr, nullptr);
+    std::string utf8 = WideToUtf8(p.filename().wstring());
+    if (utf8.empty()) return {};
     return utf8 + "|" + std::to_string(sz);
 }
 
@@ -132,7 +130,7 @@ static void EnsureCropCacheLoadedLocked() {
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        auto eq = line.find('=');
+        auto eq = line.rfind('=');
         if (eq == std::string::npos) continue;
         std::string key = line.substr(0, eq);
         float l = 0.0f, t = 0.0f, r = 1.0f, b = 1.0f;
@@ -269,11 +267,17 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
             reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
 
             ComPtr<IMFMediaType> outType;
+            bool rgb32Ready = false;
             if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
                 outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                 outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get());
+                rgb32Ready = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
             }
+            if (!rgb32Ready) {
+                reader.Reset();
+            }
+        }
+        if (reader) {
 
             LONGLONG dur100ns = 0;
             PROPVARIANT durVar{};
@@ -316,8 +320,11 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 if (!sample) continue;
 
                 ComPtr<IMFMediaType> curType;
+                GUID subtype{};
                 UINT32 w = 0, h = 0;
                 if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
+                    FAILED(curType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+                    (subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
                     FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
                     continue;
                 }
@@ -327,13 +334,15 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 
                 UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
                 bool measured = false;
+                const size_t minRowBytes = static_cast<size_t>(w) * 4u;
 
                 ComPtr<IMF2DBuffer> buf2d;
                 if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
                     BYTE* scan0 = nullptr;
                     LONG pitch = 0;
                     if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
-                        if (scan0 && pitch != 0) {
+                        const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
+                        if (scan0 && absPitch >= minRowBytes) {
                             MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, fL, fT, fR, fB);
                             measured = true;
                         }
@@ -344,9 +353,11 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                     BYTE* data = nullptr;
                     DWORD maxLen = 0, curLen = 0;
                     if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
-                        if (data && curLen >= w * h * 4u) {
-                            LONG stride = static_cast<LONG>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, w * 4u));
-                            if (stride == 0) stride = static_cast<LONG>(w * 4u);
+                        LONG stride = static_cast<LONG>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(minRowBytes)));
+                        if (stride == 0) stride = static_cast<LONG>(minRowBytes);
+                        const size_t absStride = static_cast<size_t>(stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride));
+                        if (data && absStride >= minRowBytes &&
+                            static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
                             const BYTE* topRow = (stride > 0)
                                 ? data
                                 : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
@@ -423,7 +434,7 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     _volume = std::clamp(volume, 0, 100);
 
     UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
 
     HMONITOR primaryMon = MonitorFromWindow(_hostHwnd, MONITOR_DEFAULTTOPRIMARY);
     ComPtr<IDXGIAdapter1> adapter = FindAdapterForMonitor(primaryMon);
@@ -565,16 +576,30 @@ bool MediaFoundationPlayer::RecoverIfDeviceLost() {
     bool savedPaused = _paused.load();
 
     Shutdown();
-    if (Initialize(host, savedMuted, savedVol) && !savedPath.empty()) {
-        LoadFile(savedPath, savedPaused);
-        return true;
+    if (!Initialize(host, savedMuted, savedVol)) {
+        return false;
     }
-    return false;
+    if (!savedPath.empty()) {
+        LoadFile(savedPath, savedPaused);
+    }
+    return true;
+}
+
+void MediaFoundationPlayer::OnPlaybackError() {
+    if (_shuttingDown.load() || !_d3dDevice) return;
+    if (_d3dDevice->GetDeviceRemovedReason() == S_OK) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - _lastErrorRecoverTick < 5000u) {
+        if (++_consecutiveErrorRecovers > 2u) return;
+    } else {
+        _consecutiveErrorRecovers = 1u;
+    }
+    _lastErrorRecoverTick = now;
+    RecoverIfDeviceLost();
 }
 
 bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused) {
     if (!_engineEx || path.empty()) return false;
-    _currentPath = path;
     _lastBoundHandle = nullptr;
     _lastWidth = 0;
     _lastHeight = 0;
@@ -595,10 +620,13 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     HRESULT hr = _engineEx->SetSource(bstr);
     SysFreeString(bstr);
     if (FAILED(hr)) {
+        _hasVideo.store(false);
         AppendLog(L"IMFMediaEngine::SetSource failed for: " + path);
         return false;
     }
 
+    _currentPath = path;
+    _consecutiveErrorRecovers = 0;
     _hasVideo.store(true);
     _paused.store(startPaused);
     _engineEx->SetLoop(TRUE);
@@ -767,6 +795,7 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
         _engineEx->Pause();
     } else if (_hasVideo.load()) {
         if (RecoverIfDeviceLost()) return;
+        if (!_engineEx) return;
         _engineEx->Play();
         BindDirectCompositionSurface(true);
         ArmPreEosLoopMarker();

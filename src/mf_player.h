@@ -17,6 +17,7 @@ static constexpr UINT WM_MF_ENDED        = WM_APP + 12;
 static constexpr UINT WM_MF_LOOP_SEEK    = WM_APP + 13;
 static constexpr UINT WM_MF_SEEKED       = WM_APP + 14;
 static constexpr UINT WM_MF_CROP_READY   = WM_APP + 15;
+static constexpr UINT WM_MF_ERROR        = WM_APP + 16;
 
 class DCompEngineNotify;
 struct SharedCropResult;
@@ -36,6 +37,7 @@ public:
     void OnLoopMarker();
     void OnSeekCompleted();
     void OnCropReady(uint32_t generation);
+    void OnPlaybackError();
     void BindDirectCompositionSurface(bool forceUpdate = false);
     void CommitSurface();
     void SetPaused(bool paused);
@@ -65,6 +67,8 @@ private:
     DWORD _lastVideoH = 0;
     std::atomic<uint32_t> _loadGeneration{ 0 };
     uint32_t _probedGeneration = 0;
+    ULONGLONG _lastErrorRecoverTick = 0;
+    uint8_t _consecutiveErrorRecovers = 0;
     std::atomic<bool> _shuttingDown{ false };
     MFVideoNormalizedRect _contentCrop{ 0.0f, 0.0f, 1.0f, 1.0f };
     std::shared_ptr<SharedCropResult> _cropState;

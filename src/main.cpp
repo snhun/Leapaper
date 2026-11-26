@@ -51,7 +51,11 @@ static void DisableBackgroundPowerThrottling() {
     pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     pts.StateMask = 0;
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts))) {
+        // Fallback for Windows 10 and Windows 11 21H2 where IGNORE_TIMER_RESOLUTION is unsupported
+        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+    }
 }
 
 static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
@@ -261,7 +265,7 @@ private:
         if (needHooks) {
             if (!_fgHook) _fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
             if (!_minHook) _minHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
-            if (!_locHook) _locHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, LocationHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+            if (!_locHook) _locHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, LocationHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
         } else {
             if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
             if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
@@ -390,8 +394,9 @@ private:
             }
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             const bool needWindowPoll = (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
-            if (_autoPaused && !_manualPaused && !_sessionLocked && needWindowPoll) {
-                SetTimer(_trayHwnd, TIMER_RESUME_POLL, 2500, nullptr);
+            // Zero periodic wakeups when paused on battery (WM_POWERBROADCAST resumes immediately on AC)
+            if (_autoPaused && !_pausedByBattery && !_manualPaused && !_sessionLocked && needWindowPoll) {
+                SetTimer(_trayHwnd, TIMER_RESUME_POLL, 3000, nullptr);
             } else {
                 KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             }
@@ -410,17 +415,21 @@ private:
         }
     }
 
-    void EvaluateAutoPause() {
+    void EvaluateAutoPause(bool applyImmediately = true) {
         if (_sessionLocked) return;
         HWND settingsHwnd = _settingsWnd ? _settingsWnd->Handle() : nullptr;
-        bool shouldPause =
-            (_settings.pauseOnBattery && IsOnBatteryPower()) ||
+        const bool byBattery = (_settings.pauseOnBattery && IsOnBatteryPower());
+        const bool shouldPause = byBattery ||
             (_settings.pauseOnFullscreen && IsFullscreenAppRunning(_hostHwnd, settingsHwnd)) ||
             (_settings.pauseOnMaximized && IsMaximizedWindowCoveringDesktop(_hostHwnd, settingsHwnd));
-        if (shouldPause != _autoPaused) {
+        const bool batteryChanged = (byBattery != _pausedByBattery);
+        _pausedByBattery = byBattery;
+        if (shouldPause != _autoPaused || (shouldPause && batteryChanged)) {
             _autoPaused = shouldPause;
-            ApplyPauseState(false);
-            if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+            if (applyImmediately) {
+                ApplyPauseState(false);
+                if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+            }
         }
     }
 
@@ -472,12 +481,14 @@ private:
     }
 
     static void CALLBACK LocationHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
-        if (g_instance && idObject == OBJID_WINDOW && idChild == CHILDID_SELF && hwnd) {
-            if (!g_instance->_settings.pauseOnFullscreen && !g_instance->_settings.pauseOnMaximized) return;
-            HWND fg = GetForegroundWindow();
-            if (fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) {
-                g_instance->ScheduleDebouncedEval();
-            }
+        if (!g_instance || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+        if (g_instance->_evalPending || g_instance->_sessionLocked) return;
+        if (!g_instance->_settings.pauseOnFullscreen && !g_instance->_settings.pauseOnMaximized) return;
+        HWND fg = GetForegroundWindow();
+        if (fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) {
+            g_instance->ScheduleDebouncedEval();
+        } else if (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE) {
+            g_instance->ScheduleDebouncedEval();
         }
     }
 
@@ -508,6 +519,9 @@ private:
                 return 0;
             case WM_MF_CROP_READY:
                 g_instance->_player.OnCropReady(static_cast<uint32_t>(wParam));
+                return 0;
+            case WM_MF_ERROR:
+                g_instance->_player.OnPlaybackError();
                 return 0;
             case WM_SIZE:
                 if (IsWindowVisible(hwnd)) {
@@ -555,12 +569,15 @@ private:
             g_instance->SyncTaskbarKeepAliveTimer();
             return 0;
         case WM_IMPORT_COPY_DONE: {
-            std::unique_ptr<fs::path> copiedPath(reinterpret_cast<fs::path*>(lParam));
+            std::unique_ptr<ImportCopyDonePayload> payload(reinterpret_cast<ImportCopyDonePayload*>(lParam));
             std::error_code ec;
-            if (copiedPath && fs::exists(*copiedPath, ec) && !ec) {
-                const std::wstring cur = g_instance->_settings.activeWallpaper;
-                if (!cur.empty() && _wcsicmp(fs::path(cur).filename().c_str(), copiedPath->filename().c_str()) == 0) {
-                    g_instance->_settings.activeWallpaper = ToPortablePath(*copiedPath);
+            if (payload && fs::exists(payload->dest, ec) && !ec) {
+                const fs::path curResolved = ResolvePortablePath(g_instance->_settings.activeWallpaper);
+                std::error_code eqEc;
+                if (!curResolved.empty() &&
+                    (fs::equivalent(curResolved, payload->src, eqEc) ||
+                     (!eqEc && _wcsicmp(curResolved.c_str(), payload->src.c_str()) == 0))) {
+                    g_instance->_settings.activeWallpaper = ToPortablePath(payload->dest);
                     SaveSettings(g_instance->_settings);
                 }
                 if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
@@ -661,13 +678,16 @@ private:
                 g_instance->ApplyPauseState(true);
             } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT) {
                 g_instance->_sessionLocked = false;
-                g_instance->EvaluateAutoPause();
+                g_instance->EvaluateAutoPause(false);
                 if (g_instance->HasActiveWallpaper()) {
                     g_instance->AttachWallpaperWithRetry(true);
                 }
                 g_instance->_taskbar.OnSessionLockChanged(false);
                 g_instance->SyncTaskbarKeepAliveTimer();
                 g_instance->ApplyPauseState(false);
+                if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
+                    g_instance->_settingsWnd->SyncStatusOnly();
+                }
             }
             return 0;
         case WM_COMMAND:
@@ -720,6 +740,7 @@ private:
     bool _pendingRecreateDComp = false;
     bool _manualPaused = false;
     bool _autoPaused = false;
+    bool _pausedByBattery = false;
     bool _sessionLocked = false;
     bool _evalPending = false;
     bool _trayIconAdded = false;

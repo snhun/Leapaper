@@ -80,7 +80,65 @@ int SettingsWindow::MeasureTextWidth(HFONT font, const wchar_t* text) const {
     return sz.cx;
 }
 
-void SettingsWindow::LayoutDynamicControls() {
+void SettingsWindow::RecreateFonts() {
+    HFONT newReg   = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    HFONT newBold  = CreateFontW(-S(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    HFONT newSmall = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+
+    auto setFont = [](HWND h, HFONT f) { if (h) SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE); };
+    setFont(_lblStatus, newSmall);
+    setFont(_lblLang, newSmall);
+    setFont(_cmbLang, newSmall);
+    setFont(_lblSecWp, newBold);
+    setFont(_lblCurWp, newSmall);
+    setFont(_btnImport, newBold);
+    setFont(_btnPause, newReg);
+    setFont(_btnOpenDir, newReg);
+    setFont(_lblLib, newSmall);
+    setFont(_listLib, newReg);
+    setFont(_lblSecTaskbar, newBold);
+    setFont(_chkTbEnable, newReg);
+    setFont(_chkTbHideLine, newReg);
+    setFont(_lblTbDesktop, newReg);
+    setFont(_cmbTbDesktop, newReg);
+    setFont(_chkTbDynMax, newReg);
+    setFont(_cmbTbMax, newReg);
+    setFont(_chkTbDynStart, newReg);
+    setFont(_cmbTbStart, newReg);
+    setFont(_lblSecAudioPerf, newBold);
+    setFont(_chkMute, newReg);
+    setFont(_lblVol, newReg);
+    setFont(_lblVolVal, newReg);
+    setFont(_chkFull, newReg);
+    setFont(_chkMax, newReg);
+    setFont(_chkBat, newReg);
+    setFont(_lblSecCodec, newBold);
+    setFont(_btnCheckCodec, newReg);
+    setFont(_btnInstallCodec, newBold);
+    setFont(_lblCodecStatus, newSmall);
+    setFont(_lblSecGeneral, newBold);
+    setFont(_chkAutoStart, newReg);
+
+    if (_cmbLang) {
+        SendMessageW(_cmbLang, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
+        SendMessageW(_cmbLang, CB_SETITEMHEIGHT, 0, S(22));
+    }
+    for (HWND c : { _cmbTbDesktop, _cmbTbMax, _cmbTbStart }) {
+        if (c) {
+            SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
+            SendMessageW(c, CB_SETITEMHEIGHT, 0, S(24));
+        }
+    }
+
+    if (_fontRegular) DeleteObject(_fontRegular);
+    if (_fontBold)    DeleteObject(_fontBold);
+    if (_fontSmall)   DeleteObject(_fontSmall);
+    _fontRegular = newReg;
+    _fontBold    = newBold;
+    _fontSmall   = newSmall;
+}
+
+void SettingsWindow::LayoutAllControls() {
     if (!_hwnd || !_cmbTbDesktop || !_cmbTbMax || !_cmbTbStart) return;
     const auto& lang = _app->Settings().language;
 
@@ -93,10 +151,11 @@ void SettingsWindow::LayoutDynamicControls() {
     const int gap       = S(6);
     const int btnPad    = S(28);
     const int btnGap    = S(8);
-    const int chkBoxW   = S(20);            // Win32 checkbox glyph + check-to-text spacing
-    const int rightCmbX = x + cw - comboW;  // Flush right inside card
+    const int chkBoxW   = S(20);
+    const int rightCmbX = x + cw - comboW;
 
-    // Top bar: status label + language label + language combobox
+    // Top bar
+    int y = S(10);
     const int langComboW = S(96);
     const int langGap    = S(4);
     const int langLblW   = MeasureTextWidth(_fontSmall, Tr("LangLabel", lang)) + S(4);
@@ -104,57 +163,104 @@ void SettingsWindow::LayoutDynamicControls() {
     const int langLblX   = langComboX - langGap - langLblW;
     const int statusX    = margin + S(2);
     const int statusW    = std::max(S(120), langLblX - statusX - S(8));
-    MoveWindow(_lblStatus, statusX, _topBarY + S(4), statusW, S(18), TRUE);
-    MoveWindow(_lblLang,   langLblX, _topBarY + S(4), langLblW, S(18), TRUE);
-    MoveWindow(_cmbLang,   langComboX, _topBarY, langComboW, S(120), TRUE);
+    MoveWindow(_lblStatus, statusX,    y + S(4), statusW,    S(18),  TRUE);
+    MoveWindow(_lblLang,   langLblX,   y + S(4), langLblW,   S(18),  TRUE);
+    MoveWindow(_cmbLang,   langComboX, y,        langComboW, S(120), TRUE);
 
-    // Card 0 buttons: measure each button text with its exact font so EN/ZH never clips
+    // Card 0: Wallpaper & Local Library
+    int c0Top = S(42);
+    y = c0Top + S(12);
+    MoveWindow(_lblSecWp, x, y, cw, S(20), TRUE);
+    y += S(24);
+    MoveWindow(_lblCurWp, x, y, cw, S(18), TRUE);
+    y += S(22);
     const int wImport  = std::max(S(156), MeasureTextWidth(_fontBold,    Tr("BtnImport",  lang)) + btnPad);
     const int wPause   = std::max(S(104), MeasureTextWidth(_fontRegular, Tr("BtnPause",   lang)) + btnPad);
     const int wOpenDir = std::max(S(96),  MeasureTextWidth(_fontRegular, Tr("BtnOpenDir", lang)) + btnPad);
-    MoveWindow(_btnImport,  x,                              _wpBtnY, wImport,  S(28), TRUE);
-    MoveWindow(_btnPause,   x + wImport + btnGap,           _wpBtnY, wPause,   S(28), TRUE);
-    MoveWindow(_btnOpenDir, x + wImport + wPause + btnGap * 2, _wpBtnY, wOpenDir, S(28), TRUE);
+    MoveWindow(_btnImport,  x,                                 y, wImport,  S(28), TRUE);
+    MoveWindow(_btnPause,   x + wImport + btnGap,              y, wPause,   S(28), TRUE);
+    MoveWindow(_btnOpenDir, x + wImport + wPause + btnGap * 2, y, wOpenDir, S(28), TRUE);
+    y += S(34);
+    MoveWindow(_lblLib, x, y, cw, S(18), TRUE);
+    y += S(20);
+    MoveWindow(_listLib, x, y, cw, S(74), TRUE);
+    int c0Bot = y + S(84);
+    _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
 
-    // Card 1 Row 1 Left: [✓] Enable transparency + [✓] Hide border line
+    // Card 1: Taskbar Transparency
+    int c1Top = c0Bot + S(10);
+    y = c1Top + S(12);
+    MoveWindow(_lblSecTaskbar, x, y, cw, S(20), TRUE);
+    y += S(26);
     const int wEnable   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbEnable",   lang)) + S(6);
     const int wHideLine = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbHideLine", lang)) + S(6);
-    MoveWindow(_chkTbEnable,   x,                   _tbRow1Y + S(2), wEnable,   S(22), TRUE);
-    MoveWindow(_chkTbHideLine, x + wEnable + S(12), _tbRow1Y + S(2), wHideLine, S(22), TRUE);
-
-    // Card 1 Row 1 Right: [✓] Maximized + combobox
-    const int wMax = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel", lang)) + S(4);
-    MoveWindow(_chkTbDynMax, rightCmbX - gap - wMax, _tbRow1Y + S(2), wMax,   S(22),  TRUE);
-    MoveWindow(_cmbTbMax,    rightCmbX,              _tbRow1Y,        comboW, S(160), TRUE);
-
-    // Card 1 Row 2 Left: Desktop + combobox
-    const int wDesk = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(4);
-    MoveWindow(_lblTbDesktop, x,               _tbRow2Y + S(4), wDesk,  S(20),  TRUE);
-    MoveWindow(_cmbTbDesktop, x + wDesk + gap, _tbRow2Y,        comboW, S(160), TRUE);
-
-    // Card 1 Row 2 Right: [✓] Start menu + combobox
+    const int wMax      = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel",    lang)) + S(4);
+    MoveWindow(_chkTbEnable,   x,                   y + S(2), wEnable,   S(22),  TRUE);
+    MoveWindow(_chkTbHideLine, x + wEnable + S(12), y + S(2), wHideLine, S(22),  TRUE);
+    MoveWindow(_chkTbDynMax,   rightCmbX - gap - wMax, y + S(2), wMax,   S(22),  TRUE);
+    MoveWindow(_cmbTbMax,      rightCmbX,           y,        comboW,    S(160), TRUE);
+    y += S(32);
+    const int wDesk  = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(4);
     const int wStart = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(4);
-    MoveWindow(_chkTbDynStart, rightCmbX - gap - wStart, _tbRow2Y + S(2), wStart, S(22),  TRUE);
-    MoveWindow(_cmbTbStart,    rightCmbX,                _tbRow2Y,        comboW, S(160), TRUE);
+    MoveWindow(_lblTbDesktop,  x,                      y + S(4), wDesk,  S(20),  TRUE);
+    MoveWindow(_cmbTbDesktop,  x + wDesk + gap,        y,        comboW, S(160), TRUE);
+    MoveWindow(_chkTbDynStart, rightCmbX - gap - wStart, y + S(2), wStart, S(22), TRUE);
+    MoveWindow(_cmbTbStart,    rightCmbX,              y,        comboW, S(160), TRUE);
+    int c1Bot = y + S(36);
+    _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
 
-    // Card 2 Audio row: [✓] Mute + Volume: + adaptive trackbar + percentage
-    const int wMute    = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptMute",  lang)) + S(10);
-    const int wVolLbl  = MeasureTextWidth(_fontRegular, Tr("VolLabel", lang)) + S(6);
-    const int wVolVal  = S(44);
-    const int volLblX  = x + wMute + S(12);
-    const int trkX     = volLblX + wVolLbl + S(4);
-    const int volValX  = x + cw - wVolVal;
-    const int trkW     = std::max(S(120), volValX - trkX - S(6));
-    MoveWindow(_chkMute,   x,       _audioRowY + S(2), wMute,   S(22), TRUE);
-    MoveWindow(_lblVol,    volLblX, _audioRowY + S(4), wVolLbl, S(20), TRUE);
-    MoveWindow(_trkVol,    trkX,    _audioRowY,        trkW,    S(26), TRUE);
-    MoveWindow(_lblVolVal, volValX, _audioRowY + S(4), wVolVal, S(20), TRUE);
+    // Card 2: Audio & Power Guard
+    int c2Top = c1Bot + S(10);
+    y = c2Top + S(12);
+    MoveWindow(_lblSecAudioPerf, x, y, cw, S(20), TRUE);
+    y += S(24);
+    const int wMute   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptMute",  lang)) + S(10);
+    const int wVolLbl = MeasureTextWidth(_fontRegular, Tr("VolLabel", lang)) + S(6);
+    const int wVolVal = S(44);
+    const int volLblX = x + wMute + S(12);
+    const int trkX    = volLblX + wVolLbl + S(4);
+    const int volValX = x + cw - wVolVal;
+    const int trkW    = std::max(S(120), volValX - trkX - S(6));
+    MoveWindow(_chkMute,   x,       y + S(2), wMute,   S(22), TRUE);
+    MoveWindow(_lblVol,    volLblX, y + S(4), wVolLbl, S(20), TRUE);
+    MoveWindow(_trkVol,    trkX,    y,        trkW,    S(26), TRUE);
+    MoveWindow(_lblVolVal, volValX, y + S(4), wVolVal, S(20), TRUE);
+    y += S(28);
+    MoveWindow(_chkFull, x, y, cw, S(22), TRUE);
+    y += S(24);
+    MoveWindow(_chkMax, x,          y, S(280), S(22), TRUE);
+    MoveWindow(_chkBat, x + S(288), y, S(280), S(22), TRUE);
+    int c2Bot = y + S(32);
+    _cardRects[2] = { margin, c2Top, margin + cardW, c2Bot };
 
-    // Card 3 Codec buttons: dynamic width for both EN and ZH
+    // Card 3: Video Codecs
+    int c3Top = c2Bot + S(10);
+    y = c3Top + S(12);
+    MoveWindow(_lblSecCodec, x, y, cw, S(20), TRUE);
+    y += S(24);
     const int wCheck   = std::max(S(148), MeasureTextWidth(_fontRegular, Tr("BtnCheckCodec",   lang)) + btnPad);
     const int wInstall = std::max(S(156), MeasureTextWidth(_fontBold,    Tr("BtnInstallCodec", lang)) + btnPad);
-    MoveWindow(_btnCheckCodec,   x,                  _codecBtnY, wCheck,   S(28), TRUE);
-    MoveWindow(_btnInstallCodec, x + wCheck + S(10), _codecBtnY, wInstall, S(28), TRUE);
+    MoveWindow(_btnCheckCodec,   x,                  y, wCheck,   S(28), TRUE);
+    MoveWindow(_btnInstallCodec, x + wCheck + S(10), y, wInstall, S(28), TRUE);
+    y += S(32);
+    MoveWindow(_lblCodecStatus, x, y, cw, S(20), TRUE);
+    int c3Bot = y + S(28);
+    _cardRects[3] = { margin, c3Top, margin + cardW, c3Bot };
+
+    // Card 4: General (AutoStart)
+    int c4Top = c3Bot + S(10);
+    y = c4Top + S(12);
+    MoveWindow(_lblSecGeneral, x, y, cw, S(20), TRUE);
+    y += S(24);
+    MoveWindow(_chkAutoStart, x, y, cw, S(22), TRUE);
+    int c4Bot = y + S(32);
+    _cardRects[4] = { margin, c4Top, margin + cardW, c4Bot };
+
+    // Fit window size cleanly to cards
+    DWORD winStyle = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE));
+    RECT fitRc{ 0, 0, S(616), c4Bot + S(10) };
+    AdjustWindowRectExForDpi(&fitRc, winStyle, FALSE, 0, _dpi);
+    SetWindowPos(_hwnd, nullptr, 0, 0, fitRc.right - fitRc.left, fitRc.bottom - fitRc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     InvalidateRect(_hwnd, nullptr, TRUE);
 }
@@ -217,178 +323,52 @@ void SettingsWindow::ShowOrActivate() {
 void SettingsWindow::CreateControls() {
     _dpi = GetDpiForWindow(_hwnd);
     if (_dpi < 96) _dpi = 96;
+    _appliedLang.clear();
 
-    _fontRegular = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    _fontBold    = CreateFontW(-S(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    _fontSmall   = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-
-    auto setFont = [](HWND h, HFONT f) { SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE); };
     constexpr DWORD kComboStyle = WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS;
 
-    const int margin = S(10);
-    const int cardW  = S(596);
-    const int padX   = S(14);
-    const int x      = margin + padX;
-    const int cw     = cardW - padX * 2; // 568
+    _lblStatus = CreateWindowW(L"STATIC",   L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _lblLang   = CreateWindowW(L"STATIC",   L"", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _cmbLang   = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_LANG, _hInst, nullptr);
 
-    // Compact top status & language bar
-    int y = S(10);
-    _topBarY = y;
-    const int langComboW = S(92);
-    const int langGap    = S(4);
-    const int langLblW   = S(42);
-    const int langComboX = margin + cardW - langComboW;
-    const int langLblX   = langComboX - langGap - langLblW;
-    const int statusW    = langLblX - (margin + S(2)) - S(8);
+    _lblSecWp   = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _lblCurWp   = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _btnImport  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_IMPORT, _hInst, nullptr);
+    _btnPause   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_PAUSE, _hInst, nullptr);
+    _btnOpenDir = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_OPENDIR, _hInst, nullptr);
+    _lblLib     = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _listLib    = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 0, 0, 10, 10, _hwnd, (HMENU)ID_LIST_LIB, _hInst, nullptr);
 
-    _lblStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, margin + S(2), y + S(4), statusW, S(18), _hwnd, nullptr, _hInst, nullptr);
-    _lblLang   = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_RIGHT, langLblX, y + S(4), langLblW, S(18), _hwnd, nullptr, _hInst, nullptr);
-    _cmbLang   = CreateWindowW(L"COMBOBOX", L"", kComboStyle, langComboX, y, langComboW, S(120), _hwnd, (HMENU)ID_CMB_LANG, _hInst, nullptr);
-    setFont(_lblStatus, _fontSmall);
-    setFont(_lblLang, _fontSmall);
-    setFont(_cmbLang, _fontSmall);
-    SendMessageW(_cmbLang, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
-    SendMessageW(_cmbLang, CB_SETITEMHEIGHT, 0, S(22));
+    _lblSecTaskbar = CreateWindowW(L"STATIC",   L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _chkTbEnable   = CreateWindowW(L"BUTTON",   L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_ENABLE, _hInst, nullptr);
+    _chkTbHideLine = CreateWindowW(L"BUTTON",   L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_HIDE_LINE, _hInst, nullptr);
+    _chkTbDynMax   = CreateWindowW(L"BUTTON",   L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_DYN_MAX, _hInst, nullptr);
+    _cmbTbMax      = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_MAX, _hInst, nullptr);
+    _lblTbDesktop  = CreateWindowW(L"STATIC",   L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _cmbTbDesktop  = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_DESKTOP, _hInst, nullptr);
+    _chkTbDynStart = CreateWindowW(L"BUTTON",   L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_DYN_START, _hInst, nullptr);
+    _cmbTbStart    = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_START, _hInst, nullptr);
 
-    // Card 0: Wallpaper & Local Library
-    int c0Top = S(42);
-    y = c0Top + S(12);
-    _lblSecWp = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblSecWp, _fontBold);
-
-    y += S(24);
-    _lblCurWp = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS, x, y, cw, S(18), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblCurWp, _fontSmall);
-
-    y += S(22);
-    _wpBtnY = y;
-    _btnImport  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, x, y, S(182), S(28), _hwnd, (HMENU)ID_BTN_IMPORT, _hInst, nullptr);
-    _btnPause   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x + S(190), y, S(108), S(28), _hwnd, (HMENU)ID_BTN_PAUSE, _hInst, nullptr);
-    _btnOpenDir = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x + S(306), y, S(100), S(28), _hwnd, (HMENU)ID_BTN_OPENDIR, _hInst, nullptr);
-    setFont(_btnImport, _fontBold);
-    setFont(_btnPause, _fontRegular);
-    setFont(_btnOpenDir, _fontRegular);
-
-    y += S(34);
-    _lblLib = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(18), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblLib, _fontSmall);
-
-    y += S(20);
-    _listLib = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY,
-        x, y, cw, S(74), _hwnd, (HMENU)ID_LIST_LIB, _hInst, nullptr);
-    setFont(_listLib, _fontRegular);
-
-    int c0Bot = y + S(84);
-    _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
-
-    // Card 1: Taskbar Transparency
-    int c1Top = c0Bot + S(10);
-    y = c1Top + S(12);
-    _lblSecTaskbar = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblSecTaskbar, _fontBold);
-
-    const int tbComboW = S(118);
-    y += S(26);
-    _tbRow1Y = y;
-    _chkTbEnable   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x,          y + S(2), S(132), S(22), _hwnd, (HMENU)ID_CHK_TB_ENABLE, _hInst, nullptr);
-    _chkTbHideLine = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x + S(142), y + S(2), S(132), S(22), _hwnd, (HMENU)ID_CHK_TB_HIDE_LINE, _hInst, nullptr);
-    _chkTbDynMax   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x + S(320), y + S(2), S(124), S(22), _hwnd, (HMENU)ID_CHK_TB_DYN_MAX, _hInst, nullptr);
-    _cmbTbMax      = CreateWindowW(L"COMBOBOX", L"", kComboStyle,                           x + S(450), y,        tbComboW, S(160), _hwnd, (HMENU)ID_CMB_TB_MAX, _hInst, nullptr);
-
-    y += S(32);
-    _tbRow2Y = y;
-    _lblTbDesktop  = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,                   x,          y + S(4), S(74),  S(20), _hwnd, nullptr, _hInst, nullptr);
-    _cmbTbDesktop  = CreateWindowW(L"COMBOBOX", L"", kComboStyle,                           x + S(80),  y,        tbComboW, S(160), _hwnd, (HMENU)ID_CMB_TB_DESKTOP, _hInst, nullptr);
-    _chkTbDynStart = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x + S(308), y + S(2), S(136), S(22), _hwnd, (HMENU)ID_CHK_TB_DYN_START, _hInst, nullptr);
-    _cmbTbStart    = CreateWindowW(L"COMBOBOX", L"", kComboStyle,                           x + S(450), y,        tbComboW, S(160), _hwnd, (HMENU)ID_CMB_TB_START, _hInst, nullptr);
-
-    setFont(_chkTbEnable, _fontRegular);
-    setFont(_chkTbHideLine, _fontRegular);
-    setFont(_lblTbDesktop, _fontRegular);
-    setFont(_cmbTbDesktop, _fontRegular);
-    setFont(_chkTbDynMax, _fontRegular);
-    setFont(_cmbTbMax, _fontRegular);
-    setFont(_chkTbDynStart, _fontRegular);
-    setFont(_cmbTbStart, _fontRegular);
-    SendMessageW(_cmbTbDesktop, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
-    SendMessageW(_cmbTbDesktop, CB_SETITEMHEIGHT, 0, S(24));
-    SendMessageW(_cmbTbMax, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
-    SendMessageW(_cmbTbMax, CB_SETITEMHEIGHT, 0, S(24));
-    SendMessageW(_cmbTbStart, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
-    SendMessageW(_cmbTbStart, CB_SETITEMHEIGHT, 0, S(24));
-
-    int c1Bot = y + S(36);
-    _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
-
-    // Card 2: Audio & Power Guard
-    int c2Top = c1Bot + S(10);
-    y = c2Top + S(12);
-    _lblSecAudioPerf = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblSecAudioPerf, _fontBold);
-
-    y += S(24);
-    _audioRowY = y;
-    _chkMute   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y + S(2), S(148), S(22), _hwnd, (HMENU)ID_CHK_MUTE, _hInst, nullptr);
-    _lblVol    = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x + S(156), y + S(4), S(56), S(20), _hwnd, nullptr, _hInst, nullptr);
-    _trkVol    = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, x + S(216), y, S(300), S(26), _hwnd, (HMENU)ID_TRK_VOL, _hInst, nullptr);
+    _lblSecAudioPerf = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _chkMute   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MUTE, _hInst, nullptr);
+    _lblVol    = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _trkVol    = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, 0, 0, 10, 10, _hwnd, (HMENU)ID_TRK_VOL, _hInst, nullptr);
     SendMessageW(_trkVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    _lblVolVal = CreateWindowW(L"STATIC", L"35%", WS_CHILD | WS_VISIBLE | SS_RIGHT, x + S(520), y + S(4), S(48), S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_chkMute, _fontRegular);
-    setFont(_lblVol, _fontRegular);
-    setFont(_lblVolVal, _fontRegular);
+    _lblVolVal = CreateWindowW(L"STATIC", L"35%", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _chkFull   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_FULL, _hInst, nullptr);
+    _chkMax    = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MAX, _hInst, nullptr);
+    _chkBat    = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_BAT, _hInst, nullptr);
 
-    y += S(28);
-    _chkFull = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y, cw, S(22), _hwnd, (HMENU)ID_CHK_FULL, _hInst, nullptr);
-    y += S(24);
-    _chkMax  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y, S(280), S(22), _hwnd, (HMENU)ID_CHK_MAX, _hInst, nullptr);
-    _chkBat  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x + S(288), y, S(280), S(22), _hwnd, (HMENU)ID_CHK_BAT, _hInst, nullptr);
-    setFont(_chkFull, _fontRegular);
-    setFont(_chkMax, _fontRegular);
-    setFont(_chkBat, _fontRegular);
-
-    int c2Bot = y + S(32);
-    _cardRects[2] = { margin, c2Top, margin + cardW, c2Bot };
-
-    // Card 3: Video Codecs
-    int c3Top = c2Bot + S(10);
-    y = c3Top + S(12);
-    _lblSecCodec = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblSecCodec, _fontBold);
-
-    y += S(24);
-    _codecBtnY = y;
-    _btnCheckCodec   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x, y, S(168), S(28), _hwnd, (HMENU)ID_BTN_CHECK_CODEC, _hInst, nullptr);
-    _btnInstallCodec = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x + S(178), y, S(174), S(28), _hwnd, (HMENU)ID_BTN_INSTALL_CODEC, _hInst, nullptr);
+    _lblSecCodec     = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _btnCheckCodec   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_CHECK_CODEC, _hInst, nullptr);
+    _btnInstallCodec = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_INSTALL_CODEC, _hInst, nullptr);
     EnableWindow(_btnInstallCodec, FALSE);
-    setFont(_btnCheckCodec, _fontRegular);
-    setFont(_btnInstallCodec, _fontBold);
+    _lblCodecStatus  = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
 
-    y += S(32);
-    _lblCodecStatus = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, cw, S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblCodecStatus, _fontSmall);
+    _lblSecGeneral = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _chkAutoStart  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_AUTOSTART, _hInst, nullptr);
 
-    int c3Bot = y + S(28);
-    _cardRects[3] = { margin, c3Top, margin + cardW, c3Bot };
-
-    // Card 4: General (AutoStart)
-    int c4Top = c3Bot + S(10);
-    y = c4Top + S(12);
-    _lblSecGeneral = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x, y, S(360), S(20), _hwnd, nullptr, _hInst, nullptr);
-    setFont(_lblSecGeneral, _fontBold);
-
-    y += S(24);
-    _chkAutoStart = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y, cw, S(22), _hwnd, (HMENU)ID_CHK_AUTOSTART, _hInst, nullptr);
-    setFont(_chkAutoStart, _fontRegular);
-
-    int c4Bot = y + S(32);
-    _cardRects[4] = { margin, c4Top, margin + cardW, c4Bot };
-
-    // Resize window client height to fit cards cleanly with uniform 10px bottom margin
-    DWORD winStyle = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE));
-    RECT fitRc{ 0, 0, S(616), c4Bot + S(10) };
-    AdjustWindowRectExForDpi(&fitRc, winStyle, FALSE, 0, _dpi);
-    SetWindowPos(_hwnd, nullptr, 0, 0, fitRc.right - fitRc.left, fitRc.bottom - fitRc.top, SWP_NOMOVE | SWP_NOZORDER);
-
+    RecreateFonts();
     SyncFromController(true);
 }
 
@@ -451,15 +431,52 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     _syncing = false;
 }
 
+void SettingsWindow::UpdateCodecStatusLabel() {
+    const auto& lang = _app->Settings().language;
+    if (_lastCodecResult.codecs.empty()) {
+        SetWindowTextW(_lblCodecStatus, Tr("CodecHint", lang));
+        EnableWindow(_btnInstallCodec, FALSE);
+        return;
+    }
+    if (_lastCodecResult.allInstalled()) {
+        SetWindowTextW(_lblCodecStatus, Tr("CodecAllOk", lang));
+        EnableWindow(_btnInstallCodec, FALSE);
+        return;
+    }
+    std::wstringstream ss;
+    ss << Tr("CodecMissingPrefix", lang);
+    bool first = true;
+    for (const auto& c : _lastCodecResult.codecs) {
+        if (!c.installed) {
+            if (!first) ss << L", ";
+            ss << c.name;
+            first = false;
+        }
+    }
+    SetWindowTextW(_lblCodecStatus, ss.str().c_str());
+    EnableWindow(_btnInstallCodec, TRUE);
+}
+
 void SettingsWindow::ApplyLocalization() {
     const auto& s = _app->Settings();
     const auto& lang = s.language;
+    const bool langChanged = (_appliedLang != lang);
+
+    SyncStatusOnly();
+    SetWindowTextW(_lblCurWp, s.activeWallpaper.empty() ? Tr("NoWallpaper", lang) : s.activeWallpaper.c_str());
+
+    if (!langChanged) {
+        SendMessageW(_cmbTbDesktop, CB_SETCURSEL, std::clamp(s.taskbarDesktopStyle, 0, 4), 0);
+        SendMessageW(_cmbTbMax,     CB_SETCURSEL, std::clamp(s.taskbarMaximizedStyle, 0, 4), 0);
+        SendMessageW(_cmbTbStart,   CB_SETCURSEL, std::clamp(s.taskbarStartStyle, 0, 4), 0);
+        return;
+    }
+    _appliedLang = lang;
+
     SetWindowTextW(_hwnd, Tr("SettingsTitle", lang));
     SetWindowTextW(_lblLang, Tr("LangLabel", lang));
-    SyncStatusOnly();
 
     SetWindowTextW(_lblSecWp, Tr("SecWallpaper", lang));
-    SetWindowTextW(_lblCurWp, s.activeWallpaper.empty() ? Tr("NoWallpaper", lang) : s.activeWallpaper.c_str());
     SetWindowTextW(_btnImport, Tr("BtnImport", lang));
     SetWindowTextW(_btnPause, Tr("BtnPause", lang));
     SetWindowTextW(_btnOpenDir, Tr("BtnOpenDir", lang));
@@ -474,7 +491,6 @@ void SettingsWindow::ApplyLocalization() {
     PopulateStyleCombo(_cmbTbDesktop, lang, s.taskbarDesktopStyle);
     PopulateStyleCombo(_cmbTbMax, lang, s.taskbarMaximizedStyle);
     PopulateStyleCombo(_cmbTbStart, lang, s.taskbarStartStyle);
-    LayoutDynamicControls();
 
     SetWindowTextW(_lblSecAudioPerf, Tr("SecAudioPerf", lang));
     SetWindowTextW(_chkMute, Tr("OptMute", lang));
@@ -486,7 +502,7 @@ void SettingsWindow::ApplyLocalization() {
     SetWindowTextW(_lblSecCodec, Tr("SecCodec", lang));
     SetWindowTextW(_btnCheckCodec, Tr("BtnCheckCodec", lang));
     SetWindowTextW(_btnInstallCodec, Tr("BtnInstallCodec", lang));
-    if (_lastCodecResult.codecs.empty()) SetWindowTextW(_lblCodecStatus, Tr("CodecHint", lang));
+    UpdateCodecStatusLabel();
 
     SetWindowTextW(_lblSecGeneral, Tr("SecGeneral", lang));
     SetWindowTextW(_chkAutoStart, Tr("OptAutoStart", lang));
@@ -497,6 +513,8 @@ void SettingsWindow::ApplyLocalization() {
     SendMessageW(_cmbLang, CB_ADDSTRING, 0, (LPARAM)Tr("LangEn", lang));
     int sel = (lang == L"zh-CN") ? 1 : (lang == L"en-US" ? 2 : 0);
     SendMessageW(_cmbLang, CB_SETCURSEL, sel, 0);
+
+    LayoutAllControls();
 }
 
 void SettingsWindow::RefreshLibrary() {
@@ -538,9 +556,9 @@ static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
         }
         if (!ec) {
             if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
-                auto* donePath = new fs::path(args->dest);
-                if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(donePath))) {
-                    delete donePath;
+                auto* payload = new ImportCopyDonePayload{ args->src, args->dest };
+                if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+                    delete payload;
                 }
             }
             return 0;
@@ -579,6 +597,17 @@ void SettingsWindow::OnChooseVideo() {
             _app->ApplyWallpaper(dest);
             return;
         }
+        // Generate unique filename (stem_2.ext, ...) so existing different wallpaper is never overwritten
+        const std::wstring stem = src.stem().wstring();
+        const std::wstring ext  = src.extension().wstring();
+        for (int idx = 2; idx < 1000; ++idx) {
+            fs::path candidate = GetWallpapersDir() / (stem + L"_" + std::to_wstring(idx) + ext);
+            std::error_code ecCand;
+            if (!fs::exists(candidate, ecCand) && !ecCand) {
+                dest = std::move(candidate);
+                break;
+            }
+        }
     }
 
     // Start playback immediately from source (zero UI freeze), then copy to portable library in background.
@@ -596,26 +625,7 @@ void SettingsWindow::OnChooseVideo() {
 
 void SettingsWindow::OnCheckCodecs() {
     _lastCodecResult = CheckVideoCodecs();
-    const auto& lang = _app->Settings().language;
-
-    if (_lastCodecResult.allInstalled()) {
-        SetWindowTextW(_lblCodecStatus, Tr("CodecAllOk", lang));
-        EnableWindow(_btnInstallCodec, FALSE);
-        return;
-    }
-
-    std::wstringstream ss;
-    ss << Tr("CodecMissingPrefix", lang);
-    bool first = true;
-    for (const auto& c : _lastCodecResult.codecs) {
-        if (!c.installed) {
-            if (!first) ss << L", ";
-            ss << c.name;
-            first = false;
-        }
-    }
-    SetWindowTextW(_lblCodecStatus, ss.str().c_str());
-    EnableWindow(_btnInstallCodec, TRUE);
+    UpdateCodecStatusLabel();
 }
 
 void SettingsWindow::OnInstallCodecs() {
@@ -637,12 +647,17 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     }
     if (msg == WM_NCDESTROY) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if (self) {
+            self->_hwnd = nullptr;
+            self->ReleaseGdiObjects();
+            TrimWorkingSet();
+        }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-    return self ? self->HandleMessage(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    return self ? self->HandleMessage(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE:
         CreateControls();
@@ -651,11 +666,26 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_DPICHANGED: {
+        UINT nextDpi = HIWORD(wParam);
+        if (nextDpi >= 96 && nextDpi != _dpi) {
+            _dpi = nextDpi;
+            RecreateFonts();
+            if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LayoutAllControls();
+        }
+        return 0;
+    }
+
     case WM_PAINT: {
         PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(_hwnd, &ps);
+        HDC hdc = BeginPaint(hwnd, &ps);
         PaintCards(hdc);
-        EndPaint(_hwnd, &ps);
+        EndPaint(hwnd, &ps);
         return 0;
     }
 
@@ -689,16 +719,19 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             FillRect(hdc, &dis->rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
             if (dis->itemID != static_cast<UINT>(-1)) {
-                wchar_t text[64]{};
-                if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(text)) != CB_ERR) {
-                    RECT textRc = dis->rcItem;
-                    textRc.left  += S(10);
-                    textRc.right -= S(10);
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, fg);
-                    HGDIOBJ oldFont = SelectObject(hdc, dis->CtlID == ID_CMB_LANG ? _fontSmall : _fontRegular);
-                    DrawTextW(hdc, text, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    SelectObject(hdc, oldFont);
+                LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0);
+                if (len > 0 && len < 512) {
+                    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+                    if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(text.data())) != CB_ERR) {
+                        RECT textRc = dis->rcItem;
+                        textRc.left  += S(10);
+                        textRc.right -= S(10);
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetTextColor(hdc, fg);
+                        HGDIOBJ oldFont = SelectObject(hdc, dis->CtlID == ID_CMB_LANG ? _fontSmall : _fontRegular);
+                        DrawTextW(hdc, text.c_str(), static_cast<int>(len), &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        SelectObject(hdc, oldFont);
+                    }
                 }
             }
             return TRUE;
@@ -849,16 +882,14 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DESTROY:
-        _hwnd = nullptr;
         _libraryFiles.clear();
         _libraryFiles.shrink_to_fit();
         _lastCodecResult.codecs.clear();
         _lastCodecResult.codecs.shrink_to_fit();
-        ReleaseGdiObjects();
-        TrimWorkingSet();
+        _appliedLang.clear();
         return 0;
     }
-    return DefWindowProcW(_hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 } // namespace leapaper

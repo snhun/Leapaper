@@ -209,6 +209,7 @@ bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
 }
 
 static bool g_slideshowSuspended = false;
+static bool g_needRestoreSlideshow = false;
 
 HWND GetCachedProgman() {
     return g_cachedProgman;
@@ -224,12 +225,14 @@ void SuspendSystemSlideshowIfActive() {
     if (SUCCEEDED(dw->GetStatus(&state)) && (state & DSS_ENABLED) && (state & DSS_SLIDESHOW)) {
         if (SUCCEEDED(dw->Enable(FALSE))) {
             g_slideshowSuspended = true;
+            g_needRestoreSlideshow = true;
         }
     }
 }
 
 void RestoreSystemSlideshow() {
-    if (!g_slideshowSuspended) return;
+    if (!g_needRestoreSlideshow) return;
+    g_needRestoreSlideshow = false;
     g_slideshowSuspended = false;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) && dw) {
@@ -251,12 +254,20 @@ void ResetDesktopHostCache() {
     g_cachedDefView = nullptr;
     g_cachedWorkerW = nullptr;
     g_isRaisedDesktop = false;
-    // Preserve g_slideshowSuspended so RestoreSystemSlideshow() still restores user's slideshow on exit.
+    // Clear g_slideshowSuspended so Explorer restart re-checks slideshow, while preserving g_needRestoreSlideshow for exit.
+    g_slideshowSuspended = false;
 }
 
 bool IsOnBatteryPower() {
     SYSTEM_POWER_STATUS st{};
     return GetSystemPowerStatus(&st) && st.ACLineStatus == 0;
+}
+
+static bool IsZeroAlphaLayered(HWND hwnd, LONG_PTR exStyle) {
+    if ((exStyle & WS_EX_LAYERED) == 0) return false;
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    return GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
 }
 
 bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
@@ -274,13 +285,7 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     LONG_PTR fgEx = GetWindowLongPtrW(rootFg, GWL_EXSTYLE);
     if (fgEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
     if ((fgEx & WS_EX_NOACTIVATE) != 0 && (fgEx & WS_EX_APPWINDOW) == 0) return false;
-    if (fgEx & WS_EX_LAYERED) {
-        BYTE alpha = 255;
-        DWORD flags = 0;
-        if (GetLayeredWindowAttributes(rootFg, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0) {
-            return false;
-        }
-    }
+    if (IsZeroAlphaLayered(rootFg, fgEx)) return false;
     if (IsWindowCloaked(rootFg)) return false;
 
     HMONITOR mon = MonitorFromWindow(rootFg, MONITOR_DEFAULTTONEAREST);
@@ -305,13 +310,6 @@ struct OcclusionCtx {
     bool covered = false;
 };
 
-static bool IsZeroAlphaLayered(HWND hwnd, LONG_PTR exStyle) {
-    if ((exStyle & WS_EX_LAYERED) == 0) return false;
-    BYTE alpha = 255;
-    DWORD flags = 0;
-    return GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
-}
-
 static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<OcclusionCtx*>(lParam);
     if (hwnd == ctx->hostHwnd || hwnd == ctx->settingsHwnd) return TRUE;
@@ -324,9 +322,12 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
 
     // Fast local checks BEFORE any monitor or DWM IPC
     if (IsZoomed(hwnd) != FALSE) {
+        RECT zRc{};
+        if (!GetWindowRect(hwnd, &zRc) || (zRc.right - zRc.left) < 200 || (zRc.bottom - zRc.top) < 150) return TRUE;
         wchar_t cls[64]{};
-        if (IsShellOrDesktopWindow(hwnd, cls, 64) || IsWindowCloaked(hwnd)) return TRUE;
-        if (IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
+        if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
+        if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
+        if (IsWindowCloaked(hwnd) || IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
         ctx->covered = true;
         return FALSE;
     }

@@ -191,9 +191,9 @@ bool TaskbarManager::InitTapIpc() {
     _tapRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, kTapRestoredEvtName);
     _tapStopEvt     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-    auto* st = reinterpret_cast<TapSharedState*>(_tapView);
+    auto* st = reinterpret_cast<volatile TapSharedState*>(_tapView);
     if (existed && st->version == kTapIpcVersion) {
-        _tapGeneration = st->generation;
+        _tapGeneration = (st->generation + 1u) & ~1u; // align to even Seqlock generation
     } else {
         _tapGeneration = 0;
     }
@@ -207,8 +207,27 @@ bool TaskbarManager::InitTapIpc() {
     return true;
 }
 
+struct TaskbarManager::TapAttachContext {
+    std::atomic<bool> xamlTapActive{ false };
+    std::atomic<bool> attachInProgress{ false };
+    std::atomic<bool> shuttingDown{ false };
+    std::atomic<DWORD> tapExplorerPid{ 0 };
+    HWND ownerHwnd = nullptr;
+    UINT tapAttachedMsg = 0;
+    DWORD targetExplorerPid = 0;
+    HANDLE dupStopEvt = nullptr;
+    HANDLE dupReadyEvt = nullptr;
+
+    ~TapAttachContext() {
+        if (dupStopEvt) CloseHandle(dupStopEvt);
+        if (dupReadyEvt) CloseHandle(dupReadyEvt);
+    }
+};
+
 void TaskbarManager::ShutdownTapIpc() {
-    _tapShuttingDown.store(true);
+    if (_tapCtx) {
+        _tapCtx->shuttingDown.store(true);
+    }
     if (_tapStopEvt) SetEvent(_tapStopEvt);
     if (_tapAttachThread) {
         WaitForSingleObject(_tapAttachThread, 3000);
@@ -221,154 +240,171 @@ void TaskbarManager::ShutdownTapIpc() {
     if (_tapReadyEvt) { CloseHandle(_tapReadyEvt); _tapReadyEvt = nullptr; }
     if (_tapRestoredEvt) { CloseHandle(_tapRestoredEvt); _tapRestoredEvt = nullptr; }
     if (_tapStopEvt) { CloseHandle(_tapStopEvt); _tapStopEvt = nullptr; }
-    _xamlTapActive.store(false);
-    _tapAttachInProgress.store(false);
-    _tapExplorerPid.store(0);
+    if (_tapCtx) {
+        _tapCtx->xamlTapActive.store(false);
+        _tapCtx->attachInProgress.store(false);
+        _tapCtx->tapExplorerPid.store(0);
+    }
 }
 
-struct TapAttachArgs {
-    TaskbarManager* self = nullptr;
+struct TapAttachWorkerArg {
+    std::shared_ptr<TaskbarManager::TapAttachContext> ctx;
     DWORD explorerPid = 0;
+    HANDLE dupStopEvt = nullptr;
+    HANDLE dupReadyEvt = nullptr;
+
+    ~TapAttachWorkerArg() {
+        if (dupStopEvt) CloseHandle(dupStopEvt);
+        if (dupReadyEvt) CloseHandle(dupReadyEvt);
+    }
 };
 
 DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
-    auto* args = reinterpret_cast<TapAttachArgs*>(param);
-    if (args && args->self) {
-        args->self->RunTapAttachWorker(args->explorerPid);
+    std::unique_ptr<TapAttachWorkerArg> arg(reinterpret_cast<TapAttachWorkerArg*>(param));
+    if (arg && arg->ctx) {
+        arg->ctx->targetExplorerPid = arg->explorerPid;
+        // Move duplicated handles into local scope via temporary context copy
+        auto runCtx = std::make_shared<TapAttachContext>();
+        runCtx->ownerHwnd = arg->ctx->ownerHwnd;
+        runCtx->tapAttachedMsg = arg->ctx->tapAttachedMsg;
+        runCtx->targetExplorerPid = arg->explorerPid;
+        runCtx->dupStopEvt = arg->dupStopEvt;
+        runCtx->dupReadyEvt = arg->dupReadyEvt;
+        arg->dupStopEvt = nullptr;
+        arg->dupReadyEvt = nullptr;
+
+        // Pass shared state flags through arg->ctx while reading handles from runCtx
+        fs::path srcDll = GetAppRoot() / L"LeapaperTaskbarTAP.dll";
+        std::error_code ec;
+        if (!fs::exists(srcDll, ec)) {
+            AppendLog(L"TaskbarManager: LeapaperTaskbarTAP.dll not found next to Leapaper.exe.");
+            arg->ctx->attachInProgress.store(false);
+            return 0;
+        }
+
+        const auto srcSize = fs::file_size(srcDll, ec);
+        const auto srcMtime = fs::last_write_time(srcDll, ec).time_since_epoch().count();
+        fs::path stageDll = srcDll;
+
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+        if (tempLen > 0 && tempLen < MAX_PATH) {
+            fs::path stageDir = fs::path(tempDir) / L"Leapaper";
+            fs::create_directories(stageDir, ec);
+
+            const std::wstring stagedName =
+                L"LeapaperTaskbarTAP_" + std::to_wstring(srcSize) + L"_" + std::to_wstring(srcMtime) + L".dll";
+            fs::path candidate = stageDir / stagedName;
+
+            for (const auto& entry : fs::directory_iterator(stageDir, ec)) {
+                std::error_code fEc;
+                if (!entry.is_regular_file(fEc) || fEc) continue;
+                const std::wstring fn = entry.path().filename().wstring();
+                if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
+                    std::error_code rmEc;
+                    fs::remove(entry.path(), rmEc);
+                }
+            }
+
+            ec.clear();
+            if (fs::exists(candidate, ec) && fs::file_size(candidate, ec) == srcSize) {
+                stageDll = candidate;
+            } else {
+                ec.clear();
+                if (fs::copy_file(srcDll, candidate, fs::copy_options::overwrite_existing, ec)) {
+                    stageDll = candidate;
+                }
+            }
+        }
+
+        HWND mainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
+        DWORD barPid = 0;
+        DWORD barTid = mainBar ? GetWindowThreadProcessId(mainBar, &barPid) : 0;
+        if (!barTid || barPid != arg->explorerPid || arg->ctx->shuttingDown.load()) {
+            arg->ctx->attachInProgress.store(false);
+            return 0;
+        }
+
+        HMODULE hTap = LoadLibraryW(stageDll.c_str());
+        if (!hTap) {
+            AppendLog(L"TaskbarManager: Failed to load " + stageDll.wstring() + L", err=" + std::to_wstring(GetLastError()));
+            arg->ctx->attachInProgress.store(false);
+            return 0;
+        }
+        auto hookProc = reinterpret_cast<HOOKPROC>(GetProcAddress(hTap, "LeapaperTapHookProc"));
+        if (!hookProc) {
+            FreeLibrary(hTap);
+            AppendLog(L"TaskbarManager: LeapaperTapHookProc export missing in " + stageDll.wstring() +
+                      L" (size=" + std::to_wstring(srcSize) + L").");
+            arg->ctx->attachInProgress.store(false);
+            return 0;
+        }
+
+        HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, hTap, barTid);
+        if (!hHook) {
+            FreeLibrary(hTap);
+            AppendLog(L"TaskbarManager: SetWindowsHookExW failed, err=" + std::to_wstring(GetLastError()));
+            arg->ctx->attachInProgress.store(false);
+            return 0;
+        }
+
+        DWORD_PTR msgRes = 0;
+        SendMessageTimeoutW(mainBar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
+        SendMessageTimeoutW(mainBar, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
+
+        bool ready = false;
+        HANDLE waitHandles[2]{ runCtx->dupStopEvt, runCtx->dupReadyEvt };
+        const DWORD waitCount = (runCtx->dupStopEvt && runCtx->dupReadyEvt) ? 2u : 0u;
+        const DWORD phaseTimeouts[3] = { 500u, 1500u, 10000u };
+        for (int phase = 0; phase < 3 && waitCount == 2u && !arg->ctx->shuttingDown.load(); ++phase) {
+            if (phase > 0) {
+                SendMessageTimeoutW(mainBar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
+                SendMessageTimeoutW(mainBar, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
+            }
+            DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, phaseTimeouts[phase]);
+            if (res == WAIT_OBJECT_0) {
+                break;
+            }
+            if (res == WAIT_OBJECT_0 + 1) {
+                ready = true;
+                break;
+            }
+        }
+
+        UnhookWindowsHookEx(hHook);
+        FreeLibrary(hTap);
+
+        if (ready && !arg->ctx->shuttingDown.load()) {
+            arg->ctx->tapExplorerPid.store(arg->explorerPid);
+            arg->ctx->xamlTapActive.store(true);
+            if (runCtx->ownerHwnd && runCtx->tapAttachedMsg && IsWindow(runCtx->ownerHwnd)) {
+                PostMessageW(runCtx->ownerHwnd, runCtx->tapAttachedMsg, 0, 0);
+            }
+            AppendLog(L"TaskbarManager: LeapaperTaskbarTAP attached cleanly.");
+        } else if (!arg->ctx->shuttingDown.load()) {
+            AppendLog(L"TaskbarManager: Timed out waiting for LeapaperTaskbarTAP ready signal.");
+        }
+        arg->ctx->attachInProgress.store(false);
     }
-    delete args;
     return 0;
 }
 
-void TaskbarManager::RunTapAttachWorker(DWORD explorerPid) {
-    fs::path srcDll = GetAppRoot() / L"LeapaperTaskbarTAP.dll";
-    std::error_code ec;
-    if (!fs::exists(srcDll, ec)) {
-        AppendLog(L"TaskbarManager: LeapaperTaskbarTAP.dll not found next to Leapaper.exe.");
-        _tapAttachInProgress.store(false);
-        return;
-    }
-
-    const auto srcSize = fs::file_size(srcDll, ec);
-    const auto srcMtime = fs::last_write_time(srcDll, ec).time_since_epoch().count();
-    fs::path stageDll = srcDll;
-
-    wchar_t tempDir[MAX_PATH]{};
-    DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
-    if (tempLen > 0 && tempLen < MAX_PATH) {
-        fs::path stageDir = fs::path(tempDir) / L"Leapaper";
-        fs::create_directories(stageDir, ec);
-
-        const std::wstring stagedName =
-            L"LeapaperTaskbarTAP_" + std::to_wstring(srcSize) + L"_" + std::to_wstring(srcMtime) + L".dll";
-        fs::path candidate = stageDir / stagedName;
-
-        for (const auto& entry : fs::directory_iterator(stageDir, ec)) {
-            std::error_code fEc;
-            if (!entry.is_regular_file(fEc) || fEc) continue;
-            const std::wstring fn = entry.path().filename().wstring();
-            if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
-                std::error_code rmEc;
-                fs::remove(entry.path(), rmEc);
-            }
-        }
-
-        ec.clear();
-        if (fs::exists(candidate, ec) && fs::file_size(candidate, ec) == srcSize) {
-            stageDll = candidate;
-        } else {
-            ec.clear();
-            if (fs::copy_file(srcDll, candidate, fs::copy_options::overwrite_existing, ec)) {
-                stageDll = candidate;
-            }
-        }
-    }
-
-    HWND mainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    DWORD barPid = 0;
-    DWORD barTid = mainBar ? GetWindowThreadProcessId(mainBar, &barPid) : 0;
-    if (!barTid || barPid != explorerPid || _tapShuttingDown.load()) {
-        _tapAttachInProgress.store(false);
-        return;
-    }
-
-    HMODULE hTap = LoadLibraryW(stageDll.c_str());
-    if (!hTap) {
-        AppendLog(L"TaskbarManager: Failed to load " + stageDll.wstring() + L", err=" + std::to_wstring(GetLastError()));
-        _tapAttachInProgress.store(false);
-        return;
-    }
-    auto hookProc = reinterpret_cast<HOOKPROC>(GetProcAddress(hTap, "LeapaperTapHookProc"));
-    if (!hookProc) {
-        FreeLibrary(hTap);
-        AppendLog(L"TaskbarManager: LeapaperTapHookProc export missing in " + stageDll.wstring() +
-                  L" (size=" + std::to_wstring(srcSize) + L").");
-        _tapAttachInProgress.store(false);
-        return;
-    }
-
-    HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, hTap, barTid);
-    if (!hHook) {
-        FreeLibrary(hTap);
-        AppendLog(L"TaskbarManager: SetWindowsHookExW failed, err=" + std::to_wstring(GetLastError()));
-        _tapAttachInProgress.store(false);
-        return;
-    }
-
-    DWORD_PTR msgRes = 0;
-    SendMessageTimeoutW(mainBar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, &msgRes);
-    SendMessageTimeoutW(mainBar, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 500, &msgRes);
-
-    // Event-driven wait on _tapReadyEvt or _tapStopEvt with 2 gentle nudges
-    bool ready = false;
-    HANDLE waitHandles[2]{ _tapStopEvt, _tapReadyEvt };
-    const DWORD waitCount = (_tapStopEvt && _tapReadyEvt) ? 2u : 0u;
-    const DWORD phaseTimeouts[3] = { 500u, 1500u, 10000u };
-    for (int phase = 0; phase < 3 && waitCount == 2u && !_tapShuttingDown.load(); ++phase) {
-        if (phase > 0) {
-            SendMessageTimeoutW(mainBar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 300, &msgRes);
-            SendMessageTimeoutW(mainBar, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 300, &msgRes);
-        }
-        DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, phaseTimeouts[phase]);
-        if (res == WAIT_OBJECT_0) {
-            break; // shutdown requested
-        }
-        if (res == WAIT_OBJECT_0 + 1) {
-            ready = true;
-            break;
-        }
-    }
-
-    UnhookWindowsHookEx(hHook);
-    FreeLibrary(hTap);
-
-    if (ready && !_tapShuttingDown.load()) {
-        _tapExplorerPid.store(explorerPid);
-        _xamlTapActive.store(true);
-        if (_ownerHwnd && _tapAttachedMsg && IsWindow(_ownerHwnd)) {
-            PostMessageW(_ownerHwnd, _tapAttachedMsg, 0, 0);
-        }
-        AppendLog(L"TaskbarManager: LeapaperTaskbarTAP attached cleanly.");
-    } else if (!_tapShuttingDown.load()) {
-        AppendLog(L"TaskbarManager: Timed out waiting for LeapaperTaskbarTAP ready signal.");
-    }
-    _tapAttachInProgress.store(false);
-}
+void TaskbarManager::RunTapAttachWorker(const std::shared_ptr<TapAttachContext>&) {}
 
 bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
-    if (!explorerPid || !InitTapIpc()) return false;
-    if (_xamlTapActive.load() && _tapExplorerPid.load() == explorerPid) return true;
+    if (!explorerPid || !InitTapIpc() || !_tapCtx) return false;
+    if (_tapCtx->xamlTapActive.load() && _tapCtx->tapExplorerPid.load() == explorerPid) return true;
 
     Appearance initial{ _config.desktopStyle, !_config.hideTaskbarLine };
     PushTapState(initial, !_config.enabled, true);
 
     if (_tapReadyEvt && WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0) {
-        _tapExplorerPid.store(explorerPid);
-        _xamlTapActive.store(true);
+        _tapCtx->tapExplorerPid.store(explorerPid);
+        _tapCtx->xamlTapActive.store(true);
         return true;
     }
 
-    if (_tapAttachInProgress.exchange(true)) {
+    if (_tapCtx->attachInProgress.exchange(true)) {
         return false;
     }
 
@@ -378,11 +414,18 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     }
     if (_tapStopEvt) ResetEvent(_tapStopEvt);
 
-    auto* args = new TapAttachArgs{ this, explorerPid };
-    _tapAttachThread = CreateThread(nullptr, 0, TapAttachThreadProc, args, 0, nullptr);
+    auto arg = std::make_unique<TapAttachWorkerArg>();
+    arg->ctx = _tapCtx;
+    arg->explorerPid = explorerPid;
+    HANDLE curProc = GetCurrentProcess();
+    if (_tapStopEvt) DuplicateHandle(curProc, _tapStopEvt, curProc, &arg->dupStopEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (_tapReadyEvt) DuplicateHandle(curProc, _tapReadyEvt, curProc, &arg->dupReadyEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
+
+    TapAttachWorkerArg* rawArg = arg.release();
+    _tapAttachThread = CreateThread(nullptr, 0, TapAttachThreadProc, rawArg, 0, nullptr);
     if (!_tapAttachThread) {
-        delete args;
-        _tapAttachInProgress.store(false);
+        delete rawArg;
+        _tapCtx->attachInProgress.store(false);
     }
     return false;
 }
@@ -395,7 +438,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     const uint32_t nextRestore = (restoreAll || hostExiting) ? 1u : 0u;
     const uint32_t nextExiting = hostExiting ? 1u : 0u;
 
-    auto* st = reinterpret_cast<TapSharedState*>(_tapView);
+    auto* st = reinterpret_cast<volatile TapSharedState*>(_tapView);
     if (!force &&
         st->version == kTapIpcVersion &&
         st->hostPid == GetCurrentProcessId() &&
@@ -409,16 +452,21 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         return;
     }
 
-    st->version = kTapIpcVersion;
-    st->hostPid = GetCurrentProcessId();
-    st->sessionId = _tapSessionId;
-    st->enabled = nextEnabled;
-    st->style = nextStyle;
-    st->showBorder = nextBorder;
-    st->restoreAll = nextRestore;
+    // Odd/even Seqlock: odd = write in progress, even = stable committed snapshot
+    const uint32_t nextEven = (_tapGeneration + 2u) & ~1u;
+    st->generation  = nextEven - 1u;
+    std::atomic_thread_fence(std::memory_order_release);
+    st->version     = kTapIpcVersion;
+    st->hostPid     = GetCurrentProcessId();
+    st->sessionId   = _tapSessionId;
+    st->enabled     = nextEnabled;
+    st->style       = nextStyle;
+    st->showBorder  = nextBorder;
+    st->restoreAll  = nextRestore;
     st->hostExiting = nextExiting;
     std::atomic_thread_fence(std::memory_order_release);
-    st->generation = ++_tapGeneration;
+    st->generation  = nextEven;
+    _tapGeneration  = nextEven;
     if (_tapUpdateEvt) SetEvent(_tapUpdateEvt);
 }
 
@@ -439,7 +487,10 @@ bool TaskbarManager::Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT s
     const uint32_t winBuild = GetWindowsBuildNumber();
     _isWindows11 = (winBuild >= 22000u);
     _isWin11XamlBuild = (winBuild >= 22621u);
-    _tapShuttingDown.store(false);
+    _isTaskbarDark = IsTaskbarDarkTheme();
+    _tapCtx = std::make_shared<TapAttachContext>();
+    _tapCtx->ownerHwnd = ownerHwnd;
+    _tapCtx->tapAttachedMsg = tapAttachedMsg;
     s_instance = this;
     _initialized = true;
 
@@ -456,7 +507,7 @@ void TaskbarManager::Shutdown() {
 
     if (_tapRestoredEvt) ResetEvent(_tapRestoredEvt);
     ReturnToStock(true);
-    if (_tapView && _xamlTapActive.load() && _tapRestoredEvt) {
+    if (_tapView && _tapCtx && _tapCtx->xamlTapActive.load() && _tapRestoredEvt) {
         WaitForSingleObject(_tapRestoredEvt, 250);
     }
     ShutdownTapIpc();
@@ -471,7 +522,7 @@ bool TaskbarManager::NeedsKeepAliveTimer() const {
     if (!_initialized || !_config.enabled || _sessionLocked) return false;
     // On Windows 11 XAML, once TAP is attached, maximized windows and Explorer restarts
     // are tracked 100% event-driven (WinEvents + TaskbarCreated), so zero polling is needed.
-    if (_taskbarType == TaskbarType::XAML && _xamlTapActive.load()) {
+    if (_taskbarType == TaskbarType::XAML && _tapCtx && _tapCtx->xamlTapActive.load()) {
         return false;
     }
     return true;
@@ -482,6 +533,7 @@ UINT TaskbarManager::KeepAliveIntervalMs() const {
 }
 
 void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
+    if (_initialized && config == _config) return;
     const bool wasEnabled = _config.enabled;
     const bool wasDynMax = _config.dynamicMaximized;
     _config = config;
@@ -502,12 +554,13 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
         ScanMaximizedWindows();
     }
 
-    if (_taskbarType == TaskbarType::XAML) {
+    if (_taskbarType == TaskbarType::XAML && _tapCtx) {
         HWND mainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
         DWORD explorerPid = 0;
         if (mainBar) GetWindowThreadProcessId(mainBar, &explorerPid);
-        if (explorerPid && (!_xamlTapActive.load() || _tapExplorerPid.load() != explorerPid)) {
-            if (_tapExplorerPid.load() != 0 && _tapExplorerPid.load() != explorerPid) {
+        const DWORD trackedPid = _tapCtx->tapExplorerPid.load();
+        if (explorerPid && (!_tapCtx->xamlTapActive.load() || trackedPid != explorerPid)) {
+            if (trackedPid != 0 && trackedPid != explorerPid) {
                 OnTaskbarCreated();
                 return;
             }
@@ -519,13 +572,17 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
 
 void TaskbarManager::OnTaskbarCreated() {
     if (!_initialized) return;
-    // Cancel any in-flight attach worker targeting the old Explorer PID so the new PID attaches immediately.
-    if (_tapAttachThread && _tapAttachInProgress.load() && _tapStopEvt) {
+    if (_tapAttachThread && _tapCtx && _tapCtx->attachInProgress.load() && _tapStopEvt) {
         SetEvent(_tapStopEvt);
-        WaitForSingleObject(_tapAttachThread, 1500);
+        if (WaitForSingleObject(_tapAttachThread, 1500) == WAIT_OBJECT_0) {
+            CloseHandle(_tapAttachThread);
+            _tapAttachThread = nullptr;
+        }
     }
-    _xamlTapActive.store(false);
-    _tapExplorerPid.store(0);
+    if (_tapCtx) {
+        _tapCtx->xamlTapActive.store(false);
+        _tapCtx->tapExplorerPid.store(0);
+    }
     if (_tapReadyEvt) ResetEvent(_tapReadyEvt);
     ResetState();
 }
@@ -552,6 +609,7 @@ void TaskbarManager::OnSettingChange(UINT uiAction, LPARAM lParam) {
     } else if (uiAction == 0 && _config.enabled && lParam != 0) {
         const wchar_t* section = reinterpret_cast<const wchar_t*>(lParam);
         if (_wcsicmp(section, L"ImmersiveColorSet") == 0) {
+            _isTaskbarDark = IsTaskbarDarkTheme();
             RefreshAllAttributes(true);
         }
     }
@@ -579,10 +637,11 @@ void TaskbarManager::CheckExplorerAlive() {
     HWND liveMainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD livePid = 0;
     if (liveMainBar) GetWindowThreadProcessId(liveMainBar, &livePid);
-    if (_taskbarType == TaskbarType::XAML && livePid != 0) {
-        if (_tapExplorerPid.load() != 0 && livePid != _tapExplorerPid.load()) {
+    if (_taskbarType == TaskbarType::XAML && livePid != 0 && _tapCtx) {
+        const DWORD trackedPid = _tapCtx->tapExplorerPid.load();
+        if (trackedPid != 0 && livePid != trackedPid) {
             OnTaskbarCreated();
-        } else if (!_xamlTapActive.load() && !_tapAttachInProgress.load()) {
+        } else if (!_tapCtx->xamlTapActive.load() && !_tapCtx->attachInProgress.load()) {
             EnsureXamlTapAttached(livePid);
         }
     } else if (liveMainBar && _taskbars.empty()) {
@@ -597,12 +656,13 @@ void TaskbarManager::TickKeepAlive() {
     DWORD livePid = 0;
     if (liveMainBar) GetWindowThreadProcessId(liveMainBar, &livePid);
 
-    if (_taskbarType == TaskbarType::XAML && livePid != 0) {
-        if (_tapExplorerPid.load() != 0 && livePid != _tapExplorerPid.load()) {
+    if (_taskbarType == TaskbarType::XAML && livePid != 0 && _tapCtx) {
+        const DWORD trackedPid = _tapCtx->tapExplorerPid.load();
+        if (trackedPid != 0 && livePid != trackedPid) {
             OnTaskbarCreated();
             return;
         }
-        if (!_xamlTapActive.load() && !_tapAttachInProgress.load()) {
+        if (!_tapCtx->xamlTapActive.load() && !_tapCtx->attachInProgress.load()) {
             ULONGLONG now = GetTickCount64();
             if (now - _lastTapRetryTick >= 1500) {
                 _lastTapRetryTick = now;
@@ -737,9 +797,16 @@ HMONITOR TaskbarManager::QueryStartMenuMonitor() const {
 }
 
 HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd) const {
-    AutoHideMonitorCtx ctx{ taskbarHwnd, nullptr };
-    if (EnumDisplayMonitors(nullptr, nullptr, EnumMonitorAutoHideProc, reinterpret_cast<LPARAM>(&ctx)) && ctx.found) {
-        return ctx.found;
+    APPBARDATA stateData{};
+    stateData.cbSize = sizeof(stateData);
+    if ((SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) != 0) {
+        AutoHideMonitorCtx ctx{ taskbarHwnd, nullptr };
+        // EnumDisplayMonitors returns FALSE when the callback stops early after finding a match;
+        // check ctx.found directly instead of the EnumDisplayMonitors return value.
+        EnumDisplayMonitors(nullptr, nullptr, EnumMonitorAutoHideProc, reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.found) {
+            return ctx.found;
+        }
     }
     return MonitorFromWindow(taskbarHwnd, MONITOR_DEFAULTTONEAREST);
 }
@@ -790,6 +857,7 @@ void TaskbarManager::ResetState() {
     _startMenuOpen = false;
     _startMonitor = nullptr;
     _startMenuPid = 0;
+    _isTaskbarDark = IsTaskbarDarkTheme();
     _taskbarType = TaskbarType::Unknown;
 
     HWND mainBar = nullptr;
@@ -951,7 +1019,7 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
 
     _normalTaskbars.erase(taskbarHwnd);
 
-    const uint32_t neutralRgb = IsTaskbarDarkTheme() ? 0x001C1C1Cu : 0x00F3F3F3u;
+    const uint32_t neutralRgb = _isTaskbarDark ? 0x001C1C1Cu : 0x00F3F3F3u;
     ACCENT_STATE state = ACCENT_ENABLE_TRANSPARENTGRADIENT;
     uint32_t argb = 0;
 
@@ -1044,18 +1112,14 @@ void TaskbarManager::ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show)
 }
 
 void TaskbarManager::RefreshAttribute(HMONITOR mon, MonitorInfo& info, bool force) {
-    const TaskbarInfo tbCopy = info.taskbar;
-    const Appearance app = ResolveAppearance(mon, info);
-
     if (_taskbarType == TaskbarType::XAML) {
-        if (tbCopy.peekWindow && !_peekActive) {
-            ApplyAeroPeekVisibility(tbCopy, !(_config.enabled && app.style == TaskbarStyle::Clear));
-        }
-        if (_tapView) {
-            PushTapState(app, false, force);
-        }
+        // Aggregate maximized/start-menu state across all monitors before pushing global XAML TAP state.
+        RefreshAllAttributes(force);
         return;
     }
+
+    const TaskbarInfo tbCopy = info.taskbar;
+    const Appearance app = ResolveAppearance(mon, info);
 
     ApplyAccentToTaskbar(tbCopy.taskbarWindow, app, force);
     if (_taskbarType == TaskbarType::Mixed && (tbCopy.workerWWindow || tbCopy.innerXamlContent)) {
@@ -1175,7 +1239,14 @@ void CALLBACK TaskbarManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
         const bool wasMax = self->IsTrackedMaximized(hwnd);
         const bool nowZoomed = (IsZoomed(hwnd) != FALSE);
         if (!wasMax && !nowZoomed) return;
-        if (wasMax && nowZoomed && self->_taskbars.size() <= 1) return;
+        if (wasMax && nowZoomed) {
+            if (self->_taskbars.size() <= 1) return;
+            HMONITOR curMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            auto itMon = self->_taskbars.find(curMon);
+            if (itMon != self->_taskbars.end() && itMon->second.maximizedWindows.count(hwnd) != 0) {
+                return; // Still maximized on the same monitor; skip DWM IPC
+            }
+        }
         self->InsertWindow(hwnd, true);
         break;
     }

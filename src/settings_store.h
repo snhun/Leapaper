@@ -25,6 +25,9 @@ struct AppSettings {
     bool taskbarHideLine = true;
 };
 
+std::string WideToUtf8(const std::wstring& w);
+std::wstring Utf8ToWide(const std::string& s);
+
 const std::filesystem::path& GetAppRoot();
 const std::filesystem::path& GetDataRoot();
 std::filesystem::path GetConfigFile();

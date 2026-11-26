@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -26,6 +27,7 @@ struct TaskbarConfig {
     bool dynamicStart = false;
     TaskbarStyle startStyle = TaskbarStyle::Acrylic;
     bool hideTaskbarLine = true;
+    bool operator==(const TaskbarConfig&) const = default;
 };
 
 class TaskbarManager {
@@ -102,6 +104,7 @@ private:
     using PFN_SetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, const WINDOWCOMPOSITIONATTRIBDATA*);
 
     class StartVisibilitySink;
+    struct TapAttachContext;
 
     void ResetState();
     void ReturnToStock(bool hostExiting = false);
@@ -116,7 +119,7 @@ private:
     bool InitTapIpc();
     void ShutdownTapIpc();
     bool EnsureXamlTapAttached(DWORD explorerPid);
-    void RunTapAttachWorker(DWORD explorerPid);
+    static void RunTapAttachWorker(const std::shared_ptr<TapAttachContext>& ctx);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false);
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
@@ -155,10 +158,8 @@ private:
     bool _resetting = false;
     bool _isWindows11 = false;
     bool _isWin11XamlBuild = false;
-    std::atomic<bool> _xamlTapActive{ false };
-    std::atomic<bool> _tapAttachInProgress{ false };
-    std::atomic<bool> _tapShuttingDown{ false };
-    std::atomic<DWORD> _tapExplorerPid{ 0 };
+    bool _isTaskbarDark = true;
+    std::shared_ptr<TapAttachContext> _tapCtx;
     uint64_t _tapSessionId = 0;
     uint32_t _tapGeneration = 0;
     ULONGLONG _lastTapRetryTick = 0;
