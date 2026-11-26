@@ -110,7 +110,7 @@ jobs:
           body: |
             - 纯 C++20 / Win32 + Windows Media Foundation + DirectComposition 零拷贝硬件直出，绿色免安装（无需 .NET 或第三方运行库）。
             - 系统流畅度优先：低 GPU 优先级直连主屏显卡，播放期自动无损裁剪视频自带黑边/白边并等比全屏铺满，自动暂停系统壁纸幻灯片防止切图闪烁（退出或关机自动恢复），支持片尾预跳转无缝循环与 D3D11 设备丢失自恢复。
-            - Windows 11 (x64) 原生双层协同任务栏引擎：通过 `LeapaperTaskbarTAP.dll` 协同 `SetWindowCompositionAttribute` 在完全透明基底上叠加模糊 / 亚克力效果并支持隐藏顶部分割线，支持独立切换浅色/深色/跟随系统任务栏图标，空闲零唤醒且退出自动还原。
+            - Windows 11 (x64) 原生 XAML TAP 任务栏引擎：参考 TranslucentTB 通过 `LeapaperTaskbarTAP.dll` 原生驱动完全透明、`CreateBackdropBrush` 高斯模糊与 XAML `AcrylicBrush` 亚克力效果，支持隐藏顶部分割线及独立切换浅色/深色/跟随系统任务栏图标，空闲零唤醒且退出自动还原。
             - 支持按需开启事件驱动最大化样式与开始菜单样式、全屏/最大化/电池/锁屏自动暂停及显存裁剪。
             - 便携包校验值见 `SHA256SUMS.txt`。
           files: |

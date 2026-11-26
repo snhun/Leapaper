@@ -17,7 +17,6 @@ namespace leapaper {
 
 namespace {
 
-constexpr DWORD kWcaAccentPolicy = 19;
 constexpr DWORD kEventSystemPeekStart = 0x0021;
 constexpr DWORD kEventSystemPeekEnd = 0x0022;
 constexpr UINT_PTR kStartMenuGuardTimerId = 0x5442u;
@@ -65,14 +64,6 @@ static BOOL CALLBACK CollectTopWindowsProc(HWND hwnd, LPARAM lParam) {
     auto* list = reinterpret_cast<std::vector<HWND>*>(lParam);
     list->push_back(hwnd);
     return TRUE;
-}
-
-static DWORD ArgbToAbgr(uint32_t argb) {
-    uint32_t a = (argb >> 24) & 0xFFu;
-    uint32_t r = (argb >> 16) & 0xFFu;
-    uint32_t g = (argb >> 8) & 0xFFu;
-    uint32_t b = argb & 0xFFu;
-    return (a << 24) | (b << 16) | (g << 8) | r;
 }
 
 } // namespace
@@ -426,6 +417,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
                                   const std::vector<TapMonitorEntry>* monitorEntries) {
     if (!_tapView) return;
     const uint32_t nextEnabled   = (_config.enabled && !restoreAll && !hostExiting) ? 1u : 0u;
+    const uint32_t nextIsDark    = _isTaskbarDark ? 1u : 0u;
     const uint32_t nextIconStyle = nextEnabled ? static_cast<uint32_t>(_config.iconStyle) : static_cast<uint32_t>(TAP_ICON_AUTO);
     const uint32_t nextStyle     = static_cast<uint32_t>(app.style);
     const uint32_t nextBorder  = (restoreAll || hostExiting || app.showLine) ? 1u : 0u;
@@ -456,6 +448,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         st->sessionId == _tapSessionId &&
         st->expectedTapHash == _tapDllHash &&
         st->enabled == nextEnabled &&
+        st->isDarkTheme == nextIsDark &&
         st->iconStyle == nextIconStyle &&
         st->style == nextStyle &&
         st->showBorder == nextBorder &&
@@ -482,6 +475,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     st->expectedTapHash = _tapDllHash;
     st->forceNonce      = _tapForceNonce;
     st->enabled         = nextEnabled;
+    st->isDarkTheme     = nextIsDark;
     st->iconStyle       = nextIconStyle;
     st->style           = nextStyle;
     st->showBorder      = nextBorder;
@@ -503,12 +497,6 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
 
 bool TaskbarManager::Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config) {
     if (_initialized) return true;
-
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32) {
-        _setWCA = reinterpret_cast<PFN_SetWindowCompositionAttribute>(
-            GetProcAddress(user32, "SetWindowCompositionAttribute"));
-    }
 
     _ownerHwnd = ownerHwnd;
     _ignoreWallpaperHwnd = ignoreWallpaperHwnd;
@@ -541,8 +529,6 @@ void TaskbarManager::Shutdown() {
     }
     ShutdownTapIpc();
     _taskbars.clear();
-    _normalTaskbars.clear();
-    _lastAccentPolicy.clear();
     _initialized = false;
     if (s_instance == this) s_instance = nullptr;
 }
@@ -621,7 +607,6 @@ void TaskbarManager::OnTaskbarCreated() {
 
 void TaskbarManager::OnTapAttached() {
     if (!_initialized) return;
-    _lastAccentPolicy.clear();
     if (_config.enabled) {
         RefreshAllAttributes(true);
     } else {
@@ -1057,7 +1042,6 @@ void TaskbarManager::InsertTaskbar(HMONITOR mon, HWND hwnd) {
     if (HWND trayNotify = FindWindowExW(hwnd, nullptr, L"TrayNotifyWnd", nullptr)) {
         info.peekWindow = FindWindowExW(trayNotify, nullptr, L"TrayShowDesktopButtonWClass", nullptr);
     }
-    _normalTaskbars.insert(hwnd);
     _taskbars[mon] = MonitorInfo{ info, {} };
 }
 
@@ -1066,8 +1050,6 @@ void TaskbarManager::ResetState() {
     _resetting = true;
 
     _taskbars.clear();
-    _normalTaskbars.clear();
-    _lastAccentPolicy.clear();
     _peekActive = false;
     StopStartMenuGuardTimer();
     CancelTransitionReassert();
@@ -1228,88 +1210,6 @@ TaskbarManager::Appearance TaskbarManager::ResolveAppearance(HMONITOR mon, const
     return { _config.desktopStyle, _config.desktopStyle == TaskbarStyle::Normal ? true : showLine };
 }
 
-void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& app, bool force) {
-    if (!_setWCA || !taskbarHwnd || !IsWindow(taskbarHwnd)) return;
-
-    if (app.style == TaskbarStyle::Normal) {
-        _lastAccentPolicy.erase(taskbarHwnd);
-        auto [it, inserted] = _normalTaskbars.insert(taskbarHwnd);
-        if (inserted || force) {
-            ACCENT_POLICY off{};
-            off.AccentState = ACCENT_DISABLED;
-            WINDOWCOMPOSITIONATTRIBDATA data{ kWcaAccentPolicy, &off, sizeof(off) };
-            _setWCA(taskbarHwnd, &data);
-        }
-        return;
-    }
-
-    _normalTaskbars.erase(taskbarHwnd);
-
-    const uint32_t neutralRgb = _isTaskbarDark ? 0x001C1C1Cu : 0x00F3F3F3u;
-    ACCENT_STATE state = ACCENT_ENABLE_TRANSPARENTGRADIENT;
-    uint32_t argb = 0;
-
-    // Clear = pure transparent; Blur & Acrylic layer DWM blur/frosted-acrylic directly over the transparent base.
-    switch (app.style) {
-    case TaskbarStyle::Clear:
-        state = ACCENT_ENABLE_TRANSPARENTGRADIENT;
-        argb = 0u;
-        break;
-    case TaskbarStyle::Blur:
-        state = ACCENT_ENABLE_BLURBEHIND;
-        argb = 0u;
-        break;
-    case TaskbarStyle::Acrylic:
-        state = ACCENT_ENABLE_ACRYLICBLURBEHIND;
-        argb = 0x26000000u | neutralRgb;
-        break;
-    case TaskbarStyle::Normal:
-    default:
-        return;
-    }
-
-    const DWORD gradColor = ArgbToAbgr(argb);
-    auto itPrev = _lastAccentPolicy.find(taskbarHwnd);
-    const bool hadBlur = (itPrev != _lastAccentPolicy.end() &&
-                          (itPrev->second.first == ACCENT_ENABLE_ACRYLICBLURBEHIND ||
-                           itPrev->second.first == ACCENT_ENABLE_BLURBEHIND));
-    const bool policyChanged = (itPrev == _lastAccentPolicy.end() ||
-                                itPrev->second.first != state ||
-                                itPrev->second.second != gradColor);
-
-    if (!force && !policyChanged) {
-        return;
-    }
-
-    if (policyChanged) {
-        if (state == ACCENT_ENABLE_TRANSPARENTGRADIENT && hadBlur) {
-            // Clear DWM blur/acrylic backdrop cache when reverting to Clear on Classic/Mixed taskbars
-            ACCENT_POLICY off{};
-            off.AccentState = ACCENT_DISABLED;
-            WINDOWCOMPOSITIONATTRIBDATA offData{ kWcaAccentPolicy, &off, sizeof(off) };
-            _setWCA(taskbarHwnd, &offData);
-        } else if (state != ACCENT_ENABLE_TRANSPARENTGRADIENT) {
-            ACCENT_POLICY flush{};
-            flush.AccentState = ACCENT_ENABLE_TRANSPARENTGRADIENT;
-            flush.AccentFlags = 2u;
-            flush.GradientColor = 0;
-            WINDOWCOMPOSITIONATTRIBDATA flushData{ kWcaAccentPolicy, &flush, sizeof(flush) };
-            _setWCA(taskbarHwnd, &flushData);
-        }
-    }
-
-    ACCENT_POLICY policy{};
-    policy.AccentState = state;
-    policy.AccentFlags = 2u;
-    policy.GradientColor = gradColor;
-    policy.AnimationId = 0;
-
-    WINDOWCOMPOSITIONATTRIBDATA data{ kWcaAccentPolicy, &policy, sizeof(policy) };
-    _setWCA(taskbarHwnd, &data);
-
-    _lastAccentPolicy[taskbarHwnd] = { state, gradColor };
-}
-
 void TaskbarManager::ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show) {
     if (!info.peekWindow || !IsWindow(info.peekWindow)) return;
     LONG_PTR style = GetWindowLongPtrW(info.peekWindow, GWL_EXSTYLE);
@@ -1334,9 +1234,7 @@ void TaskbarManager::RefreshAllAttributes(bool force) {
     monEntries.reserve(_taskbars.size());
     for (const auto& [mon, info] : _taskbars) {
         const Appearance app = ResolveAppearance(mon, info);
-        // Dual-layer Win11 architecture: host WCA drives real DWM Clear/Blur/Acrylic compositing
-        // while TAP hides XAML BackgroundFill and manages BorderStroke & ThemeRoot icon theme.
-        ApplyAccentToTaskbar(info.taskbar.taskbarWindow, app, force);
+        // Pure Win11 XAML TAP rendering (TranslucentTB architecture: CreateBackdropBrush Blur + native AcrylicBrush).
         if (info.taskbar.peekWindow && !_peekActive) {
             const bool showPeek = !(_config.enabled && app.style == TaskbarStyle::Clear);
             ApplyAeroPeekVisibility(info.taskbar, showPeek);
@@ -1358,7 +1256,6 @@ void TaskbarManager::RefreshAllAttributes(bool force) {
 void TaskbarManager::ReturnToStock(bool hostExiting) {
     Appearance normal{ TaskbarStyle::Normal, true };
     for (const auto& [mon, info] : _taskbars) {
-        ApplyAccentToTaskbar(info.taskbar.taskbarWindow, normal, true);
         if (info.taskbar.peekWindow) {
             ApplyAeroPeekVisibility(info.taskbar, true);
         }

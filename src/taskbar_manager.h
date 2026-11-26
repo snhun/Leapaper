@@ -6,7 +6,6 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 struct IAppVisibility;
@@ -83,31 +82,6 @@ private:
         bool showLine = true;
     };
 
-    enum ACCENT_STATE : int {
-        ACCENT_DISABLED = 0,
-        ACCENT_ENABLE_GRADIENT = 1,
-        ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
-        ACCENT_ENABLE_BLURBEHIND = 3,
-        ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
-        ACCENT_ENABLE_HOSTBACKDROP = 5,
-        ACCENT_INVALID_STATE = 6
-    };
-
-    struct ACCENT_POLICY {
-        ACCENT_STATE AccentState;
-        UINT AccentFlags;
-        DWORD GradientColor; // 0xAABBGGRR
-        LONG AnimationId;
-    };
-
-    struct WINDOWCOMPOSITIONATTRIBDATA {
-        DWORD Attrib; // WCA_ACCENT_POLICY = 19
-        PVOID pvData;
-        SIZE_T cbData;
-    };
-
-    using PFN_SetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, const WINDOWCOMPOSITIONATTRIBDATA*);
-
     class StartVisibilitySink;
     struct TapAttachContext;
     struct TapAttachWorkerArg;
@@ -116,7 +90,6 @@ private:
     void ReturnToStock(bool hostExiting = false);
     void RefreshAllAttributes(bool force = false);
     Appearance ResolveAppearance(HMONITOR mon, const MonitorInfo& info) const;
-    void ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& app, bool force);
     void ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show);
 
     // Windows 11 XAML TAP IPC & async attachment
@@ -160,7 +133,6 @@ private:
 
     static inline TaskbarManager* s_instance = nullptr;
 
-    PFN_SetWindowCompositionAttribute _setWCA = nullptr;
     HWND _ownerHwnd = nullptr;
     HWND _ignoreWallpaperHwnd = nullptr;
     UINT _startVisibilityMsg = 0;
@@ -199,8 +171,6 @@ private:
     bool _reassertTimerActive = false;
 
     std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
-    std::unordered_set<HWND> _normalTaskbars;
-    std::unordered_map<HWND, std::pair<ACCENT_STATE, DWORD>> _lastAccentPolicy;
     IAppVisibility* _appVisibility = nullptr;
     DWORD _appVisibilityCookie = 0;
 };
