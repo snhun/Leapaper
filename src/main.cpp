@@ -126,12 +126,13 @@ public:
 
         _settingsWnd = std::make_unique<SettingsWindow>(_hInst, this);
 
+        EvaluateAutoPause(false);
         auto active = ResolvePortablePath(_settings.activeWallpaper);
         std::error_code existEc;
         if (!active.empty() && fs::exists(active, existEc)) {
             _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
             // Start async MF demux/decode in parallel with Explorer desktop attachment.
-            _player.LoadFile(active.wstring());
+            _player.LoadFile(active.wstring(), IsEffectivelyPaused());
             AttachWallpaperWithRetry(false);
         } else {
             if (!_settings.activeWallpaper.empty()) {
@@ -147,11 +148,8 @@ public:
         _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
         SyncTaskbarKeepAliveTimer();
 
-        SyncAutoPauseHooks();
         _lastAutoPauseMask = CurrentAutoPauseMask();
-        SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
-
-        EvaluateAutoPause();
+        ApplyPauseState(false);
         // Keep NORMAL priority during first-frame decode; drop to BELOW_NORMAL once Frame 0 is settled
         SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
         return true;
@@ -665,6 +663,9 @@ private:
                     AppendLog(L"Timed out re-attaching wallpaper host after Explorer/display change.");
                 }
             } else if (wParam == TIMER_WATCHDOG) {
+                if (!g_instance->_trayIconAdded) {
+                    g_instance->_trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &g_instance->_nid) != FALSE);
+                }
                 if (!g_instance->IsEffectivelyPaused() && g_instance->HasActiveWallpaper()) {
                     if (!IsWallpaperProperlyAttached(g_instance->_hostHwnd)) {
                         ResetDesktopHostCache();

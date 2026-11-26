@@ -651,12 +651,16 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
 
 void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint32_t generation) {
     if (_shuttingDown.load() || !_cropState || path.empty()) return;
+    if (_cropProbeThread) {
+        CloseHandle(_cropProbeThread);
+        _cropProbeThread = nullptr;
+    }
     _cropState->activeGen.store(generation);
     auto* args = new CropProbeArgs{ path, _hostHwnd, generation, _cropState };
     HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, args, 0, nullptr);
     if (hThread) {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
-        CloseHandle(hThread);
+        _cropProbeThread = hThread;
     } else {
         delete args;
     }
@@ -764,11 +768,12 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
     }
 
     MFARGB border{ 0, 0, 0, 0 };
-    _engineEx->UpdateVideoStream(&srcRect, &rc, &border);
-    _lastWidth = dstW;
-    _lastHeight = dstH;
-    _lastVideoW = vidW;
-    _lastVideoH = vidH;
+    if (SUCCEEDED(_engineEx->UpdateVideoStream(&srcRect, &rc, &border))) {
+        _lastWidth = dstW;
+        _lastHeight = dstH;
+        _lastVideoW = vidW;
+        _lastVideoH = vidH;
+    }
 
     HANDLE hSwapchain = nullptr;
     if (SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&hSwapchain)) &&
@@ -834,6 +839,11 @@ void MediaFoundationPlayer::Shutdown() {
     _shuttingDown.store(true);
     const uint32_t nextGen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(nextGen);
+    if (_cropProbeThread) {
+        WaitForSingleObject(_cropProbeThread, 1500);
+        CloseHandle(_cropProbeThread);
+        _cropProbeThread = nullptr;
+    }
     _hasVideo.store(false);
     _paused.store(true);
     if (_notify) {

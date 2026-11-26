@@ -73,6 +73,7 @@ private:
     std::atomic<bool> _shuttingDown{ false };
     MFVideoNormalizedRect _contentCrop{ 0.0f, 0.0f, 1.0f, 1.0f };
     std::shared_ptr<SharedCropResult> _cropState;
+    HANDLE _cropProbeThread = nullptr;
 
     Microsoft::WRL::ComPtr<ID3D11Device> _d3dDevice;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> _dxgiManager;

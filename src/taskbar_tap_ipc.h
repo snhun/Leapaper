@@ -10,11 +10,11 @@ static constexpr CLSID CLSID_LeapaperTaskbarTAP = {
     0x9d8a2f41, 0x6b7e, 0x4c19, { 0x9a, 0x42, 0x5e, 0x1c, 0x8d, 0x3b, 0x7f, 0x10 }
 };
 
-static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v10";
-static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v10";
-static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v10_";
-static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v10";
-static constexpr uint32_t kTapIpcVersion            = 10;
+static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v11";
+static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v11";
+static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v11_";
+static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v11";
+static constexpr uint32_t kTapIpcVersion            = 11;
 
 enum TapBrushStyle : uint32_t {
     TAP_STYLE_NORMAL  = 0,
@@ -30,6 +30,7 @@ struct TapSharedState {
     uint64_t sessionId;
     uint64_t expectedTapHash; // FNV-1a 64-bit hash of the active LeapaperTaskbarTAP.dll bytes
     uint32_t generation;
+    uint32_t forceNonce;
     uint32_t enabled;
     uint32_t style;       // TapBrushStyle
     uint32_t showBorder;  // 1 = show top border line, 0 = hide

@@ -18,6 +18,7 @@
 #include <windows.ui.xaml.h>
 #include <windows.ui.xaml.hosting.h>
 #include <windows.ui.xaml.media.h>
+#include <windows.ui.xaml.shapes.h>
 #include <wrl/client.h>
 #include <atomic>
 #include <cwchar>
@@ -30,6 +31,7 @@ using Microsoft::WRL::ComPtr;
 namespace WUX  = ABI::Windows::UI::Xaml;
 namespace WUXH = ABI::Windows::UI::Xaml::Hosting;
 namespace WUXM = ABI::Windows::UI::Xaml::Media;
+namespace WUXS = ABI::Windows::UI::Xaml::Shapes;
 namespace WUC  = ABI::Windows::UI::Composition;
 namespace WGE  = ABI::Windows::Graphics::Effects;
 namespace WF   = ABI::Windows::Foundation;
@@ -261,15 +263,13 @@ static HRESULT SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisu
 
 enum class BackdropBrushKind {
     Blur,
-    Acrylic,
-    Opaque
+    Acrylic
 };
 
-static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
+static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     WUC::ICompositor* compositor,
-    WUC::ICompositionBrush* sharedBackdrop,
     BackdropBrushKind kind) {
-    if (!compositor || !sharedBackdrop) return nullptr;
+    if (!compositor) return nullptr;
     auto pv = GetPropertyValueStatics();
     if (!pv) return nullptr;
 
@@ -282,65 +282,70 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     ComPtr<WGE::IGraphicsEffectSource> backdropSource;
     if (FAILED(srcParam.As(&backdropSource)) || !backdropSource) return nullptr;
 
+    const bool isAcrylic = (kind == BackdropBrushKind::Acrylic);
+    ComPtr<D2DEffectNode> blurNode;
+    blurNode.Attach(new D2DEffectNode(CLSID_D2D1GaussianBlur));
+    blurNode->AddProperty(MakeFloatProp(pv.Get(), isAcrylic ? 16.0f : 7.0f));
+    blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
+    blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
+    blurNode->AddSource(backdropSource);
+
     ComPtr<WGE::IGraphicsEffect> rootEffect;
-    if (kind == BackdropBrushKind::Opaque) {
-        // Use the same CompositionEffectBrush + sharedBackdrop pipeline as Acrylic (with alpha = 1.0
-        // and zero GaussianBlur) so Windows 11 DWM never drops Opaque after switching from Blur/Acrylic.
-        constexpr float opaqueRgb = 32.0f / 255.0f;
+    if (!isAcrylic) {
+        blurNode.As(&rootEffect);
+    } else {
+        constexpr float baseRgb = 28.0f / 255.0f;
         ComPtr<D2DEffectNode> floodNode;
         floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
-        floodNode->AddProperty(MakeColor4Prop(pv.Get(), opaqueRgb, opaqueRgb, opaqueRgb, 1.0f));
+        floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, 0.36f));
 
         ComPtr<D2DEffectNode> compositeNode;
         compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
         compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
-        ComPtr<WGE::IGraphicsEffectSource> floodSrc;
+        ComPtr<WGE::IGraphicsEffectSource> blurSrc, floodSrc;
+        blurNode.As(&blurSrc);
         floodNode.As(&floodSrc);
-        compositeNode->AddSource(backdropSource);
+        compositeNode->AddSource(blurSrc);
         compositeNode->AddSource(floodSrc);
         compositeNode.As(&rootEffect);
-    } else {
-        const bool isAcrylic = (kind == BackdropBrushKind::Acrylic);
-        ComPtr<D2DEffectNode> blurNode;
-        blurNode.Attach(new D2DEffectNode(CLSID_D2D1GaussianBlur));
-        blurNode->AddProperty(MakeFloatProp(pv.Get(), isAcrylic ? 16.0f : 7.0f));
-        blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
-        blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
-        blurNode->AddSource(backdropSource);
-
-        if (!isAcrylic) {
-            // Pure Blur needs no 0%-alpha Flood + Composite passes, saving 2 D2D GPU shader stages per frame.
-            blurNode.As(&rootEffect);
-        } else {
-            constexpr float baseRgb = 28.0f / 255.0f;
-            ComPtr<D2DEffectNode> floodNode;
-            floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
-            floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, 0.36f));
-
-            ComPtr<D2DEffectNode> compositeNode;
-            compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
-            compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
-            ComPtr<WGE::IGraphicsEffectSource> blurSrc;
-            ComPtr<WGE::IGraphicsEffectSource> floodSrc;
-            blurNode.As(&blurSrc);
-            floodNode.As(&floodSrc);
-            compositeNode->AddSource(blurSrc);
-            compositeNode->AddSource(floodSrc);
-            compositeNode.As(&rootEffect);
-        }
     }
 
     ComPtr<WUC::ICompositionEffectFactory> effectFactory;
     if (FAILED(compositor->CreateEffectFactory(rootEffect.Get(), &effectFactory)) || !effectFactory) return nullptr;
+    return effectFactory;
+}
+
+static ComPtr<WUC::ICompositionBrush> CreateFreshBackdropBrush(
+    WUC::ICompositor* compositor,
+    WUC::ICompositionEffectFactory* factory) {
+    if (!compositor || !factory) return nullptr;
+    ComPtr<WUC::ICompositor2> comp2;
+    if (FAILED(compositor->QueryInterface(IID_PPV_ARGS(&comp2))) || !comp2) return nullptr;
+    ComPtr<WUC::ICompositionBackdropBrush> bd;
+    if (FAILED(comp2->CreateBackdropBrush(&bd)) || !bd) return nullptr;
+    ComPtr<WUC::ICompositionBrush> bdBrush;
+    if (FAILED(bd.As(&bdBrush)) || !bdBrush) return nullptr;
 
     ComPtr<WUC::ICompositionEffectBrush> effectBrush;
-    if (FAILED(effectFactory->CreateBrush(&effectBrush)) || !effectBrush) return nullptr;
-
-    effectBrush->SetSourceParameter(paramName.Get(), sharedBackdrop);
+    if (FAILED(factory->CreateBrush(&effectBrush)) || !effectBrush) return nullptr;
+    HStringRef paramName(L"backdrop");
+    if (FAILED(effectBrush->SetSourceParameter(paramName.Get(), bdBrush.Get()))) return nullptr;
 
     ComPtr<WUC::ICompositionBrush> outBrush;
     effectBrush.As(&outBrush);
     return outBrush;
+}
+
+static ComPtr<WUXM::IBrush> CreateXamlOpaqueBrush() {
+    HStringRef cls(RuntimeClass_Windows_UI_Xaml_Media_SolidColorBrush);
+    ComPtr<WUXM::ISolidColorBrushFactory> factory;
+    if (FAILED(RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&factory))) || !factory) return nullptr;
+    ABI::Windows::UI::Color col{ 255, 32, 32, 32 };
+    ComPtr<WUXM::ISolidColorBrush> solid;
+    if (FAILED(factory->CreateInstanceWithColor(col, &solid)) || !solid) return nullptr;
+    ComPtr<WUXM::IBrush> out;
+    solid.As(&out);
+    return out;
 }
 
 static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
@@ -403,13 +408,14 @@ public:
             CloseSharedState();
             // Release XAML STA objects on their owning UI threads via kMsgDestroyDispatch
             DestroyUiWindows();
+            ComPtr<IVisualTreeService3> vtsToUnadvise;
             {
                 std::lock_guard<std::mutex> lock(_mtx);
                 _handleToKey.clear();
+                vtsToUnadvise = std::move(_vts);
             }
-            if (_vts) {
-                _vts->UnadviseVisualTreeChange(this);
-                _vts.Reset();
+            if (vtsToUnadvise) {
+                vtsToUnadvise->UnadviseVisualTreeChange(this);
             }
             _xamlDiag.Reset();
             _site.Reset();
@@ -418,9 +424,14 @@ public:
 
         _site = pUnkSite;
         pUnkSite->QueryInterface(IID_PPV_ARGS(&_xamlDiag));
-        if (SUCCEEDED(pUnkSite->QueryInterface(IID_PPV_ARGS(&_vts))) && _vts) {
-            if (!_xamlDiag) _vts.As(&_xamlDiag);
-            _vts->AdviseVisualTreeChange(this);
+        ComPtr<IVisualTreeService3> localVts;
+        if (SUCCEEDED(pUnkSite->QueryInterface(IID_PPV_ARGS(&localVts))) && localVts) {
+            if (!_xamlDiag) localVts.As(&_xamlDiag);
+            {
+                std::lock_guard<std::mutex> lock(_mtx);
+                _vts = localVts;
+            }
+            localVts->AdviseVisualTreeChange(this);
         }
 
         StartWatcher();
@@ -573,7 +584,8 @@ public:
             }
         }
 
-        if (!rootsCopy.empty() || !fillsCopy.empty() || !deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
+        if (!rootsCopy.empty() || !fillsCopy.empty() || !strokesCopy.empty() ||
+            !deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
             std::lock_guard<std::mutex> lock(_mtx);
             for (const auto& updated : rootsCopy) {
                 auto it = _themeRoots.find(updated.key);
@@ -582,6 +594,13 @@ public:
             for (const auto& updated : fillsCopy) {
                 auto it = _fills.find(updated.key);
                 if (it != _fills.end()) it->second = updated;
+            }
+            for (const auto& updated : strokesCopy) {
+                auto it = _strokes.find(updated.key);
+                if (it != _strokes.end()) {
+                    it->second.lastWantShow = updated.lastWantShow;
+                    it->second.lastForceNonce = updated.lastForceNonce;
+                }
             }
             for (InstanceHandle k : deadRoots) _themeRoots.erase(k);
             for (InstanceHandle k : deadFills) _fills.erase(k);
@@ -639,21 +658,26 @@ private:
         InstanceHandle key = 0;
         ComPtr<WUX::IUIElement> fillUi;
         ComPtr<WUX::IUIElement> hostUi;
+        ComPtr<WUXS::IShape> fillShape;
+        ComPtr<WUXM::IBrush> originalFill;
+        ComPtr<WUXM::IBrush> xamlOpaqueBrush;
+        bool fillOverridden = false;
         ComPtr<WUC::ICompositor> compositor;
-        ComPtr<WUC::ICompositionBrush> sharedBackdrop;
         ComPtr<WUC::ISpriteVisual> sprite;
         ComPtr<WUC::IVisual> spriteVisual;
-        ComPtr<WUC::ICompositionBrush> cachedBlurBrush;
-        ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
-        ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
+        ComPtr<WUC::ICompositionEffectFactory> cachedBlurFactory;
+        ComPtr<WUC::ICompositionEffectFactory> cachedAcrylicFactory;
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
+        uint32_t lastForceNonce = 0;
     };
 
     struct StrokeEntry {
         InstanceHandle key = 0;
         ComPtr<WUX::IUIElement> ui;
         DWORD uiThreadId = 0;
+        int lastWantShow = -1;
+        uint32_t lastForceNonce = 0;
     };
 
     struct ThemeRootEntry {
@@ -924,6 +948,12 @@ private:
             }
             if (hasState) {
                 ApplyStrokeOnUiThread(entry, st);
+                std::lock_guard<std::mutex> lock(_mtx);
+                auto it = _strokes.find(key);
+                if (it != _strokes.end()) {
+                    it->second.lastWantShow = entry.lastWantShow;
+                    it->second.lastForceNonce = entry.lastForceNonce;
+                }
             }
         }
     }
@@ -934,23 +964,26 @@ private:
         if (_ipcMap)  { CloseHandle(_ipcMap);      _ipcMap = nullptr; }
     }
 
-    bool ReadSharedState(leapaper::TapSharedState& out) {
+    enum class ReadResult { Ok, Busy, Unavailable };
+
+    ReadResult ReadSharedStateEx(leapaper::TapSharedState& out) {
         std::lock_guard<std::mutex> lock(_ipcMtx);
         if (!_ipcView) {
             _ipcMap = OpenFileMappingW(FILE_MAP_READ, FALSE, leapaper::kTapIpcMapName);
-            if (!_ipcMap) return false;
+            if (!_ipcMap) return ReadResult::Unavailable;
             _ipcView = MapViewOfFile(_ipcMap, FILE_MAP_READ, 0, 0, sizeof(leapaper::TapSharedState));
             if (!_ipcView) {
                 CloseHandle(_ipcMap);
                 _ipcMap = nullptr;
-                return false;
+                return ReadResult::Unavailable;
             }
         }
         const auto* shared = reinterpret_cast<const volatile leapaper::TapSharedState*>(_ipcView);
-        for (int tries = 0; tries < 4; ++tries) {
+        for (int tries = 0; tries < 16; ++tries) {
             const uint32_t gen1 = shared->generation;
-            if ((gen1 & 1u) != 0 && tries < 3) {
-                SwitchToThread();
+            if ((gen1 & 1u) != 0) {
+                if (tries < 8) YieldProcessor();
+                else SwitchToThread();
                 continue;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -959,6 +992,7 @@ private:
             out.sessionId       = shared->sessionId;
             out.expectedTapHash = shared->expectedTapHash;
             out.generation      = gen1;
+            out.forceNonce      = shared->forceNonce;
             out.enabled         = shared->enabled;
             out.style           = shared->style;
             out.showBorder      = shared->showBorder;
@@ -966,27 +1000,14 @@ private:
             out.hostExiting     = shared->hostExiting;
             std::atomic_thread_fence(std::memory_order_acquire);
             if (shared->generation == gen1) {
-                return out.version == leapaper::kTapIpcVersion;
+                return (out.version == leapaper::kTapIpcVersion) ? ReadResult::Ok : ReadResult::Unavailable;
             }
         }
-        return false;
+        return ReadResult::Busy;
     }
 
-    static bool EnsureCompositor(FillEntry& entry) {
-        if (!entry.compositor) {
-            entry.compositor = GetCompositorForElement(entry.hostUi.Get());
-            if (!entry.compositor) return false;
-        }
-        if (!entry.sharedBackdrop) {
-            ComPtr<WUC::ICompositor2> comp2;
-            if (SUCCEEDED(entry.compositor.As(&comp2)) && comp2) {
-                ComPtr<WUC::ICompositionBackdropBrush> bd;
-                if (SUCCEEDED(comp2->CreateBackdropBrush(&bd)) && bd) {
-                    bd.As(&entry.sharedBackdrop);
-                }
-            }
-        }
-        return entry.compositor != nullptr;
+    bool ReadSharedState(leapaper::TapSharedState& out) {
+        return ReadSharedStateEx(out) == ReadResult::Ok;
     }
 
     static void DetachAndReleaseSprite(FillEntry& entry) {
@@ -1010,14 +1031,22 @@ private:
         hostUi->UpdateLayout();
     }
 
+    static void RestoreOriginalShapeFill(FillEntry& entry) {
+        if (entry.fillOverridden && entry.fillShape) {
+            entry.fillShape->put_Fill(entry.originalFill.Get());
+            entry.fillOverridden = false;
+        }
+    }
+
     static void ResetFillResources(FillEntry& entry) {
         DetachAndReleaseSprite(entry);
-        entry.cachedBlurBrush.Reset();
-        entry.cachedAcrylicBrush.Reset();
-        entry.cachedOpaqueBrush.Reset();
-        entry.sharedBackdrop.Reset();
+        RestoreOriginalShapeFill(entry);
+        entry.cachedBlurFactory.Reset();
+        entry.cachedAcrylicFactory.Reset();
+        entry.xamlOpaqueBrush.Reset();
         entry.compositor.Reset();
         entry.lastAppliedStyle = UINT32_MAX;
+        entry.lastForceNonce = 0;
     }
 
     static bool ApplyThemeRootOnUiThread(ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
@@ -1032,21 +1061,30 @@ private:
     static bool ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st) {
         if (!entry.fillUi || !entry.hostUi) return false;
 
+        if (!entry.fillShape) {
+            if (SUCCEEDED(entry.fillUi.As(&entry.fillShape)) && entry.fillShape) {
+                entry.fillShape->get_Fill(&entry.originalFill);
+            }
+        }
+
         const uint32_t effStyle = (!st.enabled || st.restoreAll || st.hostExiting)
             ? leapaper::TAP_STYLE_NORMAL
             : st.style;
 
-        // Idempotent fast-path: skip redundant SpriteVisual rebuild & UpdateLayout when state is unchanged
-        if (!st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
-            if (effStyle == leapaper::TAP_STYLE_NORMAL || effStyle == leapaper::TAP_STYLE_CLEAR || entry.sprite) {
+        const bool forced = (st.forceNonce != entry.lastForceNonce);
+        if (!forced && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
+            if (effStyle == leapaper::TAP_STYLE_NORMAL ||
+                effStyle == leapaper::TAP_STYLE_CLEAR ||
+                effStyle == leapaper::TAP_STYLE_OPAQUE ||
+                entry.sprite) {
                 return true;
             }
         }
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
             DetachAndReleaseSprite(entry);
+            RestoreOriginalShapeFill(entry);
             if (!st.enabled || st.restoreAll || st.hostExiting) {
-                // Disabled or host exited: release all cached Composition/D2D GPU resources in explorer.exe
                 ResetFillResources(entry);
             }
             entry.fillUi->put_Visibility(WUX::Visibility_Visible);
@@ -1054,61 +1092,109 @@ private:
             FlushHostVisualTree(entry.hostUi.Get());
             if (SUCCEEDED(hr) && st.enabled && !st.restoreAll && !st.hostExiting) {
                 entry.lastAppliedStyle = effStyle;
+                entry.lastForceNonce = st.forceNonce;
             }
             return !IsDeadObjectHr(hr);
         }
 
         if (effStyle == leapaper::TAP_STYLE_CLEAR) {
             DetachAndReleaseSprite(entry);
-            // Switching from Blur/Acrylic/Opaque -> Clear keeps Opacity at 0.0 (a XAML no-op),
-            // so changing Visibility (Visible -> Collapsed) guarantees XAML marks the visual tree
-            // dirty and commits SetElementChildVisual(hostUi, nullptr) to DWM immediately.
+            RestoreOriginalShapeFill(entry);
             HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Collapsed);
             HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
             FlushHostVisualTree(entry.hostUi.Get());
             if (SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
                 entry.lastAppliedStyle = effStyle;
+                entry.lastForceNonce = st.forceNonce;
             }
             return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
         }
 
-        // For Blur / Acrylic / Opaque: keep expensive D2D effect brushes cached, but always bind a
-        // fresh SpriteVisual after detaching the old one so DWM never holds stale Effect/Color state.
+        if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
+            DetachAndReleaseSprite(entry);
+            if (entry.fillShape) {
+                if (!entry.xamlOpaqueBrush) {
+                    entry.xamlOpaqueBrush = CreateXamlOpaqueBrush();
+                }
+                if (entry.xamlOpaqueBrush) {
+                    HRESULT hrFill = entry.fillShape->put_Fill(entry.xamlOpaqueBrush.Get());
+                    HRESULT hrVis  = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+                    HRESULT hrOp   = entry.fillUi->put_Opacity(1.0);
+                    FlushHostVisualTree(entry.hostUi.Get());
+                    if (SUCCEEDED(hrFill) && SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
+                        entry.fillOverridden = true;
+                        entry.lastAppliedStyle = effStyle;
+                        entry.lastForceNonce = st.forceNonce;
+                        return true;
+                    }
+                    return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrOp);
+                }
+            }
+            if (!entry.compositor) entry.compositor = GetCompositorForElement(entry.hostUi.Get());
+            if (entry.compositor) {
+                ComPtr<WUC::ICompositionColorBrush> cb;
+                ABI::Windows::UI::Color col{ 255, 32, 32, 32 };
+                if (SUCCEEDED(entry.compositor->CreateColorBrushWithColor(col, &cb)) && cb) {
+                    ComPtr<WUC::ICompositionBrush> brush;
+                    ComPtr<WUC::ISpriteVisual> newSprite;
+                    ComPtr<WUC::IVisual> newVisual;
+                    if (SUCCEEDED(cb.As(&brush)) &&
+                        SUCCEEDED(entry.compositor->CreateSpriteVisual(&newSprite)) &&
+                        SUCCEEDED(newSprite.As(&newVisual))) {
+                        ComPtr<WUC::IVisual2> visual2;
+                        if (SUCCEEDED(newVisual.As(&visual2)) && visual2) {
+                            WFN::Vector2 relSize{ 1.0f, 1.0f };
+                            visual2->put_RelativeSizeAdjustment(relSize);
+                        }
+                        newSprite->put_Brush(brush.Get());
+                        newVisual->put_IsVisible(TRUE);
+                        if (SUCCEEDED(SetElementChildBackdropVisual(entry.hostUi.Get(), newVisual.Get()))) {
+                            entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+                            entry.fillUi->put_Opacity(0.0);
+                            entry.sprite = std::move(newSprite);
+                            entry.spriteVisual = std::move(newVisual);
+                            entry.lastAppliedStyle = effStyle;
+                            entry.lastForceNonce = st.forceNonce;
+                            FlushHostVisualTree(entry.hostUi.Get());
+                            return true;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        // For Blur / Acrylic: cache expensive D2D EffectFactory, but bind a fresh BackdropBrush +
+        // SpriteVisual on style change so DWM never retains stale backdrop state.
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!EnsureCompositor(entry)) {
-                ResetFillResources(entry);
-                continue;
+            if (!entry.compositor) {
+                entry.compositor = GetCompositorForElement(entry.hostUi.Get());
+                if (!entry.compositor) {
+                    ResetFillResources(entry);
+                    continue;
+                }
             }
 
-            ComPtr<WUC::ICompositionBrush> targetBrush;
+            ComPtr<WUC::ICompositionEffectFactory> factory;
             if (effStyle == leapaper::TAP_STYLE_BLUR) {
-                if (!entry.cachedBlurBrush) {
-                    entry.cachedBlurBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), BackdropBrushKind::Blur);
+                if (!entry.cachedBlurFactory) {
+                    entry.cachedBlurFactory = CreateBackdropEffectFactory(entry.compositor.Get(), BackdropBrushKind::Blur);
                 }
-                targetBrush = entry.cachedBlurBrush;
-            } else if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
-                if (!entry.cachedAcrylicBrush) {
-                    entry.cachedAcrylicBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), BackdropBrushKind::Acrylic);
+                factory = entry.cachedBlurFactory;
+            } else {
+                if (!entry.cachedAcrylicFactory) {
+                    entry.cachedAcrylicFactory = CreateBackdropEffectFactory(entry.compositor.Get(), BackdropBrushKind::Acrylic);
                 }
-                targetBrush = entry.cachedAcrylicBrush;
-            } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
-                if (!entry.cachedOpaqueBrush) {
-                    entry.cachedOpaqueBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), BackdropBrushKind::Opaque);
-                }
-                targetBrush = entry.cachedOpaqueBrush;
+                factory = entry.cachedAcrylicFactory;
             }
 
+            ComPtr<WUC::ICompositionBrush> targetBrush = CreateFreshBackdropBrush(entry.compositor.Get(), factory.Get());
             if (!targetBrush) {
                 ResetFillResources(entry);
                 continue;
             }
 
-            // Toggle fillUi Collapsed -> Visible across detach/attach so XAML always marks the
-            // visual tree dirty and commits the new SpriteVisual (especially static Opaque ColorBrush).
-            entry.fillUi->put_Visibility(WUX::Visibility_Collapsed);
+            RestoreOriginalShapeFill(entry);
             DetachAndReleaseSprite(entry);
 
             ComPtr<WUC::ISpriteVisual> newSprite;
@@ -1124,15 +1210,16 @@ private:
                 visual2->put_RelativeSizeAdjustment(relSize);
             }
 
-            HRESULT hr2 = newSprite->put_Brush(targetBrush.Get());
-            HRESULT hr3 = newVisual->put_IsVisible(TRUE);
-            HRESULT hr4 = SetElementChildBackdropVisual(entry.hostUi.Get(), newVisual.Get());
+            HRESULT hr2   = newSprite->put_Brush(targetBrush.Get());
+            HRESULT hr3   = newVisual->put_IsVisible(TRUE);
+            HRESULT hr4   = SetElementChildBackdropVisual(entry.hostUi.Get(), newVisual.Get());
             HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-            HRESULT hr1 = entry.fillUi->put_Opacity(0.0);
+            HRESULT hr1   = entry.fillUi->put_Opacity(0.0);
             if (SUCCEEDED(hrVis) && SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && SUCCEEDED(hr4)) {
                 entry.sprite = std::move(newSprite);
                 entry.spriteVisual = std::move(newVisual);
                 entry.lastAppliedStyle = effStyle;
+                entry.lastForceNonce = st.forceNonce;
                 FlushHostVisualTree(entry.hostUi.Get());
                 return true;
             }
@@ -1147,8 +1234,14 @@ private:
 
     static bool ApplyStrokeOnUiThread(StrokeEntry& entry, const leapaper::TapSharedState& st) {
         if (!entry.ui) return false;
-        const bool wantShow = (!st.enabled || st.restoreAll || st.hostExiting || st.showBorder != 0);
+        const int wantShow = (!st.enabled || st.restoreAll || st.hostExiting || st.showBorder != 0) ? 1 : 0;
+        const bool forced = (st.forceNonce != entry.lastForceNonce);
+        if (!forced && !st.hostExiting && !st.restoreAll && entry.lastWantShow == wantShow) return true;
         HRESULT hr = entry.ui->put_Opacity(wantShow ? 1.0 : 0.0);
+        if (SUCCEEDED(hr)) {
+            entry.lastWantShow = wantShow;
+            entry.lastForceNonce = st.forceNonce;
+        }
         return !IsDeadObjectHr(hr);
     }
 
@@ -1221,7 +1314,10 @@ private:
         while (true) {
             bool pendingUiAttach = false;
             leapaper::TapSharedState st{};
-            if (self->ReadSharedState(st)) {
+            const ReadResult rr = self->ReadSharedStateEx(st);
+            if (rr == ReadResult::Busy) {
+                pendingUiAttach = true;
+            } else if (rr == ReadResult::Ok) {
                 if (st.expectedTapHash != 0 && st.expectedTapHash != selfHash) {
                     // A newer LeapaperTaskbarTAP.dll build has taken over: retire cleanly
                     // without requiring an explorer.exe restart.
@@ -1234,8 +1330,13 @@ private:
                         SignalRestoredEvent();
                     }
                     self->CloseSharedState();
-                    if (self->_vts) {
-                        self->_vts->UnadviseVisualTreeChange(self);
+                    ComPtr<IVisualTreeService3> vtsToUnadvise;
+                    {
+                        std::lock_guard<std::mutex> lock(self->_mtx);
+                        vtsToUnadvise = std::move(self->_vts);
+                    }
+                    if (vtsToUnadvise) {
+                        vtsToUnadvise->UnadviseVisualTreeChange(self);
                     }
                     break;
                 }
@@ -1271,7 +1372,7 @@ private:
                         }
                     }
                 }
-            } else if (!restoredAfterExit) {
+            } else if (rr == ReadResult::Unavailable && !restoredAfterExit) {
                 if (self->DispatchUpdate(kApplyRestore)) {
                     restoredAfterExit = true;
                 }

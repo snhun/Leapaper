@@ -5,6 +5,7 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct IAppVisibility;
@@ -136,7 +137,7 @@ private:
     void SyncDynamicSubscriptions();
     void InstallHooks(bool needMaximized, bool needStart);
     void UninstallHooks();
-    bool IsStartMenuWindow(HWND hwnd);
+    bool IsStartMenuWindow(HWND hwnd, bool requireOnScreen = false);
     bool IsStartMenuVisibleNow() const;
     void SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh);
     void StartStartMenuGuardTimer();
@@ -168,6 +169,7 @@ private:
     uint64_t _tapSessionId = 0;
     uint64_t _tapDllHash = 0;
     uint32_t _tapGeneration = 0;
+    uint32_t _tapForceNonce = 0;
     bool _tapIpcExisted = false;
     ULONGLONG _lastTapRetryTick = 0;
     TaskbarType _taskbarType = TaskbarType::Unknown;
@@ -189,7 +191,7 @@ private:
 
     std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
     std::unordered_set<HWND> _normalTaskbars;
-    std::unordered_map<HWND, ACCENT_STATE> _lastAccentState;
+    std::unordered_map<HWND, std::pair<ACCENT_STATE, DWORD>> _lastAccentPolicy;
 
     std::vector<HWINEVENTHOOK> _hooks;
     IAppVisibility* _appVisibility = nullptr;

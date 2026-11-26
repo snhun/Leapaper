@@ -312,6 +312,7 @@ struct FullscreenAboveDesktopCtx {
     HWND settingsHwnd;
     HWND desktopTop;
     bool desktopReachedFirst = false;
+    bool foundFullscreen = false;
 };
 
 static BOOL CALLBACK EnumFullscreenAboveDesktopProc(HWND hwnd, LPARAM lParam) {
@@ -343,6 +344,7 @@ static BOOL CALLBACK EnumFullscreenAboveDesktopProc(HWND hwnd, LPARAM lParam) {
     RECT winRc = GetVisualWindowRect(hwnd);
     if (ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98 && !IsIgnoredOverlayOrShellProcess(hwnd, cls)) {
         // Found a real fullscreen/borderless app ABOVE the Desktop.
+        ctx->foundFullscreen = true;
         return FALSE;
     }
     return TRUE;
@@ -356,8 +358,9 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     if (fg && IsDesktopFocusWindow(fg, desktopTop)) return false;
 
     if (desktopTop) {
-        FullscreenAboveDesktopCtx fsCtx{ hostHwnd, settingsHwnd, desktopTop, false };
+        FullscreenAboveDesktopCtx fsCtx{ hostHwnd, settingsHwnd, desktopTop, false, false };
         EnumWindows(EnumFullscreenAboveDesktopProc, reinterpret_cast<LPARAM>(&fsCtx));
+        if (fsCtx.foundFullscreen) return true;
         if (fsCtx.desktopReachedFirst) return false;
     }
 

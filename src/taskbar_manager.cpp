@@ -430,6 +430,11 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         return;
     }
 
+    if (force) {
+        ++_tapForceNonce;
+        if (_tapForceNonce == 0) _tapForceNonce = 1;
+    }
+
     // Odd/even Seqlock: odd = write in progress, even = stable committed snapshot
     const uint32_t nextEven = (_tapGeneration + 2u) & ~1u;
     st->generation      = nextEven - 1u;
@@ -438,6 +443,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     st->hostPid         = GetCurrentProcessId();
     st->sessionId       = _tapSessionId;
     st->expectedTapHash = _tapDllHash;
+    st->forceNonce      = _tapForceNonce;
     st->enabled         = nextEnabled;
     st->style       = nextStyle;
     st->showBorder  = nextBorder;
@@ -493,7 +499,7 @@ void TaskbarManager::Shutdown() {
     ShutdownTapIpc();
     _taskbars.clear();
     _normalTaskbars.clear();
-    _lastAccentState.clear();
+    _lastAccentPolicy.clear();
     _initialized = false;
     if (s_instance == this) s_instance = nullptr;
 }
@@ -572,7 +578,7 @@ void TaskbarManager::OnTaskbarCreated() {
 
 void TaskbarManager::OnTapAttached() {
     if (!_initialized) return;
-    _lastAccentState.clear();
+    _lastAccentPolicy.clear();
     if (_config.enabled) {
         RefreshAllAttributes(true);
     } else {
@@ -631,7 +637,7 @@ void TaskbarManager::SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHw
     _startMenuOpen = open;
     _startMonitor = open ? (mon ? mon : QueryStartMenuMonitor()) : nullptr;
     if (refresh && _config.enabled) {
-        RefreshAllAttributes(false);
+        RefreshAllAttributes(!open);
     }
 }
 
@@ -647,10 +653,10 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
 }
 
 void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
-    if (!_initialized) return;
+    if (!_initialized || !_config.enabled || !_config.dynamicStart) return;
     HWND startHwnd = nullptr;
     if (visible) {
-        if (HWND fg = GetForegroundWindow(); fg && IsStartMenuWindow(fg)) {
+        if (HWND fg = GetForegroundWindow(); fg && IsStartMenuWindow(fg, true)) {
             startHwnd = fg;
         }
     }
@@ -773,41 +779,61 @@ void TaskbarManager::UninstallHooks() {
     _hooksHaveStart = false;
 }
 
-bool TaskbarManager::IsStartMenuWindow(HWND hwnd) {
+bool TaskbarManager::IsStartMenuWindow(HWND hwnd, bool requireOnScreen) {
     if (!hwnd || !IsWindow(hwnd)) return false;
+    if (!ClassNameEquals(hwnd, L"Windows.UI.Core.CoreWindow")) return false;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return false;
-    if (_startMenuPid != 0 && pid == _startMenuPid) return true;
 
-    const bool match = IsProcessImageName(pid, L"StartMenuExperienceHost.exe");
-    if (match) _startMenuPid = pid;
-    return match;
+    if (_startMenuPid == 0 || pid != _startMenuPid) {
+        if (!IsProcessImageName(pid, L"StartMenuExperienceHost.exe")) return false;
+        _startMenuPid = pid;
+    }
+
+    if (requireOnScreen) {
+        if (!IsWindowVisible(hwnd) || IsWindowCloakedAttr(hwnd)) return false;
+        RECT rc{};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+            if (!GetWindowRect(hwnd, &rc)) return false;
+        }
+        if ((rc.right - rc.left) < 160 || (rc.bottom - rc.top) < 160) return false;
+        if (!MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) return false;
+    }
+    return true;
 }
 
 bool TaskbarManager::IsStartMenuVisibleNow() const {
-    // Check IAppVisibility first: on Windows 11 24H2/25H2, StartMenuExperienceHost keeps its
-    // window alive/uncloaked briefly or changes class, while IsLauncherVisible() reflects
-    // the authoritative shell state immediately upon dismissal.
+    bool launcherKnown = false;
+    bool launcherVis = false;
     if (_appVisibility) {
         BOOL vis = FALSE;
         if (SUCCEEDED(_appVisibility->IsLauncherVisible(&vis))) {
-            if (!vis) return false;
+            launcherKnown = true;
+            launcherVis = (vis != FALSE);
+            if (!launcherVis) return false;
         }
     }
-    if (HWND fg = GetForegroundWindow()) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        if (fgPid != 0 && ((_startMenuPid != 0 && fgPid == _startMenuPid) ||
-                           IsProcessImageName(fgPid, L"StartMenuExperienceHost.exe"))) {
-            return IsWindowVisible(fg) != FALSE && !IsWindowCloakedAttr(fg);
-        }
-        // Foreground is another non-Start-Menu window (e.g. user clicked Desktop/App/Taskbar)
-        return false;
-    }
-    if (_startMenuHwnd && IsWindow(_startMenuHwnd)) {
+
+    HWND fg = GetForegroundWindow();
+    if (!fg) {
+        if (!launcherKnown || !launcherVis || !_startMenuHwnd || !IsWindow(_startMenuHwnd)) return false;
         return IsWindowVisible(_startMenuHwnd) != FALSE && !IsWindowCloakedAttr(_startMenuHwnd);
+    }
+
+    if (!ClassNameEquals(fg, L"Windows.UI.Core.CoreWindow")) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid == 0) return false;
+    if ((_startMenuPid != 0 && fgPid == _startMenuPid) ||
+        IsProcessImageName(fgPid, L"StartMenuExperienceHost.exe")) {
+        if (!IsWindowVisible(fg) || IsWindowCloakedAttr(fg)) return false;
+        RECT rc{};
+        if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+            if (!GetWindowRect(fg, &rc)) return false;
+        }
+        return (rc.right - rc.left) >= 160 && (rc.bottom - rc.top) >= 160;
     }
     return false;
 }
@@ -815,7 +841,7 @@ bool TaskbarManager::IsStartMenuVisibleNow() const {
 void TaskbarManager::InitAppVisibility() {
     if (!_ownerHwnd || !_startVisibilityMsg) return;
     IAppVisibility* av = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(AppVisibility), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IAppVisibility), reinterpret_cast<void**>(&av))) && av) {
+    if (SUCCEEDED(CoCreateInstance(__uuidof(AppVisibility), nullptr, CLSCTX_ALL, __uuidof(IAppVisibility), reinterpret_cast<void**>(&av))) && av) {
         auto* sink = new StartVisibilitySink(_ownerHwnd, _startVisibilityMsg);
         DWORD cookie = 0;
         if (SUCCEEDED(av->Advise(sink, &cookie))) {
@@ -904,7 +930,7 @@ void TaskbarManager::ResetState() {
 
     _taskbars.clear();
     _normalTaskbars.clear();
-    _lastAccentState.clear();
+    _lastAccentPolicy.clear();
     _peekActive = false;
     StopStartMenuGuardTimer();
     _startMenuOpen = false;
@@ -1057,7 +1083,7 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
     if (!_setWCA || !taskbarHwnd || !IsWindow(taskbarHwnd)) return;
 
     if (app.style == TaskbarStyle::Normal) {
-        _lastAccentState.erase(taskbarHwnd);
+        _lastAccentPolicy.erase(taskbarHwnd);
         auto [it, inserted] = _normalTaskbars.insert(taskbarHwnd);
         if (inserted || force) {
             ACCENT_POLICY off{};
@@ -1104,11 +1130,13 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
     }
 
     const DWORD gradColor = ArgbToAbgr(argb);
-    auto itState = _lastAccentState.find(taskbarHwnd);
-    const bool stateChanged = (itState == _lastAccentState.end() || itState->second != state);
+    auto itPrev = _lastAccentPolicy.find(taskbarHwnd);
+    const bool policyChanged = (itPrev == _lastAccentPolicy.end() ||
+                                itPrev->second.first != state ||
+                                itPrev->second.second != gradColor);
 
-    // Flush via TRANSPARENTGRADIENT when switching AccentState so DWM updates immediately.
-    if (state != ACCENT_ENABLE_TRANSPARENTGRADIENT && stateChanged) {
+    // Flush via TRANSPARENTGRADIENT when AccentState or GradientColor changes so DWM updates immediately.
+    if (state != ACCENT_ENABLE_TRANSPARENTGRADIENT && (policyChanged || force)) {
         ACCENT_POLICY flush{};
         flush.AccentState = ACCENT_ENABLE_TRANSPARENTGRADIENT;
         flush.AccentFlags = 2u;
@@ -1126,7 +1154,7 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
     WINDOWCOMPOSITIONATTRIBDATA data{ kWcaAccentPolicy, &policy, sizeof(policy) };
     _setWCA(taskbarHwnd, &data);
 
-    _lastAccentState[taskbarHwnd] = state;
+    _lastAccentPolicy[taskbarHwnd] = { state, gradColor };
 }
 
 void TaskbarManager::ApplyTaskbarLineVisibility(const TaskbarInfo& info, bool show) {
@@ -1257,13 +1285,17 @@ void CALLBACK TaskbarManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
     if (event == EVENT_SYSTEM_FOREGROUND) {
         if (self->_config.dynamicStart) {
             const bool isStart = hwnd
-                ? (self->IsStartMenuWindow(hwnd) && IsWindowVisible(hwnd) != FALSE && !IsWindowCloakedAttr(hwnd))
+                ? self->IsStartMenuWindow(hwnd, true)
                 : self->IsStartMenuVisibleNow();
             HMONITOR mon = (isStart && hwnd) ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
             self->SetStartMenuOpenState(isStart, mon, isStart ? hwnd : nullptr, true);
         }
-        if (hwnd && self->_config.dynamicMaximized && IsZoomed(hwnd) != FALSE && !self->IsTrackedMaximized(hwnd)) {
-            self->InsertWindow(hwnd, true);
+        if (hwnd && self->_config.dynamicMaximized) {
+            if (IsZoomed(hwnd) != FALSE && !self->IsTrackedMaximized(hwnd)) {
+                self->InsertWindow(hwnd, true);
+            } else if (IsZoomed(hwnd) == FALSE && self->IsTrackedMaximized(hwnd)) {
+                self->RemoveWindowFromAll(hwnd, true);
+            }
         }
         return;
     }
@@ -1279,8 +1311,17 @@ void CALLBACK TaskbarManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
                 return;
             }
         } else if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED) {
-            if (self->IsStartMenuWindow(hwnd) && IsWindowVisible(hwnd) != FALSE && !IsWindowCloakedAttr(hwnd)) {
-                self->SetStartMenuOpenState(true, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), hwnd, true);
+            if (self->IsStartMenuWindow(hwnd, true)) {
+                bool allowOpen = (GetForegroundWindow() == hwnd);
+                if (self->_appVisibility) {
+                    BOOL vis = FALSE;
+                    if (SUCCEEDED(self->_appVisibility->IsLauncherVisible(&vis))) {
+                        allowOpen = (vis != FALSE);
+                    }
+                }
+                if (allowOpen) {
+                    self->SetStartMenuOpenState(true, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), hwnd, true);
+                }
                 return;
             }
         }
