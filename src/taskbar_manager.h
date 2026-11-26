@@ -138,9 +138,13 @@ private:
     void UninstallHooks();
     bool IsStartMenuWindow(HWND hwnd);
     bool IsStartMenuVisibleNow() const;
+    void SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh);
+    void StartStartMenuGuardTimer();
+    void StopStartMenuGuardTimer();
     void InitAppVisibility();
     void ShutdownAppVisibility();
 
+    static void CALLBACK StartMenuGuardTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD time);
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD threadId, DWORD eventTime);
 
     static inline TaskbarManager* s_instance = nullptr;
@@ -181,6 +185,7 @@ private:
     DWORD _startMenuPid = 0;
     bool _hooksHaveMax = false;
     bool _hooksHaveStart = false;
+    bool _startGuardTimerActive = false;
 
     std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
     std::unordered_set<HWND> _normalTaskbars;

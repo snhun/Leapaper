@@ -20,6 +20,7 @@ namespace {
 constexpr DWORD kWcaAccentPolicy = 19;
 constexpr DWORD kEventSystemPeekStart = 0x0021;
 constexpr DWORD kEventSystemPeekEnd = 0x0022;
+constexpr UINT_PTR kStartMenuGuardTimerId = 0x5442u;
 
 static bool IsTaskbarDarkTheme() {
     return ReadPersonalizeIsDark(L"SystemUsesLightTheme", true);
@@ -480,6 +481,7 @@ bool TaskbarManager::Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT s
 void TaskbarManager::Shutdown() {
     if (!_initialized) return;
 
+    StopStartMenuGuardTimer();
     UninstallHooks();
     ShutdownAppVisibility();
 
@@ -526,6 +528,9 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
     if (_taskbars.empty()) {
         ResetState();
         return;
+    }
+    if (_startMenuOpen && !IsStartMenuVisibleNow()) {
+        SetStartMenuOpenState(false, nullptr, nullptr, false);
     }
     if (_config.dynamicMaximized) {
         ScanMaximizedWindows();
@@ -601,20 +606,55 @@ void TaskbarManager::OnSessionLockChanged(bool locked) {
     }
 }
 
-void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
-    if (!_initialized) return;
-    if (visible) {
-        if (HWND fg = GetForegroundWindow(); fg && IsStartMenuWindow(fg)) {
-            _startMenuHwnd = fg;
-        }
+void TaskbarManager::StartStartMenuGuardTimer() {
+    if (_startGuardTimerActive || !_ownerHwnd) return;
+    if (SetTimer(_ownerHwnd, kStartMenuGuardTimerId, 150u, StartMenuGuardTimerProc) != 0) {
+        _startGuardTimerActive = true;
+    }
+}
+
+void TaskbarManager::StopStartMenuGuardTimer() {
+    if (!_startGuardTimerActive) return;
+    if (_ownerHwnd) KillTimer(_ownerHwnd, kStartMenuGuardTimerId);
+    _startGuardTimerActive = false;
+}
+
+void TaskbarManager::SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh) {
+    if (open) {
+        if (startHwnd) _startMenuHwnd = startHwnd;
+        StartStartMenuGuardTimer();
     } else {
         _startMenuHwnd = nullptr;
+        StopStartMenuGuardTimer();
     }
-    if (_startMenuOpen == visible) return;
-    _startMenuOpen = visible;
-    _startMonitor = visible ? QueryStartMenuMonitor() : nullptr;
-    if (!_config.enabled) return;
-    RefreshAllAttributes(false);
+    if (_startMenuOpen == open) return;
+    _startMenuOpen = open;
+    _startMonitor = open ? (mon ? mon : QueryStartMenuMonitor()) : nullptr;
+    if (refresh && _config.enabled) {
+        RefreshAllAttributes(false);
+    }
+}
+
+void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWORD) {
+    TaskbarManager* self = s_instance;
+    if (!self || !self->_initialized || !self->_startMenuOpen || !self->_config.enabled || !self->_config.dynamicStart) {
+        if (self) self->StopStartMenuGuardTimer();
+        return;
+    }
+    if (!self->IsStartMenuVisibleNow()) {
+        self->SetStartMenuOpenState(false, nullptr, nullptr, true);
+    }
+}
+
+void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
+    if (!_initialized) return;
+    HWND startHwnd = nullptr;
+    if (visible) {
+        if (HWND fg = GetForegroundWindow(); fg && IsStartMenuWindow(fg)) {
+            startHwnd = fg;
+        }
+    }
+    SetStartMenuOpenState(visible, visible ? QueryStartMenuMonitor() : nullptr, startHwnd, true);
 }
 
 void TaskbarManager::CheckExplorerAlive() {
@@ -694,6 +734,7 @@ void TaskbarManager::SyncDynamicSubscriptions() {
         if (!_appVisibility) InitAppVisibility();
     } else {
         ShutdownAppVisibility();
+        StopStartMenuGuardTimer();
         _startMenuOpen = false;
         _startMenuHwnd = nullptr;
         _startMonitor = nullptr;
@@ -733,7 +774,7 @@ void TaskbarManager::UninstallHooks() {
 }
 
 bool TaskbarManager::IsStartMenuWindow(HWND hwnd) {
-    if (!hwnd || !ClassNameEquals(hwnd, L"Windows.UI.Core.CoreWindow")) return false;
+    if (!hwnd || !IsWindow(hwnd)) return false;
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -746,14 +787,27 @@ bool TaskbarManager::IsStartMenuWindow(HWND hwnd) {
 }
 
 bool TaskbarManager::IsStartMenuVisibleNow() const {
-    if (_startMenuHwnd && IsWindow(_startMenuHwnd)) {
-        return IsWindowVisible(_startMenuHwnd) != FALSE && !IsWindowCloakedAttr(_startMenuHwnd);
-    }
+    // Check IAppVisibility first: on Windows 11 24H2/25H2, StartMenuExperienceHost keeps its
+    // window alive/uncloaked briefly or changes class, while IsLauncherVisible() reflects
+    // the authoritative shell state immediately upon dismissal.
     if (_appVisibility) {
         BOOL vis = FALSE;
         if (SUCCEEDED(_appVisibility->IsLauncherVisible(&vis))) {
-            return vis != FALSE;
+            if (!vis) return false;
         }
+    }
+    if (HWND fg = GetForegroundWindow()) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid != 0 && ((_startMenuPid != 0 && fgPid == _startMenuPid) ||
+                           IsProcessImageName(fgPid, L"StartMenuExperienceHost.exe"))) {
+            return IsWindowVisible(fg) != FALSE && !IsWindowCloakedAttr(fg);
+        }
+        // Foreground is another non-Start-Menu window (e.g. user clicked Desktop/App/Taskbar)
+        return false;
+    }
+    if (_startMenuHwnd && IsWindow(_startMenuHwnd)) {
+        return IsWindowVisible(_startMenuHwnd) != FALSE && !IsWindowCloakedAttr(_startMenuHwnd);
     }
     return false;
 }
@@ -852,6 +906,7 @@ void TaskbarManager::ResetState() {
     _normalTaskbars.clear();
     _lastAccentState.clear();
     _peekActive = false;
+    StopStartMenuGuardTimer();
     _startMenuOpen = false;
     _startMenuHwnd = nullptr;
     _startMonitor = nullptr;
@@ -883,8 +938,7 @@ void TaskbarManager::ResetState() {
     if (_appVisibility) {
         BOOL visible = FALSE;
         if (SUCCEEDED(_appVisibility->IsLauncherVisible(&visible)) && visible) {
-            _startMenuOpen = true;
-            _startMonitor = QueryStartMenuMonitor();
+            SetStartMenuOpenState(true, QueryStartMenuMonitor(), nullptr, false);
         }
     }
 
@@ -1205,15 +1259,8 @@ void CALLBACK TaskbarManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
             const bool isStart = hwnd
                 ? (self->IsStartMenuWindow(hwnd) && IsWindowVisible(hwnd) != FALSE && !IsWindowCloakedAttr(hwnd))
                 : self->IsStartMenuVisibleNow();
-            if (isStart) {
-                self->_startMenuHwnd = hwnd;
-            }
-            if (isStart != self->_startMenuOpen) {
-                self->_startMenuOpen = isStart;
-                self->_startMonitor = isStart ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
-                if (!isStart) self->_startMenuHwnd = nullptr;
-                self->RefreshAllAttributes(false);
-            }
+            HMONITOR mon = (isStart && hwnd) ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+            self->SetStartMenuOpenState(isStart, mon, isStart ? hwnd : nullptr, true);
         }
         if (hwnd && self->_config.dynamicMaximized && IsZoomed(hwnd) != FALSE && !self->IsTrackedMaximized(hwnd)) {
             self->InsertWindow(hwnd, true);
@@ -1228,22 +1275,12 @@ void CALLBACK TaskbarManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
             const bool isStartHwnd = (self->_startMenuHwnd && hwnd == self->_startMenuHwnd) ||
                                      self->IsStartMenuWindow(hwnd);
             if (isStartHwnd) {
-                if (event == EVENT_OBJECT_DESTROY) self->_startMenuHwnd = nullptr;
-                if (self->_startMenuOpen) {
-                    self->_startMenuOpen = false;
-                    self->_startMonitor = nullptr;
-                    self->RefreshAllAttributes(false);
-                }
+                self->SetStartMenuOpenState(false, nullptr, nullptr, true);
                 return;
             }
         } else if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED) {
             if (self->IsStartMenuWindow(hwnd) && IsWindowVisible(hwnd) != FALSE && !IsWindowCloakedAttr(hwnd)) {
-                self->_startMenuHwnd = hwnd;
-                if (!self->_startMenuOpen) {
-                    self->_startMenuOpen = true;
-                    self->_startMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    self->RefreshAllAttributes(false);
-                }
+                self->SetStartMenuOpenState(true, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), hwnd, true);
                 return;
             }
         }

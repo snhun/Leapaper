@@ -259,10 +259,16 @@ static HRESULT SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisu
     return preview->SetElementChildVisual(hostUi, visual);
 }
 
+enum class BackdropBrushKind {
+    Blur,
+    Acrylic,
+    Opaque
+};
+
 static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     WUC::ICompositor* compositor,
     WUC::ICompositionBrush* sharedBackdrop,
-    bool isAcrylic) {
+    BackdropBrushKind kind) {
     if (!compositor || !sharedBackdrop) return nullptr;
     auto pv = GetPropertyValueStatics();
     if (!pv) return nullptr;
@@ -276,33 +282,52 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     ComPtr<WGE::IGraphicsEffectSource> backdropSource;
     if (FAILED(srcParam.As(&backdropSource)) || !backdropSource) return nullptr;
 
-    ComPtr<D2DEffectNode> blurNode;
-    blurNode.Attach(new D2DEffectNode(CLSID_D2D1GaussianBlur));
-    blurNode->AddProperty(MakeFloatProp(pv.Get(), isAcrylic ? 16.0f : 7.0f));
-    blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
-    blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
-    blurNode->AddSource(backdropSource);
-
     ComPtr<WGE::IGraphicsEffect> rootEffect;
-    if (!isAcrylic) {
-        // Pure Blur needs no 0%-alpha Flood + Composite passes, saving 2 D2D GPU shader stages per frame.
-        blurNode.As(&rootEffect);
-    } else {
-        constexpr float baseRgb = 28.0f / 255.0f;
+    if (kind == BackdropBrushKind::Opaque) {
+        // Use the same CompositionEffectBrush + sharedBackdrop pipeline as Acrylic (with alpha = 1.0
+        // and zero GaussianBlur) so Windows 11 DWM never drops Opaque after switching from Blur/Acrylic.
+        constexpr float opaqueRgb = 32.0f / 255.0f;
         ComPtr<D2DEffectNode> floodNode;
         floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
-        floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, 0.36f));
+        floodNode->AddProperty(MakeColor4Prop(pv.Get(), opaqueRgb, opaqueRgb, opaqueRgb, 1.0f));
 
         ComPtr<D2DEffectNode> compositeNode;
         compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
         compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
-        ComPtr<WGE::IGraphicsEffectSource> blurSrc;
         ComPtr<WGE::IGraphicsEffectSource> floodSrc;
-        blurNode.As(&blurSrc);
         floodNode.As(&floodSrc);
-        compositeNode->AddSource(blurSrc);
+        compositeNode->AddSource(backdropSource);
         compositeNode->AddSource(floodSrc);
         compositeNode.As(&rootEffect);
+    } else {
+        const bool isAcrylic = (kind == BackdropBrushKind::Acrylic);
+        ComPtr<D2DEffectNode> blurNode;
+        blurNode.Attach(new D2DEffectNode(CLSID_D2D1GaussianBlur));
+        blurNode->AddProperty(MakeFloatProp(pv.Get(), isAcrylic ? 16.0f : 7.0f));
+        blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
+        blurNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_BORDER_MODE_HARD));
+        blurNode->AddSource(backdropSource);
+
+        if (!isAcrylic) {
+            // Pure Blur needs no 0%-alpha Flood + Composite passes, saving 2 D2D GPU shader stages per frame.
+            blurNode.As(&rootEffect);
+        } else {
+            constexpr float baseRgb = 28.0f / 255.0f;
+            ComPtr<D2DEffectNode> floodNode;
+            floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
+            floodNode->AddProperty(MakeColor4Prop(pv.Get(), baseRgb, baseRgb, baseRgb, 0.36f));
+
+            ComPtr<D2DEffectNode> compositeNode;
+            compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
+            compositeNode->AddProperty(MakeUInt32Prop(pv.Get(), D2D1_COMPOSITE_MODE_SOURCE_OVER));
+            ComPtr<WGE::IGraphicsEffectSource> blurSrc;
+            ComPtr<WGE::IGraphicsEffectSource> floodSrc;
+            blurNode.As(&blurSrc);
+            floodNode.As(&floodSrc);
+            compositeNode->AddSource(blurSrc);
+            compositeNode->AddSource(floodSrc);
+            compositeNode.As(&rootEffect);
+        }
     }
 
     ComPtr<WUC::ICompositionEffectFactory> effectFactory;
@@ -316,20 +341,6 @@ static ComPtr<WUC::ICompositionBrush> CreateBackdropEffectBrush(
     ComPtr<WUC::ICompositionBrush> outBrush;
     effectBrush.As(&outBrush);
     return outBrush;
-}
-
-static ComPtr<WUC::ICompositionBrush> CreateColorBrush(WUC::ICompositor* compositor, ABI::Windows::UI::Color col) {
-    if (!compositor) return nullptr;
-    ComPtr<WUC::ICompositionColorBrush> colorBrush;
-    if (FAILED(compositor->CreateColorBrushWithColor(col, &colorBrush)) || !colorBrush) return nullptr;
-
-    ComPtr<WUC::ICompositionBrush> brush;
-    colorBrush.As(&brush);
-    return brush;
-}
-
-static ComPtr<WUC::ICompositionBrush> CreateOpaqueThemeBrush(WUC::ICompositor* compositor) {
-    return CreateColorBrush(compositor, ABI::Windows::UI::Color{ 255, 32, 32, 32 });
 }
 
 static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
@@ -634,6 +645,7 @@ private:
         ComPtr<WUC::IVisual> spriteVisual;
         ComPtr<WUC::ICompositionBrush> cachedBlurBrush;
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
+        ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
     };
@@ -1002,6 +1014,7 @@ private:
         DetachAndReleaseSprite(entry);
         entry.cachedBlurBrush.Reset();
         entry.cachedAcrylicBrush.Reset();
+        entry.cachedOpaqueBrush.Reset();
         entry.sharedBackdrop.Reset();
         entry.compositor.Reset();
         entry.lastAppliedStyle = UINT32_MAX;
@@ -1071,19 +1084,21 @@ private:
             if (effStyle == leapaper::TAP_STYLE_BLUR) {
                 if (!entry.cachedBlurBrush) {
                     entry.cachedBlurBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), false);
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), BackdropBrushKind::Blur);
                 }
                 targetBrush = entry.cachedBlurBrush;
             } else if (effStyle == leapaper::TAP_STYLE_ACRYLIC) {
                 if (!entry.cachedAcrylicBrush) {
                     entry.cachedAcrylicBrush = CreateBackdropEffectBrush(
-                        entry.compositor.Get(), entry.sharedBackdrop.Get(), true);
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), BackdropBrushKind::Acrylic);
                 }
                 targetBrush = entry.cachedAcrylicBrush;
             } else if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
-                // CompositionColorBrush is trivial (no D2D shader); always create a fresh brush
-                // so switching Opaque -> Other -> Opaque never reuses a stale DWM brush.
-                targetBrush = CreateOpaqueThemeBrush(entry.compositor.Get());
+                if (!entry.cachedOpaqueBrush) {
+                    entry.cachedOpaqueBrush = CreateBackdropEffectBrush(
+                        entry.compositor.Get(), entry.sharedBackdrop.Get(), BackdropBrushKind::Opaque);
+                }
+                targetBrush = entry.cachedOpaqueBrush;
             }
 
             if (!targetBrush) {
