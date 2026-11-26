@@ -22,7 +22,6 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     int S(int px) const { return MulDiv(px, _dpi, 96); }
-    int MeasureTextWidth(HFONT font, const wchar_t* text) const;
     void RecreateFonts();
     void RebuildThemeBrushes();
     void LayoutAllControls();

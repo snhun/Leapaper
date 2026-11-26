@@ -51,15 +51,24 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
         CloseHandle(proc);
     }
 
-    size_t slot = nextEvict;
+    size_t slot = kCacheSize;
+    size_t freeOrExpiredSlot = kCacheSize;
     for (size_t i = 0; i < kCacheSize; ++i) {
-        if (cache[i].pid == 0 || cache[i].pid == pid || now >= cache[i].expireTick) {
+        if (cache[i].pid == pid) {
             slot = i;
             break;
         }
+        if (freeOrExpiredSlot == kCacheSize && (cache[i].pid == 0 || now >= cache[i].expireTick)) {
+            freeOrExpiredSlot = i;
+        }
     }
-    if (slot == nextEvict) {
-        nextEvict = (nextEvict + 1) % kCacheSize;
+    if (slot == kCacheSize) {
+        if (freeOrExpiredSlot != kCacheSize) {
+            slot = freeOrExpiredSlot;
+        } else {
+            slot = nextEvict;
+            nextEvict = (nextEvict + 1) % kCacheSize;
+        }
     }
     cache[slot].pid = pid;
     cache[slot].expireTick = now + kCacheTtlMs;

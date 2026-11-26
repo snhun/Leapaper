@@ -60,12 +60,6 @@ static BOOL CALLBACK EnumMonitorAutoHideProc(HMONITOR hMon, HDC, LPRECT lprcMon,
     return TRUE;
 }
 
-static BOOL CALLBACK CollectTopWindowsProc(HWND hwnd, LPARAM lParam) {
-    auto* list = reinterpret_cast<std::vector<HWND>*>(lParam);
-    list->push_back(hwnd);
-    return TRUE;
-}
-
 } // namespace
 
 class TaskbarManager::StartVisibilitySink final : public IAppVisibilityEvents {
@@ -366,7 +360,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
         ResetEvent(_tapRestoredEvt);
     }
 
-    if (!_resetting) {
+    if (!_resetting && _tapGeneration == 0) {
         Appearance initial{ _config.desktopStyle, !_config.hideTaskbarLine };
         PushTapState(initial, !_config.enabled, true);
     }
@@ -596,6 +590,11 @@ void TaskbarManager::OnTaskbarCreated() {
         CloseHandle(_tapAttachThread);
         _tapAttachThread = nullptr;
     }
+    if (_tapStopEvt) {
+        SetEvent(_tapStopEvt);
+        CloseHandle(_tapStopEvt);
+        _tapStopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
     if (_tapReadyEvt) {
         CloseHandle(_tapReadyEvt);
         _tapReadyEvt = nullptr;
@@ -625,11 +624,16 @@ void TaskbarManager::OnSettingChange(UINT uiAction, LPARAM lParam) {
     if (!_initialized) return;
     if (uiAction == SPI_SETWORKAREA) {
         ResetState();
-    } else if (uiAction == 0 && _config.enabled && lParam != 0) {
+    } else if (lParam != 0) {
         const wchar_t* section = reinterpret_cast<const wchar_t*>(lParam);
         if (_wcsicmp(section, L"ImmersiveColorSet") == 0) {
-            _isTaskbarDark = IsTaskbarDarkTheme();
-            RefreshAllAttributes(true);
+            const bool nextDark = IsTaskbarDarkTheme();
+            if (nextDark != _isTaskbarDark) {
+                _isTaskbarDark = nextDark;
+                if (_config.enabled) {
+                    RefreshAllAttributes(true);
+                }
+            }
         }
     }
 }
@@ -1051,6 +1055,7 @@ void TaskbarManager::ResetState() {
 
     _taskbars.clear();
     _peekActive = false;
+    _showingDesktop = false;
     StopStartMenuGuardTimer();
     CancelTransitionReassert();
     _startMenuOpen = false;
@@ -1089,14 +1094,14 @@ void TaskbarManager::ResetState() {
         ScanMaximizedWindows();
     }
 
-    if (xamlExplorerPid != 0 && _config.enabled) {
-        EnsureXamlTapAttached(xamlExplorerPid);
-    }
-
     _resetting = false;
 
     if (_config.enabled) {
+        InitTapIpc();
         RefreshAllAttributes(true);
+        if (xamlExplorerPid != 0) {
+            EnsureXamlTapAttached(xamlExplorerPid);
+        }
     }
 }
 
@@ -1107,21 +1112,24 @@ bool TaskbarManager::IsTrackedMaximized(HWND hwnd) const {
     return false;
 }
 
+BOOL CALLBACK TaskbarManager::EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam) {
+    auto* self = reinterpret_cast<TaskbarManager*>(lParam);
+    if (self->IsDesktopShellWindow(hwnd) && FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+        self->_showingDesktop = true;
+        return FALSE; // Windows behind Desktop (e.g., during Win+D Show Desktop) are occluded by Desktop
+    }
+    if (IsZoomed(hwnd) != FALSE && IsIconic(hwnd) == FALSE) {
+        self->InsertWindow(hwnd, false);
+    }
+    return TRUE;
+}
+
 void TaskbarManager::ScanMaximizedWindows() {
     for (auto& [mon, info] : _taskbars) {
         info.maximizedWindows.clear();
     }
-    std::vector<HWND> windows;
-    windows.reserve(64);
-    EnumWindows(CollectTopWindowsProc, reinterpret_cast<LPARAM>(&windows));
-    for (HWND w : windows) {
-        if (IsDesktopShellWindow(w) && FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
-            break; // Windows behind Desktop (e.g., during Win+D Show Desktop) are occluded by Desktop
-        }
-        if (IsZoomed(w) != FALSE && IsIconic(w) == FALSE) {
-            InsertWindow(w, false);
-        }
-    }
+    _showingDesktop = false;
+    EnumWindows(EnumMaximizedWindowsProc, reinterpret_cast<LPARAM>(this));
 }
 
 bool TaskbarManager::IsTrackedUserWindow(HWND hwnd) const {
@@ -1301,6 +1309,13 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
                 ScanMaximizedWindows();
                 RefreshAllAttributes(true);
                 ScheduleTransitionReassert();
+            } else if (_showingDesktop) {
+                const size_t beforeCount = TotalMaximizedCount();
+                ScanMaximizedWindows();
+                if (beforeCount != TotalMaximizedCount()) {
+                    RefreshAllAttributes(true);
+                    ScheduleTransitionReassert();
+                }
             } else {
                 const size_t beforeCount = TotalMaximizedCount();
                 PruneInvalidMaximizedWindows();

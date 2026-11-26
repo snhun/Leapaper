@@ -87,18 +87,31 @@ fs::path GetConfigFile() { return GetDataRoot() / L"config" / L"settings.ini"; }
 fs::path GetWallpapersDir() { return GetDataRoot() / L"wallpapers"; }
 fs::path GetLogsDir() { return GetDataRoot() / L"logs"; }
 
+static bool IsRelativeInsideRoot(const fs::path& rel) {
+    if (rel.empty() || rel == L".") return false;
+    const auto first = *rel.begin();
+    return first != L"..";
+}
+
 std::wstring ToPortablePath(const fs::path& fullPath) {
+    if (fullPath.empty()) return {};
+    // Fast lexical check avoids disk I/O for standard paths directly under GetAppRoot()
+    auto lexRel = fullPath.lexically_relative(GetAppRoot());
+    if (IsRelativeInsideRoot(lexRel)) {
+        auto s = lexRel.wstring();
+        std::replace(s.begin(), s.end(), L'\\', L'/');
+        return s;
+    }
     static const fs::path kCanonicalRoot = []() {
         std::error_code rootEc;
         auto r = fs::weakly_canonical(GetAppRoot(), rootEc);
         return rootEc ? GetAppRoot() : r;
     }();
     std::error_code ec;
-    const auto& root = kCanonicalRoot;
     auto target = fs::weakly_canonical(fullPath, ec);
     if (ec) return fullPath.wstring();
-    auto rel = fs::relative(target, root, ec);
-    if (!ec && !rel.empty() && rel.wstring().rfind(L"..", 0) != 0) {
+    auto rel = fs::relative(target, kCanonicalRoot, ec);
+    if (!ec && IsRelativeInsideRoot(rel)) {
         auto s = rel.wstring();
         std::replace(s.begin(), s.end(), L'\\', L'/');
         return s;

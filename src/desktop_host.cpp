@@ -45,10 +45,10 @@ static bool IsShellOrDesktopWindow(HWND hwnd, wchar_t* outCls = nullptr, int out
     wchar_t localBuf[64]{};
     wchar_t* buf = (outCls && outClsCap > 0) ? outCls : localBuf;
     int cap = (outCls && outClsCap > 0) ? outClsCap : 64;
-    if (GetClassNameW(hwnd, buf, cap) > 0) {
-        return IsShellOrOverlayClassName(buf);
+    if (GetClassNameW(hwnd, buf, cap) <= 0) {
+        return true;
     }
-    return false;
+    return IsShellOrOverlayClassName(buf);
 }
 
 static RECT GetVisualWindowRect(HWND hwnd) {
@@ -175,6 +175,7 @@ bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
     return false;
 }
 
+static bool g_slideshowChecked = false;
 static bool g_slideshowSuspended = false;
 static bool g_needRestoreSlideshow = false;
 
@@ -187,20 +188,23 @@ HWND GetCachedProgman() {
 }
 
 void SuspendSystemSlideshowIfActive() {
-    if (g_slideshowSuspended) return;
+    if (g_slideshowSuspended || g_slideshowChecked) return;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) || !dw) {
         return;
     }
     DESKTOP_SLIDESHOW_STATE state{};
-    if (SUCCEEDED(dw->GetStatus(&state)) && (state & DSS_ENABLED) && (state & DSS_SLIDESHOW)) {
-        if (SUCCEEDED(dw->Enable(FALSE))) {
-            g_slideshowSuspended = true;
-            g_needRestoreSlideshow = true;
-            // Persist marker so abnormal termination can be healed on next startup (BUG-12)
-            std::ofstream marker(GetSlideshowMarkerPath(), std::ios::binary | std::ios::trunc);
-            if (marker.is_open()) {
-                marker << "1\n";
+    if (SUCCEEDED(dw->GetStatus(&state))) {
+        g_slideshowChecked = true;
+        if ((state & DSS_ENABLED) && (state & DSS_SLIDESHOW)) {
+            if (SUCCEEDED(dw->Enable(FALSE))) {
+                g_slideshowSuspended = true;
+                g_needRestoreSlideshow = true;
+                // Persist marker so abnormal termination can be healed on next startup (BUG-12)
+                std::ofstream marker(GetSlideshowMarkerPath(), std::ios::binary | std::ios::trunc);
+                if (marker.is_open()) {
+                    marker << "1\n";
+                }
             }
         }
     }
@@ -213,6 +217,7 @@ void RestoreSystemSlideshow() {
     if (!g_needRestoreSlideshow && !hadMarker) return;
     g_needRestoreSlideshow = false;
     g_slideshowSuspended = false;
+    g_slideshowChecked = false;
     bool restored = false;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) && dw) {
@@ -232,6 +237,9 @@ void RecoverSuspendedSlideshowIfNeeded(bool restoreImmediately) {
     g_needRestoreSlideshow = true;
     if (restoreImmediately) {
         RestoreSystemSlideshow();
+    } else {
+        g_slideshowSuspended = true;
+        g_slideshowChecked = true;
     }
 }
 
@@ -249,8 +257,9 @@ void ResetDesktopHostCache() {
     g_cachedDefView = nullptr;
     g_cachedWorkerW = nullptr;
     g_isRaisedDesktop = false;
-    // Clear g_slideshowSuspended so Explorer restart re-checks slideshow, while preserving g_needRestoreSlideshow for exit.
+    // Clear g_slideshowSuspended/Checked so Explorer restart re-checks slideshow, while preserving g_needRestoreSlideshow for exit.
     g_slideshowSuspended = false;
+    g_slideshowChecked = false;
 }
 
 bool IsOnBatteryPower() {
@@ -307,8 +316,8 @@ static bool IsDesktopFocusWindow(HWND hwnd, HWND desktopTop) {
 static bool IsValidOccludingCandidate(HWND hwnd, wchar_t* outCls, int outClsCap) {
     if (IsShellOrDesktopWindow(hwnd, outCls, outClsCap)) return false;
     if (wcscmp(outCls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return false;
-    if (IsWindowCloakedAttr(hwnd)) return false;
     if (IsIgnoredOverlayProcess(hwnd, outCls)) return false;
+    if (IsWindowCloakedAttr(hwnd)) return false;
     return true;
 }
 

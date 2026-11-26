@@ -105,6 +105,7 @@ private:
     void InsertTaskbar(HMONITOR mon, HWND hwnd);
     void InsertWindow(HWND hwnd, bool refresh);
     void RemoveWindowFromAll(HWND hwnd, bool refresh);
+    static BOOL CALLBACK EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam);
     void ScanMaximizedWindows();
     void PruneInvalidMaximizedWindows();
     size_t TotalMaximizedCount() const;
@@ -143,6 +144,7 @@ private:
     bool _sessionLocked = false;
     bool _peekActive = false;
     bool _startMenuOpen = false;
+    bool _showingDesktop = false;
     bool _resetting = false;
     bool _isTaskbarDark = true;
     std::shared_ptr<TapAttachContext> _tapCtx;

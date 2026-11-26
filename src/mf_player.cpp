@@ -174,7 +174,14 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
     if (key.empty()) return;
     std::lock_guard<std::mutex> lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
-    if (g_cropCache.size() >= 256 && g_cropCache.find(key) == g_cropCache.end()) {
+    if (auto it = g_cropCache.find(key); it != g_cropCache.end()) {
+        if (std::fabs(it->second.left - rect.left) < 1e-5f &&
+            std::fabs(it->second.top - rect.top) < 1e-5f &&
+            std::fabs(it->second.right - rect.right) < 1e-5f &&
+            std::fabs(it->second.bottom - rect.bottom) < 1e-5f) {
+            return;
+        }
+    } else if (g_cropCache.size() >= 256) {
         g_cropCache.erase(g_cropCache.begin());
     }
     g_cropCache[key] = rect;
@@ -795,7 +802,7 @@ void MediaFoundationPlayer::OnMetadataReady() {
 void MediaFoundationPlayer::OnFirstFrameReady() {
     // Only reset device-lost recovery throttle once a frame actually decodes and renders (P0-6)
     _consecutiveErrorRecovers = 0;
-    BindDirectCompositionSurface(false);
+    BindDirectCompositionSurface(true);
     const uint32_t gen = _loadGeneration.load();
     if (_probedGeneration != gen && !_currentPath.empty()) {
         _probedGeneration = gen;
@@ -908,8 +915,8 @@ void MediaFoundationPlayer::TrimGpuMemory() {
 }
 
 void MediaFoundationPlayer::SetPaused(bool paused) {
-    if (!_engineEx || _paused.load() == paused) return;
-    _paused.store(paused);
+    if (_paused.exchange(paused) == paused) return;
+    if (!_engineEx) return;
     if (paused) {
         _engineEx->Pause();
     } else if (_hasVideo.load()) {

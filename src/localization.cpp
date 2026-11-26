@@ -1,14 +1,13 @@
 #include "localization.h"
 #include <windows.h>
 #include <string_view>
-#include <unordered_map>
 
 namespace leapaper {
 
 namespace {
 
 struct StrEntry {
-    const char* key;
+    std::string_view key;
     const wchar_t* zh;
     const wchar_t* en;
 };
@@ -23,10 +22,6 @@ constexpr StrEntry kStrings[] = {
     {"TrayUnmute", L"取消静音", L"Unmute"},
     {"TrayTaskbarMenu", L"任务栏透明", L"Taskbar Transparency"},
     {"TrayTbOff", L"系统默认", L"Windows Default"},
-    {"TrayTbClear", L"完全透明", L"Clear"},
-    {"TrayTbBlur", L"模糊", L"Blur"},
-    {"TrayTbAcrylic", L"亚克力", L"Acrylic"},
-    {"TrayAutoStart", L"开机自启", L"Start with Windows"},
     {"TrayExit", L"退出跃然壁纸", L"Exit Leapaper"},
     {"StatusRunning", L"运行中 · 硬件直出", L"Running · Hardware Accelerated"},
     {"StatusPaused", L"已暂停 · 低功耗待机", L"Paused · Low-Power Standby"},
@@ -47,7 +42,7 @@ constexpr StrEntry kStrings[] = {
     {"OptTbStart", L"开始菜单样式：", L"Start menu:"},
     {"OptTbHideLine", L"隐藏顶部分割线", L"Hide border line"},
     {"TbIconStyleLabel", L"任务栏图标样式：", L"Taskbar Icons:"},
-    {"TbIconAuto", L"跟随系统", L"System Default"},
+    {"TbIconAuto", L"跟随系统", L"Auto"},
     {"TbIconLight", L"浅色", L"Light"},
     {"TbIconDark", L"深色", L"Dark"},
     {"TbStyleNormal", L"系统默认", L"Normal"},
@@ -78,23 +73,19 @@ constexpr StrEntry kStrings[] = {
 bool IsChineseUi(const std::wstring& langPref) {
     if (langPref == L"zh-CN") return true;
     if (langPref == L"en-US") return false;
-    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+    static const bool s_sysZh = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE);
+    return s_sysZh;
 }
 
 const wchar_t* Tr(const char* key, const std::wstring& langPref) {
-    if (!key) return L"";
-    static const std::unordered_map<std::string_view, size_t> kIndex = []() {
-        std::unordered_map<std::string_view, size_t> m;
-        m.reserve(std::size(kStrings));
-        for (size_t i = 0; i < std::size(kStrings); ++i) {
-            m.emplace(kStrings[i].key, i);
+    if (!key || !*key) return L"";
+    const std::string_view target(key);
+    for (const auto& entry : kStrings) {
+        if (entry.key == target) {
+            return IsChineseUi(langPref) ? entry.zh : entry.en;
         }
-        return m;
-    }();
-    auto it = kIndex.find(key);
-    if (it == kIndex.end()) return L"";
-    const auto& entry = kStrings[it->second];
-    return IsChineseUi(langPref) ? entry.zh : entry.en;
+    }
+    return L"";
 }
 
 } // namespace leapaper

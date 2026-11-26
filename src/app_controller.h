@@ -11,6 +11,7 @@ static constexpr UINT WM_IMPORT_COPY_DONE = WM_APP + 40;
 struct ImportCopyDonePayload {
     std::filesystem::path src;
     std::filesystem::path dest;
+    bool succeeded = false;
 };
 
 class IAppController {
@@ -21,6 +22,7 @@ public:
     virtual std::shared_ptr<BOOL> BeginNewImportCancelFlag() = 0;
     virtual bool IsImportDestPending(const std::filesystem::path& dest) const = 0;
     virtual void ReserveImportDest(const std::filesystem::path& dest) = 0;
+    virtual void ReleaseImportDest(const std::filesystem::path& dest) = 0;
     virtual void TrackImportThread(HANDLE hThread) = 0;
     virtual bool IsEffectivelyPaused() const = 0;
     virtual bool HasActiveWallpaper() const = 0;
