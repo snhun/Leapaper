@@ -38,10 +38,13 @@ static bool IsWingetAvailable() {
 
 CodecCheckResult CheckVideoCodecs() {
     CodecCheckResult res;
-    res.codecs.push_back({ L"H.264 (MP4)", HasMfVideoDecoder(MFVideoFormat_H264), L"", false });
-    res.codecs.push_back({ L"HEVC (H.265)", HasMfVideoDecoder(MFVideoFormat_HEVC), L"9N4WGH0Z6VHQ", false });
-    res.codecs.push_back({ L"AV1", HasMfVideoDecoder(kSubtypeAV1), L"9MVZQVXJBQ9V", true });
-    res.codecs.push_back({ L"VP9 (WebM)", HasMfVideoDecoder(kSubtypeVP90), L"9N4D0MSMP0PT", true });
+    const HRESULT startup = MFStartup(MF_VERSION);
+    auto hasDecoder = [startup](const GUID& subtype) { return SUCCEEDED(startup) && HasMfVideoDecoder(subtype); };
+    res.codecs.push_back({ L"H.264 (MP4)", hasDecoder(MFVideoFormat_H264), L"", false });
+    res.codecs.push_back({ L"HEVC (H.265)", hasDecoder(MFVideoFormat_HEVC), L"9N4WGH0Z6VHQ", false });
+    res.codecs.push_back({ L"AV1", hasDecoder(kSubtypeAV1), L"9MVZQVXJBQ9V", true });
+    res.codecs.push_back({ L"VP9 (WebM)", hasDecoder(kSubtypeVP90), L"9N4D0MSMP0PT", true });
+    if (SUCCEEDED(startup)) MFShutdown();
     return res;
 }
 

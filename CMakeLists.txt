@@ -84,7 +84,6 @@ target_link_libraries(Leapaper PRIVATE
     uuid
     advapi32
     dwmapi
-    psapi
     wtsapi32
     mfplat
     mfreadwrite

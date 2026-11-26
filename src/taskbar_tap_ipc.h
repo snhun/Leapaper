@@ -67,7 +67,12 @@ inline uint64_t ComputeFileFnv64(const wchar_t* filePath) {
     uint64_t hash = 14695981039346656037ULL;
     uint8_t buf[16384];
     DWORD bytesRead = 0;
-    while (ReadFile(h, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+    for (;;) {
+        if (!ReadFile(h, buf, sizeof(buf), &bytesRead, nullptr)) {
+            CloseHandle(h);
+            return 0;
+        }
+        if (!bytesRead) break;
         for (DWORD i = 0; i < bytesRead; ++i) {
             hash ^= static_cast<uint64_t>(buf[i]);
             hash *= 1099511628211ULL;

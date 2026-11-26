@@ -1,10 +1,13 @@
 #include "settings_store.h"
 #include <windows.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <sstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -27,9 +30,10 @@ static std::string TrimAsciiWhitespace(const std::string& s) {
 static int ParseIntOrDefault(const std::string& s, int fallback, int minVal, int maxVal) {
     if (s.empty()) return fallback;
     char* end = nullptr;
+    errno = 0;
     long v = std::strtol(s.c_str(), &end, 10);
-    if (end == s.c_str() || *end != '\0') return fallback;
-    return std::clamp(static_cast<int>(v), minVal, maxVal);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0') return fallback;
+    return static_cast<int>(std::clamp(v, static_cast<long>(minVal), static_cast<long>(maxVal)));
 }
 
 static std::wstring GetCurrentExePath() {
@@ -41,7 +45,8 @@ static std::wstring GetCurrentExePath() {
             buf.resize(n);
             return buf;
         }
-        buf.resize(buf.size() * 2);
+        if (buf.size() == 32768) break;
+        buf.resize(std::min<size_t>(buf.size() * 2, 32768));
     }
     return {};
 }
@@ -130,7 +135,8 @@ std::vector<fs::path> ListLocalWallpapers() {
     std::error_code ec;
     auto dir = GetWallpapersDir();
     if (!fs::exists(dir, ec) || ec) return {};
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
         std::error_code fileEc;
         if (!entry.is_regular_file(fileEc) || fileEc) continue;
         auto ext = entry.path().extension().wstring();
@@ -159,10 +165,7 @@ AppSettings LoadSettings() {
     if (!in.is_open()) {
         std::error_code ec;
         const bool exists = fs::exists(cfgPath, ec);
-        if (!exists && !ec) {
-            SaveSettings(s);
-            return s;
-        }
+        if (!exists && !ec) return s;
         // File exists (or status uncertain, e.g. transiently locked by AV/sync tool): retry briefly without overwriting
         for (int attempt = 0; attempt < 3 && !in.is_open(); ++attempt) {
             Sleep(30);
@@ -221,9 +224,8 @@ void SaveSettings(const AppSettings& s) {
     const fs::path dst = GetConfigFile();
     fs::path tmp = dst;
     tmp += L".tmp";
+    std::ostringstream out;
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) return;
         out << "language=" << WideToUtf8(s.language) << "\n";
         out << "autoStart=" << (s.autoStart ? "1" : "0") << "\n";
         out << "mute=" << (s.mute ? "1" : "0") << "\n";
@@ -240,26 +242,55 @@ void SaveSettings(const AppSettings& s) {
         out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
         out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
         out << "taskbarHideLine=" << (s.taskbarHideLine ? "1" : "0") << "\n";
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            std::error_code ec;
-            fs::remove(tmp, ec);
-            return;
-        }
+    }
+    const auto bytes = std::move(out).str();
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        AppendLog(L"SettingsStore: could not create temporary settings file.");
+        return;
+    }
+    DWORD written = 0;
+    const auto length = static_cast<DWORD>(bytes.size());
+    const bool flushed = WriteFile(file, bytes.data(), length, &written, nullptr) && written == length && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!flushed) {
+        DeleteFileW(tmp.c_str());
+        AppendLog(L"SettingsStore: could not flush settings; kept the previous file.");
+        return;
     }
     bool moved = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
-        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
-        Sleep(20);
+        if (attempt < 2) Sleep(20);
     }
     if (!moved) {
         AppendLog(L"SettingsStore: MoveFileExW failed to commit settings.ini after retries.");
         std::error_code ec;
         fs::remove(tmp, ec);
+    }
+}
+
+void CleanInterruptedImports() {
+    std::error_code ec;
+    constexpr std::wstring_view prefix = L".leapaper-import-";
+    constexpr std::wstring_view suffix = L".tmp";
+    const auto isNumber = [](std::wstring_view part) {
+        return !part.empty() && part.size() <= 10 &&
+            std::all_of(part.begin(), part.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+    };
+    for (fs::directory_iterator it(GetWallpapersDir(), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().wstring();
+        if (!name.starts_with(prefix) || !name.ends_with(suffix) || name.size() <= prefix.size() + suffix.size()) continue;
+        const auto ids = std::wstring_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+        const auto split = ids.find(L'-');
+        if (split == std::wstring_view::npos || !isNumber(ids.substr(0, split)) || !isNumber(ids.substr(split + 1))) continue;
+        const auto attr = GetFileAttributesW(it->path().c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            DeleteFileW(it->path().c_str());
+        }
     }
 }
 

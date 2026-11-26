@@ -26,6 +26,8 @@ public:
     virtual void TrackImportThread(HANDLE hThread) = 0;
     virtual bool IsEffectivelyPaused() const = 0;
     virtual bool HasActiveWallpaper() const = 0;
+    virtual bool IsWallpaperLoading() const = 0;
+    virtual bool HasWallpaperError() const = 0;
     virtual bool ApplyWallpaper(const std::filesystem::path& fullPath) = 0;
     virtual void ToggleManualPause() = 0;
     virtual void SetAutoStart(bool enabled) = 0;

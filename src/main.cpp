@@ -10,7 +10,6 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
-#include <mfapi.h>
 #include <algorithm>
 #include <cwctype>
 #include <memory>
@@ -25,14 +24,13 @@ static constexpr UINT WM_TRAYICON = WM_APP + 1;
 static constexpr UINT WM_WAKE_SETTINGS = WM_APP + 2;
 static constexpr UINT WM_START_VISIBILITY = WM_APP + 3;
 static constexpr UINT WM_TAP_ATTACHED = WM_APP + 4;
+static constexpr UINT WM_START_BACKGROUND = WM_APP + 5;
 static constexpr UINT_PTR TIMER_WATCHDOG = 1;
 static constexpr UINT_PTR TIMER_EVAL_DEBOUNCE = 2;
 static constexpr UINT_PTR TIMER_IDLE_TRIM = 3;
 static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
-static constexpr UINT_PTR TIMER_STARTUP_TRIM = 6;
 static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
-static constexpr UINT_PTR TIMER_PREWARM_PLAYER = 8;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -45,16 +43,6 @@ enum TrayMenuId : UINT {
     IDM_AUTOSTART,
     IDM_EXIT
 };
-
-// Opt out of Windows 11 background EcoQoS & timer-resolution throttling so Media Foundation
-// loop markers and WinEvent/Taskbar callbacks execute without background throttling lag.
-static void DisableBackgroundPowerThrottling() {
-    PROCESS_POWER_THROTTLING_STATE pts{};
-    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-    pts.StateMask = 0;
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
-}
 
 static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
     TaskbarConfig cfg{};
@@ -76,10 +64,9 @@ public:
 
     bool Initialize() {
         // Request early WM_ENDSESSION notification before explorer.exe exits on shutdown/restart
-        SetProcessShutdownParameters(0x3FF, 0);
-        DisableBackgroundPowerThrottling();
+        SetProcessShutdownParameters(0x3FF, SHUTDOWN_NORETRY);
         _settings = LoadSettings();
-        SyncAutoStartRegistry(_settings.autoStart);
+        _confirmedWallpaper = _settings.activeWallpaper;
 
         _iconActive = LoadIconW(_hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
         _iconPaused = LoadIconW(_hInst, MAKEINTRESOURCEW(IDI_PAUSED_ICON));
@@ -94,10 +81,6 @@ public:
         RegisterClassExW(&wc);
 
         g_instance = this;
-        if (!CreateHostWindow()) {
-            g_instance = nullptr;
-            return false;
-        }
 
         WNDCLASSEXW twc{};
         twc.cbSize = sizeof(twc);
@@ -112,7 +95,7 @@ public:
             return false;
         }
 
-        WTSRegisterSessionNotification(_trayHwnd, NOTIFY_FOR_THIS_SESSION);
+        EnsureSessionNotification();
 
         _nid.cbSize = sizeof(_nid);
         _nid.hWnd = _trayHwnd;
@@ -125,36 +108,9 @@ public:
 
         _settingsWnd = std::make_unique<SettingsWindow>(_hInst, this);
 
-        EvaluateAutoPause(false);
-        auto active = ResolvePortablePath(_settings.activeWallpaper);
-        std::error_code existEc;
-        if (!active.empty() && fs::exists(active, existEc)) {
-            RecoverSuspendedSlideshowIfNeeded(false);
-            if (_player.Initialize(_hostHwnd, _settings.mute, _settings.volume) &&
-                _player.LoadFile(active.wstring(), IsEffectivelyPaused())) {
-                AttachWallpaperWithRetry(false);
-            } else {
-                AppendLog(L"Startup: failed to initialize/load saved activeWallpaper; skipping desktop attach.");
-            }
-        } else {
-            if (!_settings.activeWallpaper.empty()) {
-                _settings.activeWallpaper.clear();
-                SaveSettings(_settings);
-            }
-            RecoverSuspendedSlideshowIfNeeded(true);
-            // First launch (or deleted wallpaper): show Settings UI immediately, then pre-warm D3D11/MF
-            // while the user browses for a video so first playback starts immediately.
-            _settingsWnd->ShowOrActivate();
-            SetTimer(_trayHwnd, TIMER_PREWARM_PLAYER, 200, nullptr);
-        }
-
-        _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
-        SyncTaskbarKeepAliveTimer();
-
-        _lastAutoPauseMask = CurrentAutoPauseMask();
-        ApplyPauseState(false);
-        // Keep NORMAL priority during first-frame decode; drop to BELOW_NORMAL once Frame 0 is settled
-        SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
+        if (_settings.activeWallpaper.empty()) _settingsWnd->ShowOrActivate();
+        // Publish the tray/settings window before setup. No MF/D3D allocation on taskbar-only runs.
+        if (!PostMessageW(_trayHwnd, WM_START_BACKGROUND, 0, 0)) StartBackgroundServices();
         return true;
     }
 
@@ -169,18 +125,7 @@ public:
         if (_importCancelFlag) {
             InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
         }
-        if (!_importThreads.empty()) {
-            const DWORD count = static_cast<DWORD>(std::min<size_t>(_importThreads.size(), MAXIMUM_WAIT_OBJECTS));
-            WaitForMultipleObjects(count, _importThreads.data(), TRUE, 60);
-            TrackImportThread(nullptr);
-        }
-        if (_trayHwnd) {
-            MSG pending{};
-            while (PeekMessageW(&pending, _trayHwnd, WM_IMPORT_COPY_DONE, WM_IMPORT_COPY_DONE, PM_REMOVE)) {
-                std::unique_ptr<ImportCopyDonePayload> payload(reinterpret_cast<ImportCopyDonePayload*>(pending.lParam));
-                if (payload) ReleaseImportDest(payload->dest);
-            }
-        }
+        TrackImportThread(nullptr);
         _importCancelFlag = std::make_shared<BOOL>(FALSE);
         return _importCancelFlag;
     }
@@ -199,9 +144,8 @@ public:
         }
     }
     void TrackImportThread(HANDLE hThread) override {
-        const DWORD waitMs = hThread ? 0u : 15u;
         for (auto it = _importThreads.begin(); it != _importThreads.end(); ) {
-            if (WaitForSingleObject(*it, waitMs) == WAIT_OBJECT_0) {
+            if (WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
                 CloseHandle(*it);
                 it = _importThreads.erase(it);
             } else {
@@ -210,49 +154,51 @@ public:
         }
         if (hThread) _importThreads.push_back(hThread);
     }
-    bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked; }
-    bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
+    bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked || _systemSuspended; }
+    bool HasActiveWallpaper() const override { return _wallpaperLoaded; }
+    bool IsWallpaperLoading() const override { return _wallpaperLoaded && !_player.HasPresentedFrame(); }
+    bool HasWallpaperError() const override { return _wallpaperError; }
 
     bool ApplyWallpaper(const fs::path& fullPath) override {
         std::error_code ec;
-        if (!fs::exists(fullPath, ec) || ec) return false;
-        if (_trayHwnd) KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
-        if (!_player.Initialize(_hostHwnd, _settings.mute, _settings.volume)) {
-            AppendLog(L"ApplyWallpaper: MediaFoundationPlayer::Initialize failed.");
+        if (_shutdownDone) return false;
+        if (!fs::is_regular_file(fullPath, ec) || !PreparePlayer()) {
+            ShowWallpaperError();
+            AppendLog(L"ApplyWallpaper: media file unavailable or player initialization failed.");
             return false;
         }
-        const std::wstring prevWallpaper = _settings.activeWallpaper;
+        _wallpaperError = false;
         const bool prevManualPaused = _manualPaused;
         _manualPaused = false;
         EvaluateAutoPause(false);
-        // Kick off async MF source open/decode before desktop attachment and settings save.
         if (!_player.LoadFile(fullPath.wstring(), IsEffectivelyPaused())) {
-            _settings.activeWallpaper = prevWallpaper;
             _manualPaused = prevManualPaused;
-            AppendLog(L"ApplyWallpaper: LoadFile failed; keeping previous activeWallpaper.");
+            CheckSourceStatus();
+            ShowWallpaperError();
+            ApplyPauseState();
+            AppendLog(L"ApplyWallpaper: LoadFile failed to start.");
             return false;
         }
+        _wallpaperLoaded = true;
         _settings.activeWallpaper = ToPortablePath(fullPath);
-        AttachWallpaperWithRetry(false);
-        ApplyPauseState(false);
-        SaveSettings(_settings);
-        if (_trayHwnd) SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
+        // Keep the existing host and composition tree for ordinary source switches.
+        if (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd)) AttachWallpaperWithRetry(false);
+        ApplyPauseState();
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
         return true;
     }
 
     void ToggleManualPause() override {
+        if (!HasActiveWallpaper()) return;
         _manualPaused = !_manualPaused;
-        if (!_manualPaused) {
-            EvaluateAutoPause(false);
-        }
-        ApplyPauseState(false);
+        if (!_manualPaused) EvaluateAutoPause(false);
+        ApplyPauseState();
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
     }
 
     void SetAutoStart(bool enabled) override {
         _settings.autoStart = enabled;
-        SaveSettings(_settings);
+        SavePreferences();
         SyncAutoStartRegistry(enabled);
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(false);
     }
@@ -260,7 +206,7 @@ public:
     void SetVolumeLive(int volume, bool persist) override {
         _settings.volume = volume;
         _player.SetVolume(volume);
-        if (persist) SaveSettings(_settings);
+        if (persist) SavePreferences();
     }
 
     void ApplySettingsChanged(bool languageChanged) override {
@@ -268,7 +214,7 @@ public:
         SyncTaskbarKeepAliveTimer();
         _player.SetMuted(_settings.mute);
         _player.SetVolume(_settings.volume);
-        SaveSettings(_settings);
+        SavePreferences();
         SyncAutoPauseHooks();
         const uint8_t mask = CurrentAutoPauseMask();
         if (mask != _lastAutoPauseMask) {
@@ -281,21 +227,28 @@ public:
         }
     }
 
-    void Shutdown() {
+    void Shutdown(bool endingSession = false) {
         if (_shutdownDone) return;
         _shutdownDone = true;
         g_instance = nullptr;
         if (_importCancelFlag) {
             InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
         }
-        if (!_importThreads.empty()) {
-            const DWORD count = static_cast<DWORD>(std::min<size_t>(_importThreads.size(), MAXIMUM_WAIT_OBJECTS));
-            WaitForMultipleObjects(count, _importThreads.data(), TRUE, 500);
-            for (HANDLE h : _importThreads) {
-                if (h) CloseHandle(h);
-            }
-            _importThreads.clear();
+        if (_settingsWnd) _settingsWnd->PrepareForAppExit();
+        // Revert Explorer changes before video teardown, which can be delayed by a codec.
+        if (_hostAttached && _hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
+        _taskbar.Shutdown(endingSession);
+        RestoreSystemSlideshow();
+        if (_hostAttached) RefreshDesktopAfterDetach();
+
+        // Workers have independent state and write only to staging files until commit.
+        const ULONGLONG importDeadline = GetTickCount64() + (endingSession ? 100u : 500u);
+        for (HANDLE h : _importThreads) {
+            const ULONGLONG now = GetTickCount64();
+            WaitForSingleObject(h, now < importDeadline ? static_cast<DWORD>(importDeadline - now) : 0u);
+            CloseHandle(h);
         }
+        _importThreads.clear();
         _pendingImportDests.clear();
         UnhookUnifiedWinEvents();
         if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
@@ -305,26 +258,19 @@ public:
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
-            KillTimer(_trayHwnd, TIMER_STARTUP_TRIM);
             KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
-            KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
-            WTSUnRegisterSessionNotification(_trayHwnd);
+            if (_sessionRegistered) WTSUnRegisterSessionNotification(_trayHwnd);
             if (_trayIconAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &_nid);
                 _trayIconAdded = false;
             }
         }
-        _taskbar.Shutdown();
-        _settingsWnd.reset();
+        // Keep SettingsWindow alive until the outer message loop unwinds; its file picker can be modal.
         _player.Shutdown();
         if (_hostHwnd) {
-            ShowWindow(_hostHwnd, SW_HIDE);
-            SetParent(_hostHwnd, nullptr);
             DestroyWindow(_hostHwnd);
             _hostHwnd = nullptr;
         }
-        RestoreSystemSlideshow();
-        RefreshDesktopAfterDetach();
         if (_trayHwnd) {
             // Drain any queued WM_IMPORT_COPY_DONE payloads so no heap object leaks on exit
             MSG pending{};
@@ -337,6 +283,58 @@ public:
     }
 
 private:
+    void SavePreferences() const {
+        // A pending source must not replace the last known wallpaper on disk.
+        AppSettings snapshot = _settings;
+        snapshot.activeWallpaper = _confirmedWallpaper;
+        SaveSettings(snapshot);
+    }
+
+    void ShowWallpaperError() {
+        _wallpaperError = true;
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+    }
+
+    bool PreparePlayer() {
+        if ((!_hostHwnd || !IsWindow(_hostHwnd)) && !CreateHostWindow()) return false;
+        return _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
+    }
+
+    void EnsureSessionNotification() {
+        if (!_sessionRegistered) {
+            _sessionRegistered = WTSRegisterSessionNotification(_trayHwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
+        }
+    }
+
+    void StartBackgroundServices() {
+        if (_backgroundStarted) return;
+        _backgroundStarted = true;
+        _taskbar.Initialize(_trayHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
+        if (_sessionLocked || _systemSuspended) _taskbar.OnSessionLockChanged(true);
+        SyncTaskbarKeepAliveTimer();
+
+        const auto active = ResolvePortablePath(_settings.activeWallpaper);
+        if (!HasActiveWallpaper() && !active.empty()) {
+            std::error_code ec;
+            if (fs::is_regular_file(active, ec)) {
+                EvaluateAutoPause(false);
+                _wallpaperLoaded = PreparePlayer() && _player.LoadFile(active.wstring(), IsEffectivelyPaused());
+                if (_wallpaperLoaded) AttachWallpaperWithRetry(false);
+            }
+            if (!HasActiveWallpaper()) {
+                _wallpaperError = true;
+                AppendLog(L"Startup: saved wallpaper unavailable or could not be loaded.");
+                _settingsWnd->ShowOrActivate();
+            }
+        }
+        if (!HasActiveWallpaper() || !_hostAttached || IsEffectivelyPaused()) RestoreSystemSlideshow();
+        SyncAutoStartRegistry(_settings.autoStart);
+        CleanInterruptedImports();
+        _lastAutoPauseMask = CurrentAutoPauseMask();
+        ApplyPauseState();
+        if (_settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+    }
+
     uint8_t CurrentAutoPauseMask() const {
         return static_cast<uint8_t>(
             (_settings.pauseOnFullscreen ? 1u : 0u) |
@@ -357,10 +355,11 @@ private:
 
     void SyncAutoPauseHooks() {
         // Unified WinEvent router: register each global hook at most once across AutoPause & TaskbarManager (Sec 6.1)
-        const bool needAutoPause = HasActiveWallpaper() && !_manualPaused && !_sessionLocked && !_pausedByBattery &&
+        const bool interactive = !_sessionLocked && !_systemSuspended;
+        const bool needAutoPause = interactive && HasActiveWallpaper() && !_manualPaused && !_pausedByBattery &&
                                    (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
-        const bool needTbMax   = !_sessionLocked && _taskbar.NeedsDynamicMaxHooks();
-        const bool needTbStart = !_sessionLocked && _taskbar.NeedsDynamicStartHooks();
+        const bool needTbMax   = interactive && _taskbar.NeedsDynamicMaxHooks();
+        const bool needTbStart = interactive && _taskbar.NeedsDynamicStartHooks();
         _autoPauseHooksActive  = needAutoPause;
 
         constexpr DWORD kFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -384,7 +383,7 @@ private:
         syncHook(_destroyHook,  needTbMax || needTbStart,                  EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
         syncHook(_showHideHook, needTbMax || needTbStart,                  EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
         syncHook(_cloakHook,    needTbMax || needTbStart,                  EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
-        syncHook(_peekHook,     !_sessionLocked && _settings.taskbarEnabled, kEventSystemPeekStart, kEventSystemPeekEnd);
+        syncHook(_peekHook,     interactive && _settings.taskbarEnabled, kEventSystemPeekStart, kEventSystemPeekEnd);
 
         if (!needAutoPause && _trayHwnd && _evalPending) {
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
@@ -410,8 +409,7 @@ private:
         if (_taskbar.NeedsKeepAliveTimer()) {
             UINT nextMs = _taskbar.KeepAliveIntervalMs();
             if (_currentKeepAliveMs != nextMs) {
-                SetTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE, nextMs, nullptr);
-                _currentKeepAliveMs = nextMs;
+                _currentKeepAliveMs = SetTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE, nextMs, nullptr) ? nextMs : 0;
             }
         } else if (_currentKeepAliveMs != 0) {
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
@@ -440,16 +438,12 @@ private:
         return _hostHwnd != nullptr;
     }
 
-    bool EnsureHostAttached(bool forceReattach = false, bool recreateDCompTarget = false) {
+    bool EnsureHostAttached(bool recreateDCompTarget) {
         bool recreated = false;
         if (!_hostHwnd || !IsWindow(_hostHwnd)) {
             if (!CreateHostWindow()) return false;
             recreated = true;
             _hostAttached = false;
-            forceReattach = true;
-        }
-        if (!forceReattach && _hostAttached && IsWallpaperProperlyAttached(_hostHwnd)) {
-            return true;
         }
 
         _suppressSizeBind = true;
@@ -459,7 +453,7 @@ private:
             return false;
         }
 
-        SuspendSystemSlideshowIfActive();
+        if (_player.HasPresentedFrame()) SuspendSystemSlideshowIfActive();
         EnsureDesktopZOrder(_hostHwnd);
         InstallProgmanReorderHook();
         if (recreated) {
@@ -474,7 +468,7 @@ private:
 
     void AttachWallpaperWithRetry(bool recreateDCompTarget) {
         if (!HasActiveWallpaper()) return;
-        if (EnsureHostAttached(true, recreateDCompTarget)) {
+        if (EnsureHostAttached(recreateDCompTarget)) {
             if (_trayHwnd && _reattachTimerActive) {
                 KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
                 _reattachTimerActive = false;
@@ -488,10 +482,47 @@ private:
         }
         _pendingRecreateDComp = _pendingRecreateDComp || recreateDCompTarget;
         _reattachRetries = 0;
-        if (_trayHwnd) {
-            SetTimer(_trayHwnd, TIMER_REATTACH_RETRY, 500, nullptr);
-            _reattachTimerActive = true;
+        if (_trayHwnd && !_sessionLocked && !_systemSuspended) {
+            _reattachTimerActive = SetTimer(_trayHwnd, TIMER_REATTACH_RETRY, 500, nullptr) != 0;
         }
+    }
+
+    void CheckSourceStatus() {
+        if (!_player.IsSourceFailed() || !HasActiveWallpaper()) return;
+        AppendLog(L"Media Engine could not open the selected wallpaper or it contains no video track.");
+        if (!_lastPlayableWallpaper.empty() && _settings.activeWallpaper != _lastPlayableWallpaper) {
+            const auto fallback = ResolvePortablePath(_lastPlayableWallpaper);
+            _lastPlayableWallpaper.clear(); // do not loop if the previously playable source also fails
+            if (ApplyWallpaper(fallback)) return;
+        }
+        _wallpaperLoaded = false;
+        _confirmedWallpaper.clear();
+        _settings.activeWallpaper.clear();
+        SavePreferences();
+        _player.Shutdown();
+        _manualPaused = _autoPaused = _pausedByBattery = false;
+        KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
+        _reattachTimerActive = false;
+        if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+        if (_hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
+        _hostAttached = false;
+        RestoreSystemSlideshow();
+        RefreshDesktopAfterDetach();
+        ApplyPauseState();
+        ShowWallpaperError();
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
+    }
+
+    void OnWallpaperFirstFrame() {
+        _player.OnFirstFrameReady();
+        if (!HasActiveWallpaper() || !_player.HasPresentedFrame()) return;
+        _lastPlayableWallpaper = _settings.activeWallpaper;
+        if (_confirmedWallpaper != _lastPlayableWallpaper) {
+            _confirmedWallpaper = _lastPlayableWallpaper;
+            SavePreferences();
+        }
+        if (_hostAttached) SuspendSystemSlideshowIfActive();
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
     }
 
     void UpdateTrayIconAndTip() {
@@ -513,63 +544,69 @@ private:
         }
     }
 
-    void ApplyPauseState(bool immediateTrim) {
-        bool paused = IsEffectivelyPaused();
-        if (!paused && HasActiveWallpaper()) {
-            if (_hostAttached && IsWallpaperProperlyAttached(_hostHwnd)) {
-                EnsureDesktopZOrder(_hostHwnd);
-            } else if (!_reattachTimerActive) {
-                if (!EnsureHostAttached(false, false)) {
-                    AttachWallpaperWithRetry(true);
-                }
-            }
+    void ApplyPauseState(bool immediateTrim = false) {
+        const bool paused = IsEffectivelyPaused();
+        // Let pause/resume go straight to Media Engine before optional shell maintenance.
+        _player.SetPaused(paused || !HasActiveWallpaper());
+        if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
+            (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
+            AttachWallpaperWithRetry(true);
         }
-        _player.SetPaused(paused);
-        const bool needWatchdog = HasActiveWallpaper() || _settings.taskbarEnabled || !_trayIconAdded;
-        if (paused) {
-            if (immediateTrim) {
-                KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
-                _player.TrimGpuMemory();
-                TrimWorkingSet();
-            } else {
-                SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
-            }
-            // Keep low-frequency (30s) Explorer/tray health watchdog while paused (zero wakeups on lock/battery/idle) (BUG-06, OPT-2)
-            if (_sessionLocked || _pausedByBattery || !needWatchdog) {
-                KillTimer(_trayHwnd, TIMER_WATCHDOG);
-            } else {
-                SetTimer(_trayHwnd, TIMER_WATCHDOG, 30000, nullptr);
-            }
-            const bool needWindowPoll = (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
-            // Zero periodic wakeups when paused on battery (WM_POWERBROADCAST resumes immediately on AC)
-            if (_autoPaused && !_pausedByBattery && !_manualPaused && !_sessionLocked && needWindowPoll) {
-                SetTimer(_trayHwnd, TIMER_RESUME_POLL, 3000, nullptr);
-            } else {
-                KillTimer(_trayHwnd, TIMER_RESUME_POLL);
-            }
-        } else {
+        if (paused && HasActiveWallpaper() && immediateTrim) {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            _player.TrimGpuMemory();
+        } else if (paused && HasActiveWallpaper() && !_pauseApplied) {
+            SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
+        } else if (!paused) {
+            KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+        }
+        _pauseApplied = paused;
+
+        // The shell notifies us of Explorer restarts; the fallback only checks active wallpaper or a missing tray icon.
+        const bool needWatchdog = !_trayIconAdded || (HasActiveWallpaper() && !_pausedByBattery) ||
+            (!_sessionRegistered && (HasActiveWallpaper() || _settings.taskbarEnabled));
+        if (needWatchdog && !_systemSuspended && !_sessionLocked) {
+            SetTimer(_trayHwnd, TIMER_WATCHDOG, paused ? 30000u : 15000u, nullptr);
+        } else {
+            KillTimer(_trayHwnd, TIMER_WATCHDOG);
+        }
+        const bool needWindowPoll = _settings.pauseOnFullscreen || _settings.pauseOnMaximized;
+        if (HasActiveWallpaper() && _autoPaused && !_pausedByBattery && !_manualPaused &&
+            !_sessionLocked && !_systemSuspended && needWindowPoll) {
+            SetTimer(_trayHwnd, TIMER_RESUME_POLL, 3000, nullptr);
+        } else {
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
-            if (needWatchdog) {
-                SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
-            } else {
-                KillTimer(_trayHwnd, TIMER_WATCHDOG);
-            }
         }
         SyncAutoPauseHooks();
         UpdateTrayIconAndTip();
     }
 
+    void EnterQuietState() {
+        KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
+        _reattachTimerActive = false;
+        _taskbar.OnSessionLockChanged(true);
+        SyncTaskbarKeepAliveTimer();
+        ApplyPauseState(true);
+    }
+
+    void LeaveQuietState() {
+        EvaluateAutoPause(false);
+        if (HasActiveWallpaper()) AttachWallpaperWithRetry(true);
+        _taskbar.OnSessionLockChanged(false);
+        SyncTaskbarKeepAliveTimer();
+        ApplyPauseState();
+        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+    }
+
     void ScheduleDebouncedEval(bool trailingReset = false) {
-        if (!_trayHwnd || _sessionLocked) return;
+        if (!_trayHwnd || _sessionLocked || _systemSuspended) return;
         if (!_evalPending || trailingReset) {
-            _evalPending = true;
-            SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, trailingReset ? 200u : 150u, nullptr);
+            _evalPending = SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, trailingReset ? 200u : 150u, nullptr) != 0;
         }
     }
 
     void EvaluateAutoPause(bool applyImmediately = true) {
-        if (_sessionLocked) return;
+        if (_sessionLocked || _systemSuspended) return;
         HWND settingsHwnd = _settingsWnd ? _settingsWnd->Handle() : nullptr;
         const bool byBattery = (_settings.pauseOnBattery && IsOnBatteryPower());
         const bool shouldPause = byBattery ||
@@ -579,7 +616,7 @@ private:
         if (shouldPause != _autoPaused || (shouldPause && batteryChanged)) {
             _autoPaused = shouldPause;
             if (applyImmediately) {
-                ApplyPauseState(false);
+                ApplyPauseState();
                 if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
             }
         }
@@ -592,13 +629,14 @@ private:
         AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, Tr("TrayOpenSettings", lang));
         SetMenuDefaultItem(menu, IDM_OPEN_SETTINGS, FALSE);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_PAUSE, Tr(_manualPaused ? "TrayResume" : "TrayPause", lang));
+        AppendMenuW(menu, MF_STRING | (HasActiveWallpaper() ? MF_ENABLED : MF_GRAYED),
+                    IDM_PAUSE, Tr(_manualPaused ? "TrayResume" : "TrayPause", lang));
         AppendMenuW(menu, MF_STRING, IDM_MUTE, Tr(_settings.mute ? "TrayUnmute" : "TrayMute", lang));
 
         if (HMENU tbMenu = CreatePopupMenu()) {
             const bool tbOn = _settings.taskbarEnabled;
             const int tbStyle = _settings.taskbarDesktopStyle;
-            AppendMenuW(tbMenu, MF_STRING | ((!tbOn || tbStyle == 0) ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OFF, Tr("TrayTbOff", lang));
+            AppendMenuW(tbMenu, MF_STRING | (!tbOn ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OFF, Tr("TrayTbOff", lang));
             AppendMenuW(tbMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 1 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_CLEAR, Tr("TbStyleClear", lang));
             AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 2 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_BLUR, Tr("TbStyleBlur", lang));
@@ -621,7 +659,7 @@ private:
     }
 
     static void CALLBACK UnifiedWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
-        if (!g_instance || g_instance->_sessionLocked) return;
+        if (!g_instance || g_instance->_sessionLocked || g_instance->_systemSuspended) return;
 
         constexpr DWORD kEventSystemPeekStart = 0x0021;
         constexpr DWORD kEventSystemPeekEnd   = 0x0022;
@@ -675,16 +713,14 @@ private:
             switch (msg) {
             case WM_MF_META_READY:
                 g_instance->_player.OnMetadataReady();
+                g_instance->CheckSourceStatus();
                 return 0;
             case WM_MF_BIND_SURFACE:
-                if (wParam == 0) g_instance->_player.OnFirstFrameReady();
-                else g_instance->_player.BindDirectCompositionSurface(true);
-                return 0;
-            case WM_MF_LOOP_SEEK:
-                g_instance->_player.OnLoopMarker();
-                return 0;
-            case WM_MF_SEEKED:
-                g_instance->_player.OnSeekCompleted();
+                if (wParam == 0) {
+                    g_instance->OnWallpaperFirstFrame();
+                } else {
+                    g_instance->_player.BindDirectCompositionSurface(true);
+                }
                 return 0;
             case WM_MF_ENDED:
                 g_instance->_player.OnPlaybackEnded();
@@ -694,6 +730,7 @@ private:
                 return 0;
             case WM_MF_ERROR:
                 g_instance->_player.OnPlaybackError();
+                g_instance->CheckSourceStatus();
                 return 0;
             case WM_SIZE:
                 if (!g_instance->_suppressSizeBind && IsWindowVisible(hwnd)) {
@@ -713,23 +750,30 @@ private:
             g_instance->_lastTrayIcon = nullptr;
             g_instance->UpdateTrayIconAndTip();
             ResetDesktopHostCache();
-            if (g_instance->HasActiveWallpaper()) {
-                g_instance->AttachWallpaperWithRetry(true);
-            }
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
+            if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
+                g_instance->AttachWallpaperWithRetry(true);
+            }
             return 0;
         }
         if (!g_instance) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         switch (msg) {
+        case WM_START_BACKGROUND:
+            g_instance->StartBackgroundServices();
+            return 0;
         case WM_QUERYENDSESSION:
             return TRUE;
         case WM_ENDSESSION:
             if (wParam) {
-                g_instance->Shutdown();
+                g_instance->Shutdown(true);
                 PostQuitMessage(0);
             }
+            return 0;
+        case WM_CLOSE:
+            g_instance->Shutdown();
+            PostQuitMessage(0);
             return 0;
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP) g_instance->ShowTrayContextMenu();
@@ -757,10 +801,14 @@ private:
                 std::error_code eqEc;
                 const bool sameFile = !curResolved.empty() && fs::equivalent(curResolved, payload->src, eqEc) && !eqEc;
                 const bool samePath = !curResolved.empty() && (_wcsicmp(curResolved.c_str(), payload->src.c_str()) == 0);
-                if (sameFile || samePath) {
+                if (g_instance->HasActiveWallpaper() && (sameFile || samePath)) {
+                    const bool knownPlayable = g_instance->_lastPlayableWallpaper == g_instance->_settings.activeWallpaper;
                     g_instance->_settings.activeWallpaper = ToPortablePath(payload->dest);
+                    if (knownPlayable) {
+                        g_instance->_lastPlayableWallpaper = g_instance->_confirmedWallpaper = g_instance->_settings.activeWallpaper;
+                        g_instance->SavePreferences();
+                    }
                     g_instance->_player.UpdateCurrentPath(payload->dest.wstring());
-                    SaveSettings(g_instance->_settings);
                 }
                 if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
                     g_instance->_settingsWnd->SyncFromController(true);
@@ -770,7 +818,7 @@ private:
         }
         case WM_SETTINGCHANGE:
             if (wParam == SPI_SETDESKWALLPAPER) {
-                SuspendSystemSlideshowIfActive();
+                if (g_instance->_hostAttached && g_instance->_player.HasPresentedFrame()) SuspendSystemSlideshowIfActive();
                 if (!g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
                     if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
                 }
@@ -778,7 +826,7 @@ private:
             g_instance->_taskbar.OnSettingChange(static_cast<UINT>(wParam), lParam);
             return 0;
         case WM_DISPLAYCHANGE:
-            if (!g_instance->_sessionLocked) {
+            if (!g_instance->_sessionLocked && !g_instance->_systemSuspended) {
                 if (g_instance->HasActiveWallpaper()) {
                     g_instance->AttachWallpaperWithRetry(true);
                 }
@@ -793,30 +841,15 @@ private:
                 g_instance->EvaluateAutoPause();
             } else if (wParam == TIMER_RESUME_POLL) {
                 g_instance->EvaluateAutoPause();
-            } else if (wParam == TIMER_PREWARM_PLAYER) {
-                KillTimer(hwnd, TIMER_PREWARM_PLAYER);
-                if (!g_instance->HasActiveWallpaper() && g_instance->_hostHwnd) {
-                    g_instance->_player.Initialize(g_instance->_hostHwnd, g_instance->_settings.mute, g_instance->_settings.volume);
-                }
-            } else if (wParam == TIMER_STARTUP_TRIM) {
-                KillTimer(hwnd, TIMER_STARTUP_TRIM);
-                if (!g_instance->_priorityLowered) {
-                    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-                    g_instance->_priorityLowered = true;
-                }
-                TrimWorkingSet();
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
-                if (g_instance->IsEffectivelyPaused()) {
-                    g_instance->_player.TrimGpuMemory();
-                    TrimWorkingSet();
-                }
+                if (g_instance->IsEffectivelyPaused()) g_instance->_player.TrimGpuMemory();
             } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
                 g_instance->_taskbar.TickKeepAlive();
                 g_instance->SyncTaskbarKeepAliveTimer();
             } else if (wParam == TIMER_REATTACH_RETRY) {
                 if (!g_instance->HasActiveWallpaper() ||
-                    g_instance->EnsureHostAttached(true, g_instance->_pendingRecreateDComp)) {
+                    g_instance->EnsureHostAttached(g_instance->_pendingRecreateDComp)) {
                     KillTimer(hwnd, TIMER_REATTACH_RETRY);
                     g_instance->_reattachTimerActive = false;
                     g_instance->_reattachRetries = 0;
@@ -832,6 +865,7 @@ private:
                     AppendLog(L"Timed out re-attaching wallpaper host after Explorer/display change.");
                 }
             } else if (wParam == TIMER_WATCHDOG) {
+                g_instance->EnsureSessionNotification();
                 if (!g_instance->_trayIconAdded) {
                     g_instance->UpdateTrayIconAndTip();
                 }
@@ -843,11 +877,8 @@ private:
                         g_instance->_player.CommitSurface();
                     }
                 }
-                g_instance->_taskbar.CheckExplorerAlive();
-                g_instance->SyncTaskbarKeepAliveTimer();
-                if (++g_instance->_watchdogTicks >= 20) {
-                    g_instance->_watchdogTicks = 0;
-                    TrimWorkingSetIfAboveMb(48);
+                if (g_instance->_trayIconAdded && !g_instance->HasActiveWallpaper() && g_instance->_sessionRegistered) {
+                    KillTimer(hwnd, TIMER_WATCHDOG);
                 }
             }
             return 0;
@@ -855,58 +886,26 @@ private:
             if (wParam == PBT_APMPOWERSTATUSCHANGE) {
                 g_instance->EvaluateAutoPause();
             } else if (wParam == PBT_APMSUSPEND) {
-                // Release GPU/RAM cleanly before Modern Standby or sleep (P1-3)
-                g_instance->_player.SetPaused(true);
-                g_instance->_player.TrimGpuMemory();
-                TrimWorkingSet();
+                g_instance->_systemSuspended = true;
+                g_instance->EnterQuietState();
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                if (!g_instance->_sessionLocked) {
-                    const ULONGLONG now = GetTickCount64();
-                    if (now - g_instance->_lastPowerResumeTick >= 1500u) {
-                        g_instance->_lastPowerResumeTick = now;
-                        if (g_instance->HasActiveWallpaper()) {
-                            g_instance->AttachWallpaperWithRetry(true);
-                        }
-                        g_instance->_taskbar.OnDisplayChange();
-                        g_instance->SyncTaskbarKeepAliveTimer();
-                    }
-                    g_instance->EvaluateAutoPause(false);
-                    g_instance->ApplyPauseState(false);
+                // Windows can broadcast both resume messages for the same transition.
+                if (g_instance->_systemSuspended) {
+                    g_instance->_systemSuspended = false;
+                    if (!g_instance->_sessionLocked) g_instance->LeaveQuietState();
                 }
             }
-            return 0;
+            return TRUE;
         case WM_WTSSESSION_CHANGE:
             if (wParam == WTS_SESSION_LOCK || wParam == WTS_REMOTE_DISCONNECT) {
-                g_instance->_sessionLocked = true;
-                KillTimer(hwnd, TIMER_WATCHDOG);
-                KillTimer(hwnd, TIMER_EVAL_DEBOUNCE);
-                KillTimer(hwnd, TIMER_RESUME_POLL);
-                KillTimer(hwnd, TIMER_TASKBAR_KEEPALIVE);
-                KillTimer(hwnd, TIMER_STARTUP_TRIM);
-                KillTimer(hwnd, TIMER_REATTACH_RETRY);
-                KillTimer(hwnd, TIMER_PREWARM_PLAYER);
-                if (!g_instance->_priorityLowered) {
-                    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-                    g_instance->_priorityLowered = true;
+                if (!g_instance->_sessionLocked) {
+                    g_instance->_sessionLocked = true;
+                    g_instance->EnterQuietState();
                 }
-                g_instance->_currentKeepAliveMs = 0;
-                g_instance->_evalPending = false;
-                g_instance->_reattachTimerActive = false;
-                g_instance->_reattachRetries = 0;
-                g_instance->_taskbar.OnSessionLockChanged(true);
-                g_instance->ApplyPauseState(true);
             } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT) {
-                g_instance->_sessionLocked = false;
-                g_instance->EvaluateAutoPause(false);
-                if (g_instance->HasActiveWallpaper()) {
-                    // Use retry queue on unlock/RDP reconnect in case Progman/WorkerW is still initializing (BUG-07)
-                    g_instance->AttachWallpaperWithRetry(true);
-                }
-                g_instance->_taskbar.OnSessionLockChanged(false);
-                g_instance->SyncTaskbarKeepAliveTimer();
-                g_instance->ApplyPauseState(false);
-                if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
-                    g_instance->_settingsWnd->SyncStatusOnly();
+                if (g_instance->_sessionLocked) {
+                    g_instance->_sessionLocked = false;
+                    if (!g_instance->_systemSuspended) g_instance->LeaveQuietState();
                 }
             }
             return 0;
@@ -929,11 +928,7 @@ private:
                 g_instance->SetAutoStart(!g_instance->_settings.autoStart);
                 break;
             case IDM_EXIT:
-                // Prevent UAF if user exits from tray while GetOpenFileNameW modal dialog is active (P0-5)
-                if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsInModalDialog()) {
-                    g_instance->_settingsWnd->ShowOrActivate();
-                    break;
-                }
+                g_instance->Shutdown();
                 PostQuitMessage(0);
                 break;
             }
@@ -965,12 +960,13 @@ private:
     MediaFoundationPlayer _player;
     TaskbarManager _taskbar;
     std::unique_ptr<SettingsWindow> _settingsWnd;
-    std::shared_ptr<BOOL> _importCancelFlag = std::make_shared<BOOL>(FALSE);
+    std::shared_ptr<BOOL> _importCancelFlag;
     std::vector<HANDLE> _importThreads;
     std::unordered_map<std::wstring, uint32_t> _pendingImportDests;
-    ULONGLONG _lastPowerResumeTick = 0;
     HICON _lastTrayIcon = nullptr;
     std::wstring _lastTrayLang;
+    std::wstring _lastPlayableWallpaper;
+    std::wstring _confirmedWallpaper;
     bool _hostAttached = false;
     bool _suppressSizeBind = false;
     bool _pendingRecreateDComp = false;
@@ -979,13 +975,17 @@ private:
     bool _autoPaused = false;
     bool _pausedByBattery = false;
     bool _sessionLocked = false;
+    bool _systemSuspended = false;
+    bool _backgroundStarted = false;
+    bool _sessionRegistered = false;
+    bool _wallpaperLoaded = false;
+    bool _wallpaperError = false;
+    bool _pauseApplied = false;
     bool _evalPending = false;
     bool _autoPauseHooksActive = false;
-    bool _priorityLowered = false;
     bool _trayIconAdded = false;
     bool _shutdownDone = false;
     uint8_t _lastAutoPauseMask = 0;
-    uint8_t _watchdogTicks = 0;
     uint8_t _reattachRetries = 0;
 };
 
@@ -1001,8 +1001,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    HRESULT mfHr = MFStartup(MF_VERSION);
+    if (!hMutex) return 1;
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(coHr)) {
+        CloseHandle(hMutex);
+        return 1;
+    }
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
@@ -1019,8 +1023,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         app.Shutdown();
     }
 
-    if (SUCCEEDED(mfHr)) MFShutdown();
-    if (SUCCEEDED(coHr)) CoUninitialize();
-    if (hMutex) CloseHandle(hMutex);
+    CoUninitialize();
+    CloseHandle(hMutex);
     return 0;
 }

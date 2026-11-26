@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -21,7 +22,7 @@ static ComPtr<IDXGIAdapter1> FindAdapterForMonitor(HMONITOR targetMon) {
 
     for (UINT i = 0; ; ++i) {
         ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
 
         DXGI_ADAPTER_DESC1 adesc{};
         if (SUCCEEDED(adapter->GetDesc1(&adesc)) && (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
@@ -30,7 +31,7 @@ static ComPtr<IDXGIAdapter1> FindAdapterForMonitor(HMONITOR targetMon) {
 
         for (UINT o = 0; ; ++o) {
             ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(adapter->EnumOutputs(o, &output))) break;
             DXGI_OUTPUT_DESC odesc{};
             if (SUCCEEDED(output->GetDesc(&odesc)) && odesc.Monitor == targetMon) {
                 return adapter;
@@ -40,6 +41,18 @@ static ComPtr<IDXGIAdapter1> FindAdapterForMonitor(HMONITOR targetMon) {
     return nullptr;
 }
 
+// Drop engine notifications that are still queued for the source we are about to replace, so a
+// stale FIRSTFRAMEREADY/ENDED/ERROR from the outgoing video cannot be attributed to the new one
+// (matters when the user switches wallpapers quickly). Bounded: only engine messages are touched
+// and a runaway producer cannot stall the caller.
+static void DiscardQueuedEngineMessages(HWND hwnd) {
+    if (!hwnd) return;
+    MSG pending{};
+    for (int i = 0; i < 64; ++i) {
+        if (!PeekMessageW(&pending, hwnd, WM_MF_BIND_SURFACE, WM_MF_ERROR, PM_REMOVE)) break;
+    }
+}
+
 class DCompEngineNotify final : public IMFMediaEngineNotify {
     LONG _ref = 1;
     std::atomic<HWND> _notifyHwnd;
@@ -47,6 +60,9 @@ public:
     explicit DCompEngineNotify(HWND hwnd) : _notifyHwnd(hwnd) {}
 
     void Detach() { _notifyHwnd.store(nullptr); }
+    // Re-target notifications after the host window is swapped; keeps the engine (and its
+    // callback registration) alive instead of rebuilding it just to change the HWND.
+    void Attach(HWND hwnd) { _notifyHwnd.store(hwnd); }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -78,17 +94,10 @@ public:
         case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
             if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_BIND_SURFACE, 0, 0);
             break;
-        case MF_MEDIA_ENGINE_EVENT_TIMELINE_MARKER:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_LOOP_SEEK, 0, 0);
-            break;
-        case MF_MEDIA_ENGINE_EVENT_SEEKED:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_SEEKED, 0, 0);
-            break;
         case MF_MEDIA_ENGINE_EVENT_ENDED:
             if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ENDED, 0, 0);
             break;
         case MF_MEDIA_ENGINE_EVENT_ERROR:
-            AppendLog(L"Media Foundation playback error code: " + std::to_wstring(param1));
             if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ERROR, param1, 0);
             break;
         default:
@@ -126,7 +135,14 @@ static std::string BuildCropCacheKey(const std::wstring& path) {
     const long long mtimeTicks = ecTime ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
     std::string utf8 = WideToUtf8(p.filename().wstring());
     if (utf8.empty()) return {};
-    return utf8 + "|" + std::to_string(sz) + "|" + std::to_string(mtimeTicks);
+    // FNV-1a over the full path: two clips that share a name/size/timestamp in different folders
+    // must not share one cached letterbox rect. The filename stays in the key for readability.
+    uint64_t pathHash = 14695981039346656037ull;
+    for (const wchar_t ch : p.wstring()) {
+        pathHash ^= static_cast<uint64_t>(static_cast<uint32_t>(ch));
+        pathHash *= 1099511628211ull;
+    }
+    return utf8 + "|" + std::to_string(sz) + "|" + std::to_string(mtimeTicks) + "|" + std::to_string(pathHash);
 }
 
 static void EnsureCropCacheLoadedLocked() {
@@ -305,6 +321,19 @@ struct CropProbeWorkerArg {
     std::shared_ptr<SharedCropResult> state;
 };
 
+// Hold the probe back briefly so the freshly loaded video keeps CPU/GPU/disk to itself while its
+// first frame decodes. Sliced so a superseding load cancels the wait (and the wasted file open)
+// within ~50 ms instead of after the whole window.
+static bool WaitProbeStartWindow(const std::atomic<uint32_t>& activeGen, uint32_t jobGen) {
+    constexpr int kSlices = 4;
+    constexpr DWORD kSliceMs = 50;
+    for (int i = 0; i < kSlices; ++i) {
+        if (activeGen.load() != jobGen) return false;
+        Sleep(kSliceMs);
+    }
+    return activeGen.load() == jobGen;
+}
+
 static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
     std::unique_ptr<CropProbeWorkerArg> arg(reinterpret_cast<CropProbeWorkerArg*>(param));
     if (!arg || !arg->state) return 0;
@@ -331,6 +360,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 
         if (jobPath.empty() || state->activeGen.load() != jobGen) continue;
         if (FAILED(mfHr)) continue;
+        if (!WaitProbeStartWindow(state->activeGen, jobGen)) continue;
 
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(MFCreateAttributes(&attrs, 2)) && attrs) {
@@ -388,7 +418,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
             }
 
             ComPtr<IMFSample> sample;
-            for (int tries = 0; tries < 8; ++tries) {
+            for (int tries = 0; tries < 8 && state->activeGen.load() == jobGen; ++tries) {
                 DWORD flags = 0;
                 ComPtr<IMFSample> cur;
                 HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &cur);
@@ -505,7 +535,6 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 
     if (SUCCEEDED(mfHr)) MFShutdown();
     if (SUCCEEDED(coHr)) CoUninitialize();
-    HeapCompact(GetProcessHeap(), 0);
     return 0;
 }
 
@@ -518,10 +547,29 @@ MediaFoundationPlayer::~MediaFoundationPlayer() {
 }
 
 bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
-    if (_initialized) return true;
+    if (_initialized) {
+        // Already live: re-initializing must not throw away a working device/engine (that costs a
+        // full D3D + Media Foundation source rebuild). Only forward what may have changed.
+        SetMuted(muted);
+        SetVolume(volume);
+        return !hostHwnd || hostHwnd == _hostHwnd || RebindHost(hostHwnd);
+    }
+    if (!hostHwnd) return false;
+
+    _appShutdown.store(false);
     _hostHwnd = hostHwnd;
     _muted = muted;
     _volume = std::clamp(volume, 0, 100);
+
+    // The player owns the Media Foundation lifetime (reference counted, balanced in TearDown), so
+    // callers never have to sequence a process-wide MFStartup before the first Initialize.
+    if (!_mfStarted) {
+        if (FAILED(MFStartup(MF_VERSION))) {
+            AppendLog(L"MFStartup failed; Media Foundation playback unavailable.");
+            return false;
+        }
+        _mfStarted = true;
+    }
 
     UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
@@ -544,6 +592,7 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     }
     if (FAILED(hr)) {
         AppendLog(L"D3D11CreateDevice failed.");
+        TearDown();  // releases the MFStartup reference taken above
         return false;
     }
 
@@ -551,7 +600,7 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     if (SUCCEEDED(_d3dDevice.As(&mt))) mt->SetMultithreadProtected(TRUE);
 
     auto failInit = [this]() {
-        Shutdown();
+        TearDown();
         return false;
     };
 
@@ -600,9 +649,15 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     hr = factory->CreateInstance(0, attrs.Get(), &baseEngine);
     if (FAILED(hr) || FAILED(baseEngine.As(&_engineEx))) {
         AppendLog(L"IMFMediaEngineEx creation failed.");
+        baseEngine.Reset();
+        attrs.Reset();
+        factory.Reset();
         return failInit();
     }
 
+    baseEngine.Reset();
+    attrs.Reset();
+    factory.Reset();
     hr = _engineEx->EnableWindowlessSwapchainMode(TRUE);
     if (FAILED(hr)) {
         AppendLog(L"EnableWindowlessSwapchainMode failed.");
@@ -624,34 +679,78 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
 
 bool MediaFoundationPlayer::RebindHost(HWND newHostHwnd) {
     if (!newHostHwnd || !IsWindow(newHostHwnd)) return false;
-    std::wstring savedPath = _currentPath;
-    bool savedMuted = _muted;
-    int savedVol = _volume;
-    bool savedPaused = _paused.load();
-
-    Shutdown();
-    if (!Initialize(newHostHwnd, savedMuted, savedVol)) return false;
-    if (!savedPath.empty()) {
-        LoadFile(savedPath, savedPaused);
+    if (!_initialized && !_engineEx && _currentPath.empty()) {
+        // Nothing was ever asked to play (taskbar-only run): remember the host instead of spending a
+        // D3D device + MediaEngine on an idle pipeline. The next Initialize() builds it for real.
+        _hostHwnd = newHostHwnd;
+        return true;
     }
-    return true;
+    // Fast path: the MediaEngine, its windowless swapchain and the D3D/DComp device are not owned
+    // by the HWND, so a host swap only needs a new composition target plus a rebind. That keeps
+    // the decoder, audio and crop rect alive across an Explorer restart instead of restarting
+    // playback with a black flash. Any failure falls back to the original full rebuild.
+    if (RetargetComposition(newHostHwnd)) return true;
+    return RebuildPipeline(newHostHwnd);
 }
 
 bool MediaFoundationPlayer::RecreateDCompTarget() {
     if (!_initialized || !_hostHwnd || !IsWindow(_hostHwnd)) return false;
     if (RecoverIfDeviceLost()) return true;
-    if (!_dcompDevice || !_dcompVisual) return false;
+    if (RetargetComposition(_hostHwnd)) return true;
+    return RebuildPipeline(_hostHwnd);
+}
 
+bool MediaFoundationPlayer::RetargetComposition(HWND newHostHwnd) {
+    if (!newHostHwnd || !IsWindow(newHostHwnd)) return false;
+    if (!_initialized || !_engineEx || !_dcompDevice || !_dcompVisual) return false;
+
+    // Release the old target first: one visual can only be rooted in a single composition tree, and
+    // this keeps the proven recreate order. Any failure leaves it to the caller to rebuild.
     _dcompTarget.Reset();
-    if (FAILED(_dcompDevice->CreateTargetForHwnd(_hostHwnd, TRUE, &_dcompTarget))) {
-        return RebindHost(_hostHwnd);
-    }
-    if (FAILED(_dcompTarget->SetRoot(_dcompVisual.Get()))) {
-        return RebindHost(_hostHwnd);
-    }
+    ComPtr<IDCompositionTarget> newTarget;
+    if (FAILED(_dcompDevice->CreateTargetForHwnd(newHostHwnd, TRUE, &newTarget)) || !newTarget) return false;
+    if (FAILED(newTarget->SetRoot(_dcompVisual.Get()))) return false;
+    _dcompTarget = newTarget;
+
+    _hostHwnd = newHostHwnd;
+    if (_notify) _notify->Attach(newHostHwnd);
+
+    // The cached surface belongs to the old composition tree: rebuild it from the engine's live
+    // swapchain so no visual keeps pointing at a destroyed target.
+    _dcompSurface.Reset();
     _lastBoundHandle = nullptr;
+    _lastWidth = 0;
+    _lastHeight = 0;
+    _lastVideoW = 0;
+    _lastVideoH = 0;
     BindDirectCompositionSurface(true);
-    return true;
+    if (_dcompSurface) return true;
+
+    // Either nothing was ever presented (paused before the first frame) or the host has no client
+    // area yet: retargeting is complete and the next FORMATCHANGE/FIRSTFRAMEREADY binds the surface.
+    HANDLE hSwapchain = nullptr;
+    const bool engineHasSwapchain =
+        SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&hSwapchain)) &&
+        hSwapchain != nullptr && hSwapchain != INVALID_HANDLE_VALUE;
+    RECT client{};
+    const bool hostHasClientArea =
+        GetClientRect(newHostHwnd, &client) && client.right > client.left && client.bottom > client.top;
+    return !engineHasSwapchain || !hostHasClientArea;
+}
+
+bool MediaFoundationPlayer::RebuildPipeline(HWND hostHwnd) {
+    if (!hostHwnd || !IsWindow(hostHwnd)) return false;
+    const std::wstring savedPath = _currentPath;
+    const bool savedMuted = _muted;
+    const int savedVol = _volume;
+    const bool savedPaused = _paused.load();
+
+    TearDown();
+    if (!Initialize(hostHwnd, savedMuted, savedVol)) {
+        _sourceFailed.store(true);
+        return false;
+    }
+    return savedPath.empty() || LoadFile(savedPath, savedPaused);
 }
 
 bool MediaFoundationPlayer::RecoverIfDeviceLost() {
@@ -659,33 +758,38 @@ bool MediaFoundationPlayer::RecoverIfDeviceLost() {
         return false;
     }
     AppendLog(L"D3D11 device lost after fullscreen/standby; rebuilding DirectComposition pipeline.");
-    HWND host = _hostHwnd;
-    std::wstring savedPath = _currentPath;
-    bool savedMuted = _muted;
-    int savedVol = _volume;
-    bool savedPaused = _paused.load();
+    return RebuildPipeline(_hostHwnd);
+}
 
-    Shutdown();
-    if (!Initialize(host, savedMuted, savedVol)) {
-        return false;
-    }
-    if (!savedPath.empty()) {
-        LoadFile(savedPath, savedPaused);
-    }
-    return true;
+bool MediaFoundationPlayer::TryRestartPlayback() {
+    if (_appShutdown.load() || _shuttingDown.load()) return false;
+    if (_currentPath.empty() || !_hostHwnd || !IsWindow(_hostHwnd)) return false;
+    const ULONGLONG now = GetTickCount64();
+    if (_lastRestartAttemptTick != 0 && now - _lastRestartAttemptTick < 3000u) return false;
+    _lastRestartAttemptTick = now;
+    AppendLog(L"Playback pipeline is idle; rebuilding engine for: " + _currentPath);
+    return RebuildPipeline(_hostHwnd);
 }
 
 void MediaFoundationPlayer::OnPlaybackError() {
-    if (_shuttingDown.load() || !_d3dDevice) return;
-    if (_d3dDevice->GetDeviceRemovedReason() == S_OK) return;
-    const ULONGLONG now = GetTickCount64();
-    if (now - _lastErrorRecoverTick < 5000u) {
-        if (++_consecutiveErrorRecovers > 2u) return;
-    } else {
-        _consecutiveErrorRecovers = 1u;
+    if (_shuttingDown.load() || !_engineEx || !_hasVideo.load()) return;
+    if (_d3dDevice && FAILED(_d3dDevice->GetDeviceRemovedReason())) {
+        const ULONGLONG now = GetTickCount64();
+        if (_lastErrorRecoverTick && now - _lastErrorRecoverTick < 5000u) {
+            if (++_consecutiveErrorRecovers > 2u) return;
+        } else {
+            _consecutiveErrorRecovers = 1u;
+        }
+        _lastErrorRecoverTick = now;
+        RecoverIfDeviceLost();
+        return;
     }
-    _lastErrorRecoverTick = now;
-    RecoverIfDeviceLost();
+    // A notification queued during a switch may belong to the previous source.
+    ComPtr<IMFMediaError> error;
+    if (SUCCEEDED(_engineEx->GetError(&error)) && error && error->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR) {
+        _sourceFailed.store(true);
+        AppendLog(L"Media Foundation playback error code: " + std::to_wstring(error->GetErrorCode()));
+    }
 }
 
 void MediaFoundationPlayer::UpdateCurrentPath(const std::wstring& newPath) {
@@ -695,41 +799,49 @@ void MediaFoundationPlayer::UpdateCurrentPath(const std::wstring& newPath) {
 }
 
 bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused) {
-    if (!_engineEx || path.empty()) return false;
+    if (path.empty()) return false;
+    if (!_engineEx) {
+        // Nothing to load into (never initialized, or a rebuild failed): report the failure instead
+        // of leaving the previous "has video" state behind.
+        _hasVideo.store(false);
+        _presentedFrame.store(false);
+        _sourceFailed.store(true);
+        return false;
+    }
+    BSTR bstr = SysAllocString(path.c_str());
+    if (!bstr) return false;
     _lastBoundHandle = nullptr;
     _lastWidth = 0;
     _lastHeight = 0;
     _lastVideoW = 0;
     _lastVideoH = 0;
-    _duration = 0.0;
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
     const uint32_t gen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(gen);
-    if (LookupCropCache(path, _contentCrop)) {
-        _probedGeneration = gen;
-    }
-    _engineEx->CancelTimelineMarkerTimer();
+    // Per-source state starts clean and is only advanced by events of the source about to be set.
+    _presentedFrame.store(false);
+    _sourceFailed.store(false);
     _engineEx->SetAutoPlay(startPaused ? FALSE : TRUE);
+    DiscardQueuedEngineMessages(_hostHwnd);
 
-    BSTR bstr = SysAllocString(path.c_str());
-    if (!bstr) return false;
     HRESULT hr = _engineEx->SetSource(bstr);
     SysFreeString(bstr);
     if (FAILED(hr)) {
         _hasVideo.store(false);
+        _sourceFailed.store(true);
         AppendLog(L"IMFMediaEngine::SetSource failed for: " + path);
         return false;
+    }
+
+    // Let the asynchronous source open start before consulting the border cache.
+    if (LookupCropCache(path, _contentCrop)) {
+        _probedGeneration = gen;
     }
 
     _currentPath = path;
     _hasVideo.store(true);
     _paused.store(startPaused);
-    _engineEx->SetLoop(TRUE);
-    if (startPaused) {
-        _engineEx->Pause();
-    } else {
-        _engineEx->Play();
-    }
+    // SetSource respects SetAutoPlay. Start/pause explicitly only on a user or power transition.
     return true;
 }
 
@@ -786,22 +898,24 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
     BindDirectCompositionSurface(true);
 }
 
-void MediaFoundationPlayer::ArmPreEosLoopMarker() {
-    if (!_engineEx || !std::isfinite(_duration) || _duration <= 0.5) return;
-    double target = std::max(0.1, _duration - 0.10);
-    _engineEx->SetTimelineMarkerTimer(target);
-}
-
 void MediaFoundationPlayer::OnMetadataReady() {
-    if (!_engineEx) return;
-    _duration = _engineEx->GetDuration();
-    ArmPreEosLoopMarker();
-    BindDirectCompositionSurface(true);
+    if (!_engineEx || !_hasVideo.load()) return;
+    if (!_engineEx->HasVideo()) {
+        _engineEx->Pause();
+        _sourceFailed.store(true);
+        return;
+    }
+    BindDirectCompositionSurface();
 }
 
 void MediaFoundationPlayer::OnFirstFrameReady() {
-    // Only reset device-lost recovery throttle once a frame actually decodes and renders (P0-6)
+    if (!_engineEx || !_hasVideo.load() || !_engineEx->HasVideo()) return;
+    // Only reset device-lost recovery throttle once a frame actually decodes.
     _consecutiveErrorRecovers = 0;
+    _lastRestartAttemptTick = 0;
+    // A decoded frame proves the source is playable (including after device loss).
+    _sourceFailed.store(false);
+    _presentedFrame.store(true);
     BindDirectCompositionSurface(true);
     const uint32_t gen = _loadGeneration.load();
     if (_probedGeneration != gen && !_currentPath.empty()) {
@@ -810,26 +924,29 @@ void MediaFoundationPlayer::OnFirstFrameReady() {
     }
 }
 
-void MediaFoundationPlayer::OnLoopMarker() {
-    if (_engineEx && !_paused.load() && _hasVideo.load() && std::isfinite(_duration) && _duration > 0.5) {
-        _engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
-    }
+// Status semantics (both are per-load and only meaningful until the next LoadFile/Shutdown):
+//  * HasPresentedFrame(): false right after LoadFile() (also after Shutdown/TearDown and after a
+//    rebuild that failed to load), set on the first MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY of the
+//    current source. It means "this source produced a decoded frame for the swapchain", not "the
+//    frame is visible on screen" (Z-order/DWM are the host's business). A queued notification from
+//    a source that was superseded microseconds earlier can advance it by one message.
+//  * IsSourceFailed(): true when opening or playing the current source failed (SetSource error,
+//    Media Foundation error, no video stream, or failed rebuild); cleared by
+//    the next LoadFile and by a successful first frame (so a recovered device loss is not sticky).
+// "Neither flag set" is the normal loading state: the caller should keep waiting.
+bool MediaFoundationPlayer::HasPresentedFrame() const {
+    return _presentedFrame.load(std::memory_order_acquire);
 }
 
-void MediaFoundationPlayer::OnSeekCompleted() {
-    if (_engineEx && !_paused.load() && _hasVideo.load() && std::isfinite(_duration) && _duration > 0.5) {
-        double now = _engineEx->GetCurrentTime();
-        if (std::isfinite(now) && now < _duration * 0.75) {
-            ArmPreEosLoopMarker();
-        }
-    }
+bool MediaFoundationPlayer::IsSourceFailed() const {
+    return _sourceFailed.load(std::memory_order_acquire);
 }
 
 void MediaFoundationPlayer::OnPlaybackEnded() {
-    if (_engineEx && !_paused.load() && _hasVideo.load()) {
+    // Native looping avoids pre-emptively flushing the decoder and cutting off the end of the video.
+    if (_engineEx && !_paused.load() && _hasVideo.load() && _engineEx->IsEnded()) {
         _engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
         _engineEx->Play();
-        ArmPreEosLoopMarker();
     }
 }
 
@@ -837,7 +954,7 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
     if (!_engineEx || !_dcompDevice || !_dcompVisual || !_hostHwnd) return;
 
     RECT rc{};
-    GetClientRect(_hostHwnd, &rc);
+    if (!GetClientRect(_hostHwnd, &rc)) return;
     const LONG dstW = rc.right - rc.left;
     const LONG dstH = rc.bottom - rc.top;
     if (dstW <= 0 || dstH <= 0) return;
@@ -848,7 +965,15 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
         vidH = 0;
     }
 
-    if (!forceUpdate && _lastBoundHandle != nullptr &&
+    HANDLE hSwapchain = nullptr;
+    const bool hasSwapchain =
+        SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&hSwapchain)) &&
+        hSwapchain != nullptr && hSwapchain != INVALID_HANDLE_VALUE;
+
+    // The swapchain handle is part of the cache key: the engine can hand out a new windowless
+    // swapchain without changing the output geometry (format change, device reset, resume from
+    // standby), and a geometry-only check would then skip the rebind and keep a dead surface.
+    if (!forceUpdate && hasSwapchain && hSwapchain == _lastBoundHandle &&
         dstW == _lastWidth && dstH == _lastHeight &&
         vidW == _lastVideoW && vidH == _lastVideoH) {
         return;
@@ -885,18 +1010,18 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
         _lastVideoH = vidH;
     }
 
-    HANDLE hSwapchain = nullptr;
-    if (SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&hSwapchain)) &&
-        hSwapchain != nullptr && hSwapchain != INVALID_HANDLE_VALUE) {
+    if (hasSwapchain) {
         if (hSwapchain != _lastBoundHandle) {
-            _dcompSurface.Reset();
-            _lastBoundHandle = nullptr;
-            if (SUCCEEDED(_dcompDevice->CreateSurfaceFromHandle(hSwapchain, &_dcompSurface))) {
-                _dcompVisual->SetContent(_dcompSurface.Get());
+            // Keep the previous surface alive until the new one is proven usable: a failed
+            // CreateSurfaceFromHandle must not leave the visual permanently empty.
+            ComPtr<IUnknown> newSurface;
+            if (SUCCEEDED(_dcompDevice->CreateSurfaceFromHandle(hSwapchain, &newSurface)) && newSurface &&
+                SUCCEEDED(_dcompVisual->SetContent(newSurface.Get()))) {
+                _dcompSurface = newSurface;
                 _lastBoundHandle = hSwapchain;
             }
         }
-        _dcompDevice->Commit();
+        if (_dcompSurface) _dcompDevice->Commit();
     } else if (forceUpdate) {
         _dcompDevice->Commit();
     }
@@ -915,17 +1040,27 @@ void MediaFoundationPlayer::TrimGpuMemory() {
 }
 
 void MediaFoundationPlayer::SetPaused(bool paused) {
-    if (_paused.exchange(paused) == paused) return;
-    if (!_engineEx) return;
+    const bool wasPaused = _paused.exchange(paused);
+    if (wasPaused == paused && (paused || _engineEx)) return;
     if (paused) {
-        _engineEx->Pause();
-    } else if (_hasVideo.load()) {
-        if (RecoverIfDeviceLost()) return;
-        if (!_engineEx) return;
-        _engineEx->Play();
-        BindDirectCompositionSurface(true);
-        ArmPreEosLoopMarker();
+        if (_engineEx) _engineEx->Pause();
+        return;
     }
+    if (_appShutdown.load()) return;
+    if (!_engineEx) {
+        // A previous device-lost recovery may have failed outright, leaving no engine at all.
+        // Retry a full rebuild (throttled) so the desktop does not stay black until the user
+        // re-applies the wallpaper.
+        TryRestartPlayback();
+        return;
+    }
+    if (_d3dDevice && FAILED(_d3dDevice->GetDeviceRemovedReason())) {
+        RecoverIfDeviceLost();
+        return;
+    }
+    if (!_engineEx || !_hasVideo.load()) return;  // no source loaded yet: LoadFile applies autoplay
+    _engineEx->Play();
+    BindDirectCompositionSurface();
 }
 
 void MediaFoundationPlayer::SetMuted(bool muted) {
@@ -946,6 +1081,11 @@ void MediaFoundationPlayer::OnResize() {
 }
 
 void MediaFoundationPlayer::Shutdown() {
+    // Later calls are harmless (including the destructor after explicit shutdown).
+    if (!_appShutdown.exchange(true)) TearDown();
+}
+
+void MediaFoundationPlayer::TearDown() {
     _shuttingDown.store(true);
     const uint32_t nextGen = ++_loadGeneration;
     if (_cropState) {
@@ -955,23 +1095,28 @@ void MediaFoundationPlayer::Shutdown() {
     }
     if (!_cropProbeThreads.empty()) {
         const DWORD count = static_cast<DWORD>(std::min<size_t>(_cropProbeThreads.size(), MAXIMUM_WAIT_OBJECTS));
-        WaitForMultipleObjects(count, _cropProbeThreads.data(), TRUE, 1500);
+        if (WaitForMultipleObjects(count, _cropProbeThreads.data(), TRUE, 1500) == WAIT_TIMEOUT) {
+            // Probe threads only touch shared_ptr state and post through IsWindow(), so a straggler
+            // stays safe; just make the stall diagnosable.
+            AppendLog(L"Border crop probe thread still running at teardown; continuing.");
+        }
         for (HANDLE h : _cropProbeThreads) {
             if (h) CloseHandle(h);
         }
         _cropProbeThreads.clear();
     }
     _hasVideo.store(false);
+    _presentedFrame.store(false);
     _paused.store(true);
     if (_notify) {
         _notify->Detach();
         _notify.Reset();
     }
     if (_engineEx) {
-        _engineEx->CancelTimelineMarkerTimer();
         _engineEx->Shutdown();
         _engineEx.Reset();
     }
+    // All Media Foundation objects (engine, device manager) must be released before MFShutdown().
     _dcompSurface.Reset();
     _dcompVisual.Reset();
     _dcompTarget.Reset();
@@ -984,6 +1129,13 @@ void MediaFoundationPlayer::Shutdown() {
     _lastVideoW = 0;
     _lastVideoH = 0;
     _initialized = false;
+    if (_mfStarted) {
+        _mfStarted = false;
+        MFShutdown();
+    }
+    // Only an application-level Shutdown() leaves the player latched as down; an internal rebuild
+    // (device lost, host swap) must keep event handling and recovery alive.
+    if (!_appShutdown.load()) _shuttingDown.store(false);
 }
 
 } // namespace leapaper

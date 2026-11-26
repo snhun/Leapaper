@@ -1,27 +1,38 @@
 # 跃然壁纸 (Leapaper)
 
-## 中文简介
+## 功能
 
-**跃然壁纸 (Leapaper)** 是一款面向 Windows 11 的轻量、绿色免安装本地视频动态壁纸与任务栏透明软件。采用纯 C++20 / Win32、Windows 原生 Media Foundation（`IMFMediaEngineEx`）与 **DirectComposition 无窗口交换链直出**架构，无 .NET 或第三方运行库依赖。
+**跃然壁纸（Leapaper）**是面向 Windows 11 x64 的便携软件，支持本地视频动态壁纸和任务栏透明。使用 C++20、Win32、Media Foundation 与 DirectComposition，无需安装 .NET 或第三方运行库。将程序和配套 DLL 放在同一可写文件夹内即可使用。
 
-- **低开销硬件直出与可靠恢复**：采用 `EnableWindowlessSwapchainMode` + `WS_EX_NOREDIRECTIONBITMAP` + 低 GPU 线程优先级（`SetGPUThreadPriority(-5)`、`SetMaximumFrameLatency(1)`），播放期自动无损探测并裁剪视频自带黑边/白边以等比全屏铺满，自动暂停系统壁纸幻灯片防止切图闪烁（退出或关机自动恢复），兼容 Windows 11 24H2+ Raised Desktop 层级守护、片尾预跳转无缝循环、D3D11 设备丢失自恢复以及 Explorer 重启后的自动重试挂载与合成目标重建。
-- **Windows 11 原生 XAML TAP 任务栏透明引擎**：
-  - **纯 Windows SDK 编译 `LeapaperTaskbarTAP.dll`**：参考 TranslucentTB 通过 `ICompositor2::CreateBackdropBrush` 与高斯模糊合成管线持久复用合成画刷，支持系统默认 / 完全透明 / 模糊 / 亚克力、隐藏顶部分割线及独立切换跟随系统 / 浅色 / 深色任务栏图标；空闲零唤醒，退出时通过还原确认握手即时释放 IPC 映射，异常崩溃亦可自动还原。
-  - **按需动态切换**：支持按显示器独立追踪的事件驱动最大化窗口样式与开始菜单样式（默认关闭、开启时事件驱动）。
-- **绿色免安装**：所有配置（`data/config/settings.ini`，原子写入）、本地壁纸库（`data/wallpapers/`，相对路径保存）与日志均存于软件同目录。
-- **省电熔断与显存裁剪**：支持独占/无边框全屏、最大化遮挡、电池供电与锁屏自动暂停；暂停 10 秒或锁屏自动调用 `IDXGIDevice3::Trim()` 释放空闲显存。
-- **解码依赖检测与一键安装**：内置 H.264 / HEVC / AV1 / VP9 系统解码器检测，缺失时一键调用 `winget` 或 Microsoft Store 安装官方扩展。
+- **视频壁纸**：支持 MP4、MOV、MKV、WebM 和 WMV，实际可播格式取决于系统解码器。通过无窗口交换链输出，按画面比例铺满桌面；识别到内嵌黑边或白边时自动裁边。新视频出首帧后才保存为启动壁纸，读取失败时优先回到本次运行中上一个已成功播放的视频。
+- **任务栏透明**：「启用任务栏透明」与默认桌面效果在同一区域。关闭后保留所选样式，再次启用不必重选。可选完全透明、模糊、亚克力或系统默认，另有图标样式、顶部分割线和按最大化窗口／开始菜单切换样式。高级模糊效果的开销高于完全透明。
+- **暂停策略**：全屏、最大化窗口、电池供电可分别设置为自动暂停；锁屏和休眠也暂停。仅使用任务栏时不会初始化视频解码或 D3D 播放管线。
+- **退出与恢复**：正常退出、注销或系统关机时尝试还原 Explorer 任务栏和 Windows 幻灯片。强制结束、系统崩溃或突然断电时无法执行退出代码；下次从同一便携目录启动时会检查恢复标记和未完成的导入，不覆盖现有壁纸文件。
+- **便携数据**：配置、壁纸库和日志在程序旁的 `data/` 目录。移动便携目录时请一起保留；不用为设置升级删除旧 INI。
 
-## English Introduction
+## English
 
-**Leapaper (跃然壁纸)** is a lightweight, zero-install portable live video wallpaper and taskbar transparency app for Windows 11. Built purely in C++20 / Win32 with Windows Media Foundation (`IMFMediaEngineEx`) and **DirectComposition windowless swapchain**, it requires no .NET or third-party runtimes.
+Leapaper is a portable Windows 11 x64 live wallpaper and taskbar transparency app built with C++20, Win32, Media Foundation and DirectComposition. Keep the app and its companion DLL together in a writable folder.
 
-- **Low-Overhead Hardware Scanout & Recovery**: Uses DirectComposition windowless swapchain with low GPU thread priority (`SetGPUThreadPriority(-5)`, `SetMaximumFrameLatency(1)`), primary-monitor DXGI adapter binding, automatic letterbox/pillarbox border cropping with aspect-preserving center fill, automatic Windows Slideshow suspension (restored on exit/shutdown), Raised Desktop Z-order guard, pre-EOS timeline-marker looping, D3D11 device-lost recovery, and automatic retry + DirectComposition target recovery after Explorer restarts.
-- **Native Windows 11 XAML TAP Taskbar Transparency**:
-  - **Pure Windows SDK `LeapaperTaskbarTAP.dll`**: Uses `ICompositor2::CreateBackdropBrush` with cached composition brushes (Normal / Clear / Blur / Acrylic + hide top border line + System Default / Light / Dark taskbar icons), zero idle wakeups, clean restore-ack handshake on exit (zero lingering IPC mapping), and automatic stock restoration on crash.
-  - **On-Demand Dynamic Modes**: Event-driven per-monitor Maximized Window and Start Menu styles.
-- **Portable Storage & Power Guard**: Stores config (atomic writes), wallpapers, and logs beside the executable; auto-pauses on fullscreen, maximized windows, battery, or lock screen with `IDXGIDevice3::Trim()` after 10 seconds idle or on lock.
+- Local videos use a windowless swapchain, native looping and optional automatic border cropping. A new startup selection is saved only after a decoded frame, and a failed switch can fall back to the last playable wallpaper in the current run.
+- **Enable taskbar transparency** controls the desktop effect and keeps your selection when turned off. Clear, blur, acrylic and system defaults are available, with optional Start menu and maximized-window styles. The video pipeline is not initialized for taskbar-only use.
+- Explorer appearance and slideshow settings are restored on normal exit or session end when possible. After an abrupt stop, the next launch from the same folder processes recovery markers and partially imported files.
 
-## Build & Release (GitHub Actions)
+## Build & Release
 
-Run **Actions → Build & Release** manually (`workflow_dispatch`) to compile the x64 portable ZIP (`Leapaper.exe` + `LeapaperTaskbarTAP.dll`) and optionally publish a GitHub Release with `SHA256SUMS.txt`.
+Build with Visual Studio (C++ desktop workload), a Windows 11 SDK and CMake 3.24 or later:
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel
+```
+
+The **Build & Release** workflow can also be run manually in GitHub Actions to build the portable ZIP and optionally publish a versioned release with SHA-256 checksums.
+
+## Windows regression checklist / Windows 回归清单
+
+1. 确认首次启动能打开设置，关闭透明时效果下拉变灰、重新开启时恢复原值。切换中英文；在 125% 或更高 DPI、较小工作区测试滚动和 Tab 焦点。
+2. 播放两个编码或分辨率不同的本地视频；多次切换，暂停至少 10 秒后恢复。再试损坏视频，确认旧壁纸可回退且重开后仍加载最后可播选择。
+3. 启用透明和动态样式，在双屏间移动最大化窗口、切换开始菜单；分别检查 Explorer 重启、锁屏解锁、休眠唤醒及正常退出之后的外观。
+4. 系统设置为幻灯片时检查正常退出／注销是否还原。在测试虚拟机或单独测试用户会话中，模拟进程强制结束，再从同一目录启动验证恢复。不要在真实设备上通过拔电测试。
+5. 对比性能时，在相同硬件、电源方案、视频、分辨率和任务栏样式下进行多次冷启动和切换，记录首帧时间、CPU/GPU、专用显存和进程专用内存；不要只比较被清空的工作集。

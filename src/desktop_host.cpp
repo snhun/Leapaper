@@ -2,14 +2,12 @@
 #include "settings_store.h"
 #include "win_utils.h"
 #include <dwmapi.h>
-#include <psapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cwchar>
 #include <filesystem>
-#include <fstream>
 
 namespace fs = std::filesystem;
 
@@ -88,7 +86,7 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     // child WorkerW wallpaper layer yet until 0x052C is sent.
     if (!ctx.defView || !ctx.workerW) {
         DWORD_PTR result = 0;
-        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL | SMTO_ABORTIFHUNG, 1000, &result);
+        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_BLOCK | SMTO_ABORTIFHUNG, 150, &result);
         progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
         if (progmanRaised) {
             ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -144,8 +142,8 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         styleChanged = true;
     }
     UINT swpFlags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (styleChanged ? SWP_FRAMECHANGED : 0u);
-    SetWindowPos(wallpaperHwnd, g_isRaisedDesktop ? ctx.defView : nullptr, 0, 0, vw, vh, swpFlags);
-    return GetParent(wallpaperHwnd) == targetParent;
+    return GetParent(wallpaperHwnd) == targetParent &&
+        SetWindowPos(wallpaperHwnd, g_isRaisedDesktop ? ctx.defView : nullptr, 0, 0, vw, vh, swpFlags);
 }
 
 bool IsWallpaperProperlyAttached(HWND wallpaperHwnd) {
@@ -177,7 +175,6 @@ bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
 
 static bool g_slideshowChecked = false;
 static bool g_slideshowSuspended = false;
-static bool g_needRestoreSlideshow = false;
 
 static fs::path GetSlideshowMarkerPath() {
     return GetDataRoot() / L"config" / L".slideshow_suspended";
@@ -187,68 +184,65 @@ HWND GetCachedProgman() {
     return g_cachedProgman;
 }
 
+// Record our intent on disk before touching a per-user Explorer setting. If the
+// portable folder is read-only, leave the slideshow alone rather than risk
+// making a change we couldn't discover after a crash or power loss.
+static bool WriteSlideshowMarker(const fs::path& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    constexpr char marker[] = "1\n";
+    DWORD written = 0;
+    const bool committed = WriteFile(file, marker, sizeof(marker) - 1, &written, nullptr) &&
+                           written == sizeof(marker) - 1 && FlushFileBuffers(file);
+    CloseHandle(file);
+    return committed;
+}
+
 void SuspendSystemSlideshowIfActive() {
     if (g_slideshowSuspended || g_slideshowChecked) return;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
-    if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) || !dw) {
+    if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw)))) return;
+    DESKTOP_SLIDESHOW_STATE state{};
+    if (FAILED(dw->GetStatus(&state))) return;
+    g_slideshowChecked = true;
+    const fs::path marker = GetSlideshowMarkerPath();
+    if (!(state & DSS_ENABLED) || !(state & DSS_SLIDESHOW)) {
+        // A previous run may have suspended this same slideshow.
+        g_slideshowSuspended = (state & DSS_SLIDESHOW) && GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
         return;
     }
-    DESKTOP_SLIDESHOW_STATE state{};
-    if (SUCCEEDED(dw->GetStatus(&state))) {
-        g_slideshowChecked = true;
-        if ((state & DSS_ENABLED) && (state & DSS_SLIDESHOW)) {
-            if (SUCCEEDED(dw->Enable(FALSE))) {
-                g_slideshowSuspended = true;
-                g_needRestoreSlideshow = true;
-                // Persist marker so abnormal termination can be healed on next startup (BUG-12)
-                std::ofstream marker(GetSlideshowMarkerPath(), std::ios::binary | std::ios::trunc);
-                if (marker.is_open()) {
-                    marker << "1\n";
-                }
-            }
-        }
+    if (!WriteSlideshowMarker(marker)) {
+        AppendLog(L"Slideshow: could not persist recovery marker; leaving system wallpaper unchanged.");
+        return;
     }
+    // If Explorer reports an error without guaranteeing no side effect, retain the marker for recovery.
+    g_slideshowSuspended = SUCCEEDED(dw->Enable(FALSE));
 }
 
 void RestoreSystemSlideshow() {
-    std::error_code ec;
-    const fs::path markerPath = GetSlideshowMarkerPath();
-    const bool hadMarker = fs::exists(markerPath, ec) && !ec;
-    if (!g_needRestoreSlideshow && !hadMarker) return;
-    g_needRestoreSlideshow = false;
     g_slideshowSuspended = false;
     g_slideshowChecked = false;
-    bool restored = false;
+    const fs::path marker = GetSlideshowMarkerPath();
+    if (GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES) return;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
-    if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) && dw) {
-        restored = SUCCEEDED(dw->Enable(TRUE));
-    }
-    if (hadMarker && restored) {
-        fs::remove(markerPath, ec);
-    } else if (!restored) {
-        g_needRestoreSlideshow = true;
-    }
-}
-
-void RecoverSuspendedSlideshowIfNeeded(bool restoreImmediately) {
-    std::error_code ec;
-    const fs::path markerPath = GetSlideshowMarkerPath();
-    if (!fs::exists(markerPath, ec) || ec) return;
-    g_needRestoreSlideshow = true;
-    if (restoreImmediately) {
-        RestoreSystemSlideshow();
-    } else {
-        g_slideshowSuspended = true;
-        g_slideshowChecked = true;
+    if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw)))) return;
+    DESKTOP_SLIDESHOW_STATE state{};
+    if (FAILED(dw->GetStatus(&state))) return;
+    // Do not change a newer system preference if the user switched away from slideshow.
+    if (!(state & DSS_SLIDESHOW) || (state & DSS_ENABLED) || SUCCEEDED(dw->Enable(TRUE))) {
+        if (!DeleteFileW(marker.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            AppendLog(L"Slideshow: could not remove recovery marker.");
+        }
     }
 }
 
 void RefreshDesktopAfterDetach() {
     if (g_cachedProgman && IsWindow(g_cachedProgman)) {
-        RedrawWindow(g_cachedProgman, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        RedrawWindow(g_cachedProgman, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
     if (g_cachedWorkerW && IsWindow(g_cachedWorkerW)) {
-        RedrawWindow(g_cachedWorkerW, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        RedrawWindow(g_cachedWorkerW, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
@@ -257,7 +251,7 @@ void ResetDesktopHostCache() {
     g_cachedDefView = nullptr;
     g_cachedWorkerW = nullptr;
     g_isRaisedDesktop = false;
-    // Clear g_slideshowSuspended/Checked so Explorer restart re-checks slideshow, while preserving g_needRestoreSlideshow for exit.
+    // Explorer may have re-enabled the slideshow; recheck on next attachment.
     g_slideshowSuspended = false;
     g_slideshowChecked = false;
 }
@@ -405,21 +399,6 @@ bool IsDesktopOccluded(HWND hostHwnd, HWND settingsHwnd, bool checkFullscreen, b
     CombinedOcclusionCtx ctx{ hostHwnd, settingsHwnd, desktopTop, effCheckFs, checkMaximized, false };
     EnumWindows(EnumCombinedOcclusionProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.occluded;
-}
-
-void TrimWorkingSet() {
-    HeapCompact(GetProcessHeap(), 0);
-    EmptyWorkingSet(GetCurrentProcess());
-}
-
-void TrimWorkingSetIfAboveMb(size_t thresholdMb) {
-    PROCESS_MEMORY_COUNTERS pmc{};
-    pmc.cb = sizeof(pmc);
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
-        if (pmc.WorkingSetSize > thresholdMb * 1024u * 1024u) {
-            TrimWorkingSet();
-        }
-    }
 }
 
 bool IsWindowsDarkTheme() {

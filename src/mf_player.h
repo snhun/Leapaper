@@ -15,8 +15,6 @@ namespace leapaper {
 static constexpr UINT WM_MF_BIND_SURFACE = WM_APP + 10;
 static constexpr UINT WM_MF_META_READY   = WM_APP + 11;
 static constexpr UINT WM_MF_ENDED        = WM_APP + 12;
-static constexpr UINT WM_MF_LOOP_SEEK    = WM_APP + 13;
-static constexpr UINT WM_MF_SEEKED       = WM_APP + 14;
 static constexpr UINT WM_MF_CROP_READY   = WM_APP + 15;
 static constexpr UINT WM_MF_ERROR        = WM_APP + 16;
 
@@ -36,8 +34,6 @@ public:
     void OnMetadataReady();
     void OnFirstFrameReady();
     void OnPlaybackEnded();
-    void OnLoopMarker();
-    void OnSeekCompleted();
     void OnCropReady(uint32_t generation);
     void OnPlaybackError();
     void BindDirectCompositionSurface(bool forceUpdate = false);
@@ -49,9 +45,17 @@ public:
     void TrimGpuMemory();
     void Shutdown();
 
+    // Read-only status for callers that must wait for real output before touching system state.
+    // Both are per-load and thread-safe; semantics are documented in mf_player.cpp.
+    bool HasPresentedFrame() const;
+    bool IsSourceFailed() const;
+
 private:
     bool RecoverIfDeviceLost();
-    void ArmPreEosLoopMarker();
+    bool RetargetComposition(HWND newHostHwnd);
+    bool RebuildPipeline(HWND hostHwnd);
+    bool TryRestartPlayback();
+    void TearDown();
     void StartBorderCropProbe(const std::wstring& path, uint32_t generation);
 
     HWND _hostHwnd = nullptr;
@@ -60,8 +64,10 @@ private:
     bool _muted = true;
     int _volume = 35;
     std::atomic<bool> _hasVideo{ false };
+    // Per-load status: cleared when a new source is loaded, advanced by Media Foundation events.
+    std::atomic<bool> _presentedFrame{ false };
+    std::atomic<bool> _sourceFailed{ false };
     std::wstring _currentPath;
-    double _duration = 0.0;
     HANDLE _lastBoundHandle = nullptr;
     LONG _lastWidth = 0;
     LONG _lastHeight = 0;
@@ -70,8 +76,13 @@ private:
     std::atomic<uint32_t> _loadGeneration{ 0 };
     uint32_t _probedGeneration = 0;
     ULONGLONG _lastErrorRecoverTick = 0;
+    ULONGLONG _lastRestartAttemptTick = 0;
     uint8_t _consecutiveErrorRecovers = 0;
     std::atomic<bool> _shuttingDown{ false };
+    // Set only by the public Shutdown() (application teardown). Internal rebuilds use TearDown(),
+    // which must not permanently disable recovery/surface work the way an app exit does.
+    std::atomic<bool> _appShutdown{ false };
+    bool _mfStarted = false;
     MFVideoNormalizedRect _contentCrop{ 0.0f, 0.0f, 1.0f, 1.0f };
     std::shared_ptr<SharedCropResult> _cropState;
     std::vector<HANDLE> _cropProbeThreads;

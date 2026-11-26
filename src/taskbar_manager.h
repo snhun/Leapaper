@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -47,8 +48,8 @@ public:
     TaskbarManager(const TaskbarManager&) = delete;
     TaskbarManager& operator=(const TaskbarManager&) = delete;
 
-    bool Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config);
-    void Shutdown();
+    bool Initialize(HWND ownerHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config);
+    void Shutdown(bool endingSession = false);
 
     bool NeedsDynamicMaxHooks() const { return _initialized && _config.enabled && _config.dynamicMaximized; }
     bool NeedsDynamicStartHooks() const { return _initialized && _config.enabled && _config.dynamicStart; }
@@ -61,19 +62,13 @@ public:
     void OnSettingChange(UINT uiAction, LPARAM lParam);
     void OnSessionLockChanged(bool locked);
     void OnStartMenuVisibilityChanged(bool visible);
-    void CheckExplorerAlive();
     void TickKeepAlive();
     bool NeedsKeepAliveTimer() const;
     UINT KeepAliveIntervalMs() const;
 
 private:
-    struct TaskbarInfo {
-        HWND taskbarWindow = nullptr;
-        HWND peekWindow = nullptr;
-    };
-
     struct MonitorInfo {
-        TaskbarInfo taskbar;
+        HWND taskbarWindow = nullptr;
         std::unordered_set<HWND> maximizedWindows;
     };
 
@@ -86,11 +81,10 @@ private:
     struct TapAttachContext;
     struct TapAttachWorkerArg;
 
-    void ResetState();
+    void ResetState(bool attach = true);
     void ReturnToStock(bool hostExiting = false);
     void RefreshAllAttributes(bool force = false);
     Appearance ResolveAppearance(HMONITOR mon, const MonitorInfo& info) const;
-    void ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show);
 
     // Windows 11 XAML TAP IPC & async attachment
     bool InitTapIpc();
@@ -99,7 +93,7 @@ private:
     bool SyncExplorerTapState(bool throttled);
     bool EnsureXamlTapAttached(DWORD explorerPid);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false,
-                      const std::vector<TapMonitorEntry>* monitorEntries = nullptr);
+                      std::span<const TapMonitorEntry> monitorEntries = {});
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
     void InsertTaskbar(HMONITOR mon, HWND hwnd);
@@ -108,7 +102,6 @@ private:
     static BOOL CALLBACK EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam);
     void ScanMaximizedWindows();
     void PruneInvalidMaximizedWindows();
-    size_t TotalMaximizedCount() const;
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
     HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
@@ -135,7 +128,6 @@ private:
     static inline TaskbarManager* s_instance = nullptr;
 
     HWND _ownerHwnd = nullptr;
-    HWND _ignoreWallpaperHwnd = nullptr;
     UINT _startVisibilityMsg = 0;
     UINT _tapAttachedMsg = 0;
     TaskbarConfig _config{};

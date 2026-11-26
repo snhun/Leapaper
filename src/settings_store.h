@@ -41,6 +41,7 @@ std::vector<std::filesystem::path> ListLocalWallpapers();
 
 AppSettings LoadSettings();
 void SaveSettings(const AppSettings& s);
+void CleanInterruptedImports();
 void SyncAutoStartRegistry(bool enabled);
 void AppendLog(const std::wstring& msg);
 
