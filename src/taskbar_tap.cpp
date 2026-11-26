@@ -7,6 +7,7 @@
 #include <xamlom.h>
 #include <roapi.h>
 #include <winstring.h>
+#include <d2d1_1.h>
 #include <d2d1effects.h>
 #include <windows.foundation.h>
 #include <windows.foundation.numerics.h>
