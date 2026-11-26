@@ -130,6 +130,7 @@ public:
         auto active = ResolvePortablePath(_settings.activeWallpaper);
         std::error_code existEc;
         if (!active.empty() && fs::exists(active, existEc)) {
+            RecoverSuspendedSlideshowIfNeeded(false);
             _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
             // Start async MF demux/decode in parallel with Explorer desktop attachment.
             _player.LoadFile(active.wstring(), IsEffectivelyPaused());
@@ -139,12 +140,14 @@ public:
                 _settings.activeWallpaper.clear();
                 SaveSettings(_settings);
             }
+            RecoverSuspendedSlideshowIfNeeded(true);
             // First launch (or deleted wallpaper): show Settings UI immediately, then pre-warm D3D11/MF
             // while the user browses for a video so first playback starts immediately.
             _settingsWnd->ShowOrActivate();
             SetTimer(_trayHwnd, TIMER_PREWARM_PLAYER, 200, nullptr);
         }
 
+        _taskbar.SetExternalWinEventDispatch(true);
         _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
         SyncTaskbarKeepAliveTimer();
 
@@ -221,9 +224,7 @@ public:
         if (_importCancelFlag) {
             InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
         }
-        if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
-        if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
-        if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
+        UnhookUnifiedWinEvents();
         if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
         if (_trayHwnd) {
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
@@ -270,23 +271,48 @@ private:
             (_settings.pauseOnBattery ? 4u : 0u));
     }
 
+    void UnhookUnifiedWinEvents() {
+        if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
+        if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
+        if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
+        if (_destroyHook) { UnhookWinEvent(_destroyHook); _destroyHook = nullptr; }
+        if (_showHideHook) { UnhookWinEvent(_showHideHook); _showHideHook = nullptr; }
+        if (_cloakHook) { UnhookWinEvent(_cloakHook); _cloakHook = nullptr; }
+        if (_peekHook) { UnhookWinEvent(_peekHook); _peekHook = nullptr; }
+    }
+
     void SyncAutoPauseHooks() {
-        // Only hook global WinEvents when actively monitoring desktop occlusion (zero wakeups on battery/manual pause/lock/idle)
-        const bool needHooks = HasActiveWallpaper() && !_manualPaused && !_sessionLocked && !_pausedByBattery &&
-                               (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
+        // Unified WinEvent router: register each global hook at most once across AutoPause & TaskbarManager (Sec 6.1)
+        const bool needAutoPause = HasActiveWallpaper() && !_manualPaused && !_sessionLocked && !_pausedByBattery &&
+                                   (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
+        const bool needTbMax   = !_sessionLocked && _taskbar.NeedsDynamicMaxHooks();
+        const bool needTbStart = !_sessionLocked && _taskbar.NeedsDynamicStartHooks();
+        _autoPauseHooksActive  = needAutoPause;
+
         constexpr DWORD kFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        if (needHooks) {
-            if (!_fgHook) _fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventHookProc, 0, 0, kFlags);
-            if (!_minHook) _minHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventHookProc, 0, 0, kFlags);
-            if (!_locHook) _locHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, LocationHookProc, 0, 0, kFlags);
-        } else {
-            if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
-            if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
-            if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
-            if (_trayHwnd && _evalPending) {
-                KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
-                _evalPending = false;
+        constexpr DWORD kEventSystemPeekStart = 0x0021;
+        constexpr DWORD kEventSystemPeekEnd   = 0x0022;
+
+        auto syncHook = [&](HWINEVENTHOOK& h, bool want, DWORD minEvt, DWORD maxEvt) {
+            if (want) {
+                if (!h) h = SetWinEventHook(minEvt, maxEvt, nullptr, UnifiedWinEventProc, 0, 0, kFlags);
+            } else if (h) {
+                UnhookWinEvent(h);
+                h = nullptr;
             }
+        };
+
+        syncHook(_fgHook,       needAutoPause || needTbMax || needTbStart, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+        syncHook(_minHook,      needAutoPause || needTbMax,                EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
+        syncHook(_locHook,      needAutoPause || needTbMax,                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
+        syncHook(_destroyHook,  needTbMax || needTbStart,                  EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
+        syncHook(_showHideHook, needTbMax || needTbStart,                  EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
+        syncHook(_cloakHook,    needTbMax || needTbStart,                  EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
+        syncHook(_peekHook,     needTbMax,                                 kEventSystemPeekStart, kEventSystemPeekEnd);
+
+        if (!needAutoPause && _trayHwnd && _evalPending) {
+            KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
+            _evalPending = false;
         }
     }
 
@@ -411,7 +437,12 @@ private:
             } else {
                 SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
             }
-            KillTimer(_trayHwnd, TIMER_WATCHDOG);
+            // Keep low-frequency (30s) Explorer/tray health watchdog while paused (zero wakeups on lock/battery) (BUG-06)
+            if (_sessionLocked || _pausedByBattery) {
+                KillTimer(_trayHwnd, TIMER_WATCHDOG);
+            } else {
+                SetTimer(_trayHwnd, TIMER_WATCHDOG, 30000, nullptr);
+            }
             const bool needWindowPoll = (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
             // Zero periodic wakeups when paused on battery (WM_POWERBROADCAST resumes immediately on AC)
             if (_autoPaused && !_pausedByBattery && !_manualPaused && !_sessionLocked && needWindowPoll) {
@@ -440,8 +471,7 @@ private:
         HWND settingsHwnd = _settingsWnd ? _settingsWnd->Handle() : nullptr;
         const bool byBattery = (_settings.pauseOnBattery && IsOnBatteryPower());
         const bool shouldPause = byBattery ||
-            (_settings.pauseOnFullscreen && IsFullscreenAppRunning(_hostHwnd, settingsHwnd)) ||
-            (_settings.pauseOnMaximized && IsMaximizedWindowCoveringDesktop(_hostHwnd, settingsHwnd));
+            IsDesktopOccluded(_hostHwnd, settingsHwnd, _settings.pauseOnFullscreen, _settings.pauseOnMaximized);
         const bool batteryChanged = (byBattery != _pausedByBattery);
         _pausedByBattery = byBattery;
         if (shouldPause != _autoPaused || (shouldPause && batteryChanged)) {
@@ -463,16 +493,19 @@ private:
         AppendMenuW(menu, MF_STRING, IDM_PAUSE, Tr(_manualPaused ? "TrayResume" : "TrayPause", lang));
         AppendMenuW(menu, MF_STRING, IDM_MUTE, Tr(_settings.mute ? "TrayUnmute" : "TrayMute", lang));
 
-        HMENU tbMenu = CreatePopupMenu();
-        const bool tbOn = _settings.taskbarEnabled;
-        const int tbStyle = _settings.taskbarDesktopStyle;
-        AppendMenuW(tbMenu, MF_STRING | (!tbOn ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OFF, Tr("TrayTbOff", lang));
-        AppendMenuW(tbMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 1 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_CLEAR, Tr("TrayTbClear", lang));
-        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 3 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_ACRYLIC, Tr("TrayTbAcrylic", lang));
-        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 2 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_BLUR, Tr("TrayTbBlur", lang));
-        AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 4 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OPAQUE, Tr("TrayTbOpaque", lang));
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tbMenu), Tr("TrayTaskbarMenu", lang));
+        if (HMENU tbMenu = CreatePopupMenu()) {
+            const bool tbOn = _settings.taskbarEnabled;
+            const int tbStyle = _settings.taskbarDesktopStyle;
+            AppendMenuW(tbMenu, MF_STRING | (!tbOn ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OFF, Tr("TrayTbOff", lang));
+            AppendMenuW(tbMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 1 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_CLEAR, Tr("TrayTbClear", lang));
+            AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 3 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_ACRYLIC, Tr("TrayTbAcrylic", lang));
+            AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 2 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_BLUR, Tr("TrayTbBlur", lang));
+            AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 4 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OPAQUE, Tr("TrayTbOpaque", lang));
+            if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tbMenu), Tr("TrayTaskbarMenu", lang))) {
+                DestroyMenu(tbMenu);
+            }
+        }
 
         AppendMenuW(menu, MF_STRING | (_settings.autoStart ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, Tr("TrayAutoStart", lang));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -486,9 +519,27 @@ private:
         DestroyMenu(menu);
     }
 
-    static void CALLBACK WinEventHookProc(HWINEVENTHOOK, DWORD, HWND, LONG idObject, LONG idChild, DWORD, DWORD) {
-        if (g_instance && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
+    static void CALLBACK UnifiedWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
+        if (!g_instance || g_instance->_sessionLocked) return;
+
+        // Dispatch to TaskbarManager first (handles Peek, Start menu, and dynamic maximized taskbar)
+        g_instance->_taskbar.HandleWinEvent(event, hwnd, idObject, idChild);
+
+        // Dispatch to AutoPause evaluator only when active and event is window-level
+        if (!g_instance->_autoPauseHooksActive || g_instance->_evalPending) return;
+        if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+
+        if (event == EVENT_SYSTEM_FOREGROUND ||
+            event == EVENT_SYSTEM_MINIMIZESTART ||
+            event == EVENT_SYSTEM_MINIMIZEEND) {
             g_instance->ScheduleDebouncedEval();
+        } else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd) {
+            HWND fg = GetForegroundWindow();
+            if (fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) {
+                g_instance->ScheduleDebouncedEval();
+            } else if (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE) {
+                g_instance->ScheduleDebouncedEval();
+            }
         }
     }
 
@@ -497,18 +548,6 @@ private:
         HWND progman = GetCachedProgman();
         if (progman && (hwnd == progman || GetParent(hwnd) == progman) && IsWindowVisible(g_instance->_hostHwnd)) {
             if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
-        }
-    }
-
-    static void CALLBACK LocationHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
-        if (!g_instance || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
-        if (g_instance->_evalPending || g_instance->_sessionLocked) return;
-        if (!g_instance->_settings.pauseOnFullscreen && !g_instance->_settings.pauseOnMaximized) return;
-        HWND fg = GetForegroundWindow();
-        if (fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) {
-            g_instance->ScheduleDebouncedEval();
-        } else if (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE) {
-            g_instance->ScheduleDebouncedEval();
         }
     }
 
@@ -636,7 +675,10 @@ private:
                 }
             } else if (wParam == TIMER_STARTUP_TRIM) {
                 KillTimer(hwnd, TIMER_STARTUP_TRIM);
-                SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+                if (!g_instance->_priorityLowered) {
+                    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+                    g_instance->_priorityLowered = true;
+                }
                 TrimWorkingSet();
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
@@ -704,8 +746,8 @@ private:
                 g_instance->_sessionLocked = false;
                 g_instance->EvaluateAutoPause(false);
                 if (g_instance->HasActiveWallpaper()) {
-                    // Reattach + recreate DComp target once; ApplyPauseState(false) below handles Play/timers/hooks
-                    g_instance->EnsureHostAttached(true, true);
+                    // Use retry queue on unlock/RDP reconnect in case Progman/WorkerW is still initializing (BUG-07)
+                    g_instance->AttachWallpaperWithRetry(true);
                 }
                 g_instance->_taskbar.OnSessionLockChanged(false);
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -754,6 +796,10 @@ private:
     HWINEVENTHOOK _fgHook = nullptr;
     HWINEVENTHOOK _minHook = nullptr;
     HWINEVENTHOOK _locHook = nullptr;
+    HWINEVENTHOOK _destroyHook = nullptr;
+    HWINEVENTHOOK _showHideHook = nullptr;
+    HWINEVENTHOOK _cloakHook = nullptr;
+    HWINEVENTHOOK _peekHook = nullptr;
     HWINEVENTHOOK _progmanHook = nullptr;
     UINT _currentKeepAliveMs = 0;
 
@@ -770,6 +816,8 @@ private:
     bool _pausedByBattery = false;
     bool _sessionLocked = false;
     bool _evalPending = false;
+    bool _autoPauseHooksActive = false;
+    bool _priorityLowered = false;
     bool _trayIconAdded = false;
     bool _shutdownDone = false;
     uint8_t _lastAutoPauseMask = 0;

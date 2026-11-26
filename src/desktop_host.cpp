@@ -1,4 +1,5 @@
 #include "desktop_host.h"
+#include "settings_store.h"
 #include "win_utils.h"
 #include <dwmapi.h>
 #include <psapi.h>
@@ -7,6 +8,10 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
+
+namespace fs = std::filesystem;
 
 namespace leapaper {
 
@@ -206,6 +211,10 @@ bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
 static bool g_slideshowSuspended = false;
 static bool g_needRestoreSlideshow = false;
 
+static fs::path GetSlideshowMarkerPath() {
+    return GetDataRoot() / L"config" / L".slideshow_suspended";
+}
+
 HWND GetCachedProgman() {
     return g_cachedProgman;
 }
@@ -221,17 +230,38 @@ void SuspendSystemSlideshowIfActive() {
         if (SUCCEEDED(dw->Enable(FALSE))) {
             g_slideshowSuspended = true;
             g_needRestoreSlideshow = true;
+            // Persist marker so abnormal termination can be healed on next startup (BUG-12)
+            std::ofstream marker(GetSlideshowMarkerPath(), std::ios::binary | std::ios::trunc);
+            if (marker.is_open()) {
+                marker << "1\n";
+            }
         }
     }
 }
 
 void RestoreSystemSlideshow() {
-    if (!g_needRestoreSlideshow) return;
+    std::error_code ec;
+    const fs::path markerPath = GetSlideshowMarkerPath();
+    const bool hadMarker = fs::exists(markerPath, ec) && !ec;
+    if (!g_needRestoreSlideshow && !hadMarker) return;
     g_needRestoreSlideshow = false;
     g_slideshowSuspended = false;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) && dw) {
         dw->Enable(TRUE);
+    }
+    if (hadMarker) {
+        fs::remove(markerPath, ec);
+    }
+}
+
+void RecoverSuspendedSlideshowIfNeeded(bool restoreImmediately) {
+    std::error_code ec;
+    const fs::path markerPath = GetSlideshowMarkerPath();
+    if (!fs::exists(markerPath, ec) || ec) return;
+    g_needRestoreSlideshow = true;
+    if (restoreImmediately) {
+        RestoreSystemSlideshow();
     }
 }
 
@@ -307,105 +337,25 @@ static bool IsDesktopFocusWindow(HWND hwnd, HWND desktopTop) {
     return false;
 }
 
-struct FullscreenAboveDesktopCtx {
+static bool IsValidOccludingCandidate(HWND hwnd, wchar_t* outCls, int outClsCap) {
+    if (IsShellOrDesktopWindow(hwnd, outCls, outClsCap)) return false;
+    if (wcscmp(outCls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return false;
+    if (IsWindowCloakedAttr(hwnd)) return false;
+    if (IsIgnoredOverlayOrShellProcess(hwnd, outCls)) return false;
+    return true;
+}
+
+struct CombinedOcclusionCtx {
     HWND hostHwnd;
     HWND settingsHwnd;
     HWND desktopTop;
-    bool desktopReachedFirst = false;
-    bool foundFullscreen = false;
+    bool checkFullscreen;
+    bool checkMaximized;
+    bool occluded = false;
 };
 
-static BOOL CALLBACK EnumFullscreenAboveDesktopProc(HWND hwnd, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<FullscreenAboveDesktopCtx*>(lParam);
-    if (ctx->desktopTop && hwnd == ctx->desktopTop) {
-        // Reached the Desktop in top-to-bottom Z-order before any fullscreen window (Show Desktop active).
-        ctx->desktopReachedFirst = true;
-        return FALSE;
-    }
-    if (hwnd == ctx->hostHwnd || hwnd == ctx->settingsHwnd) return TRUE;
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-
-    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return TRUE;
-    if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
-    if (IsZeroAlphaLayered(hwnd, ex)) return TRUE;
-
-    RECT rawRc{};
-    if (!GetWindowRect(hwnd, &rawRc) || (rawRc.right - rawRc.left) < 400 || (rawRc.bottom - rawRc.top) < 300) return TRUE;
-    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(mon, &mi) || ComputeOverlapRatio(rawRc, mi.rcMonitor) < 0.95) return TRUE;
-
-    wchar_t cls[64]{};
-    if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
-    if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
-    if (IsWindowCloakedAttr(hwnd)) return TRUE;
-
-    RECT winRc = GetVisualWindowRect(hwnd);
-    if (ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98 && !IsIgnoredOverlayOrShellProcess(hwnd, cls)) {
-        // Found a real fullscreen/borderless app ABOVE the Desktop.
-        ctx->foundFullscreen = true;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
-    HWND desktopTop = GetDesktopTopLevelWindow();
-    HWND fg = GetForegroundWindow();
-    // When the user explicitly switches view to the Desktop (e.g. Win+D / Show Desktop),
-    // allow the wallpaper to play even if a borderless fullscreen game remains unminimized behind it.
-    if (fg && IsDesktopFocusWindow(fg, desktopTop)) return false;
-
-    if (desktopTop) {
-        FullscreenAboveDesktopCtx fsCtx{ hostHwnd, settingsHwnd, desktopTop, false, false };
-        EnumWindows(EnumFullscreenAboveDesktopProc, reinterpret_cast<LPARAM>(&fsCtx));
-        if (fsCtx.foundFullscreen) return true;
-        if (fsCtx.desktopReachedFirst) return false;
-    }
-
-    // Check exclusive D3D / presentation state so overlays (e.g. NVIDIA Overlay) cannot short-circuit it.
-    QUERY_USER_NOTIFICATION_STATE quns{};
-    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-        (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE)) {
-        return true;
-    }
-
-    if (!fg || fg == hostHwnd || fg == settingsHwnd) return false;
-
-    HWND rootFg = GetAncestor(fg, GA_ROOT);
-    if (!rootFg) rootFg = fg;
-    if (rootFg == hostHwnd || rootFg == settingsHwnd) return false;
-
-    wchar_t rootCls[64]{};
-    if (IsShellOrDesktopWindow(fg) || IsShellOrDesktopWindow(rootFg, rootCls, 64)) return false;
-    if (!IsWindowVisible(rootFg) || IsIconic(rootFg)) return false;
-
-    LONG_PTR fgEx = GetWindowLongPtrW(rootFg, GWL_EXSTYLE);
-    if (fgEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
-    if ((fgEx & WS_EX_NOACTIVATE) != 0 && (fgEx & WS_EX_APPWINDOW) == 0) return false;
-    if (IsZeroAlphaLayered(rootFg, fgEx)) return false;
-    if (IsWindowCloakedAttr(rootFg)) return false;
-
-    HMONITOR mon = MonitorFromWindow(rootFg, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(mon, &mi)) return false;
-
-    RECT winRc = GetVisualWindowRect(rootFg);
-    if (ComputeOverlapRatio(winRc, mi.rcMonitor) < 0.98) return false;
-
-    return !IsIgnoredOverlayOrShellProcess(rootFg, rootCls);
-}
-
-struct OcclusionCtx {
-    HWND hostHwnd;
-    HWND settingsHwnd;
-    HWND desktopTop;
-    bool covered = false;
-};
-
-static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<OcclusionCtx*>(lParam);
+static BOOL CALLBACK EnumCombinedOcclusionProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<CombinedOcclusionCtx*>(lParam);
     // EnumWindows walks top-to-bottom Z-order: anything behind desktopTop (e.g. during Show Desktop)
     // is obscured by the Desktop itself and cannot cover the wallpaper.
     if (ctx->desktopTop && hwnd == ctx->desktopTop) return FALSE;
@@ -417,43 +367,76 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
     if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
     if (IsZeroAlphaLayered(hwnd, ex)) return TRUE;
 
-    // Fast local checks BEFORE any monitor or DWM IPC
-    if (IsZoomed(hwnd) != FALSE) {
+    // Fast path for maximized windows before monitor/DWM IPC
+    if (ctx->checkMaximized && IsZoomed(hwnd) != FALSE) {
         RECT zRc{};
-        if (!GetWindowRect(hwnd, &zRc) || (zRc.right - zRc.left) < 200 || (zRc.bottom - zRc.top) < 150) return TRUE;
-        wchar_t cls[64]{};
-        if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
-        if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
-        if (IsWindowCloakedAttr(hwnd) || IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
-        ctx->covered = true;
-        return FALSE;
+        if (GetWindowRect(hwnd, &zRc) && (zRc.right - zRc.left) >= 200 && (zRc.bottom - zRc.top) >= 150) {
+            wchar_t cls[64]{};
+            if (IsValidOccludingCandidate(hwnd, cls, 64)) {
+                ctx->occluded = true;
+                return FALSE;
+            }
+        }
+        return TRUE;
     }
 
     RECT rawRc{};
-    if (!GetWindowRect(hwnd, &rawRc) || (rawRc.right - rawRc.left) < 400 || (rawRc.bottom - rawRc.top) < 300) return TRUE;
+    if (!GetWindowRect(hwnd, &rawRc) || (rawRc.right - rawRc.left) < 400 || (rawRc.bottom - rawRc.top) < 300) {
+        return TRUE;
+    }
+
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(mon, &mi) || ComputeOverlapRatio(rawRc, mi.rcWork) < 0.90) return TRUE;
+    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+
+    const bool maybeFs  = ctx->checkFullscreen && (ComputeOverlapRatio(rawRc, mi.rcMonitor) >= 0.95);
+    const bool maybeMax = ctx->checkMaximized  && (ComputeOverlapRatio(rawRc, mi.rcWork) >= 0.90);
+    if (!maybeFs && !maybeMax) return TRUE;
 
     wchar_t cls[64]{};
-    if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
-    if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
-    if (IsWindowCloakedAttr(hwnd)) return TRUE;
+    if (!IsValidOccludingCandidate(hwnd, cls, 64)) return TRUE;
 
     RECT winRc = GetVisualWindowRect(hwnd);
-    if (ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95) {
-        if (IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
-        ctx->covered = true;
+    if ((maybeFs  && ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98) ||
+        (maybeMax && ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95)) {
+        ctx->occluded = true;
         return FALSE;
     }
     return TRUE;
 }
 
-bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd) {
+bool IsDesktopOccluded(HWND hostHwnd, HWND settingsHwnd, bool checkFullscreen, bool checkMaximized) {
+    if (!checkFullscreen && !checkMaximized) return false;
+
     HWND desktopTop = GetDesktopTopLevelWindow();
-    OcclusionCtx ctx{ hostHwnd, settingsHwnd, desktopTop, false };
-    EnumWindows(EnumOcclusionProc, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.covered;
+    HWND fg = GetForegroundWindow();
+    const bool desktopFocused = (fg && IsDesktopFocusWindow(fg, desktopTop));
+
+    // When the user explicitly switches view to the Desktop (e.g. Win+D / Show Desktop),
+    // exempt fullscreen detection so wallpaper plays even if a borderless game stays behind Desktop.
+    const bool effCheckFs = checkFullscreen && !desktopFocused;
+    if (!effCheckFs && !checkMaximized) return false;
+
+    // Check exclusive D3D / presentation state FIRST (single cheap Shell call, avoids short-circuiting BUG-10).
+    if (effCheckFs) {
+        QUERY_USER_NOTIFICATION_STATE quns{};
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+            (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE)) {
+            return true;
+        }
+    }
+
+    CombinedOcclusionCtx ctx{ hostHwnd, settingsHwnd, desktopTop, effCheckFs, checkMaximized, false };
+    EnumWindows(EnumCombinedOcclusionProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.occluded;
+}
+
+bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
+    return IsDesktopOccluded(hostHwnd, settingsHwnd, true, false);
+}
+
+bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd) {
+    return IsDesktopOccluded(hostHwnd, settingsHwnd, false, true);
 }
 
 void TrimWorkingSet() {

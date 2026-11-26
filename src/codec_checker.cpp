@@ -45,6 +45,7 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
     std::vector<std::wstring> wingetIds;
     bool needHevc = false;
     bool needMediaFeaturePack = false;
+    bool needVp9 = false;
 
     for (const auto& c : result.codecs) {
         if (c.installed) continue;
@@ -52,12 +53,21 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
             needMediaFeaturePack = true;
             continue;
         }
-        if (c.freeViaWinget) wingetIds.push_back(c.storeProductId);
-        else needHevc = true;
+        if (c.freeViaWinget) {
+            wingetIds.push_back(c.storeProductId);
+            if (c.storeProductId == L"9N4D0MSMP0PT") {
+                needVp9 = true;
+            }
+        } else {
+            needHevc = true;
+        }
     }
 
     if (!wingetIds.empty()) {
-        wingetIds.push_back(L"9N5TDP8VCMHS");
+        // Web Media Extensions (9N5TDP8VCMHS) is only needed alongside VP9/WebM container support
+        if (needVp9) {
+            wingetIds.push_back(L"9N5TDP8VCMHS");
+        }
         std::wstringstream cmd;
         cmd << L"-NoExit -Command \"";
         for (const auto& id : wingetIds) {

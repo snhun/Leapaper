@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,6 +42,11 @@ public:
 
     bool Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config);
     void Shutdown();
+
+    void SetExternalWinEventDispatch(bool external) { _externalWinEventDispatch = external; }
+    bool NeedsDynamicMaxHooks() const { return _initialized && _config.enabled && _config.dynamicMaximized; }
+    bool NeedsDynamicStartHooks() const { return _initialized && _config.enabled && _config.dynamicStart; }
+    void HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
 
     void ApplyConfig(const TaskbarConfig& config);
     void OnTaskbarCreated();
@@ -120,6 +126,7 @@ private:
     // Windows 11 XAML TAP IPC & async attachment
     bool InitTapIpc();
     void ShutdownTapIpc();
+    void EnsureTapReadyEventForPid(DWORD explorerPid);
     bool EnsureXamlTapAttached(DWORD explorerPid);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false);
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
@@ -128,6 +135,7 @@ private:
     void InsertWindow(HWND hwnd, bool refresh);
     void RemoveWindowFromAll(HWND hwnd, bool refresh);
     void ScanMaximizedWindows();
+    void PruneInvalidMaximizedWindows();
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
     HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
@@ -137,6 +145,8 @@ private:
     void SyncDynamicSubscriptions();
     void InstallHooks(bool needMaximized, bool needStart);
     void UninstallHooks();
+    bool QueryAppVisibilityLauncherOpen(bool& outVisible) const;
+    bool IsStartOrShellTransientWindow(HWND hwnd) const;
     bool IsStartMenuWindow(HWND hwnd, bool requireOnScreen = false);
     bool IsStartMenuVisibleNow() const;
     void SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh);
@@ -158,6 +168,7 @@ private:
     TaskbarConfig _config{};
 
     bool _initialized = false;
+    bool _externalWinEventDispatch = false;
     bool _sessionLocked = false;
     bool _peekActive = false;
     bool _startMenuOpen = false;
@@ -166,10 +177,12 @@ private:
     bool _isWin11XamlBuild = false;
     bool _isTaskbarDark = true;
     std::shared_ptr<TapAttachContext> _tapCtx;
+    std::filesystem::path _tapSrcDllPath;
     uint64_t _tapSessionId = 0;
     uint64_t _tapDllHash = 0;
     uint32_t _tapGeneration = 0;
     uint32_t _tapForceNonce = 0;
+    DWORD _tapReadyEvtPid = 0;
     bool _tapIpcExisted = false;
     ULONGLONG _lastTapRetryTick = 0;
     TaskbarType _taskbarType = TaskbarType::Unknown;
@@ -185,6 +198,7 @@ private:
     HMONITOR _startMonitor = nullptr;
     HWND _startMenuHwnd = nullptr;
     DWORD _startMenuPid = 0;
+    uint8_t _startStaleTicks = 0;
     bool _hooksHaveMax = false;
     bool _hooksHaveStart = false;
     bool _startGuardTimerActive = false;

@@ -100,9 +100,10 @@ std::vector<fs::path> ListLocalWallpapers() {
     std::vector<std::pair<fs::path, fs::file_time_type>> items;
     std::error_code ec;
     auto dir = GetWallpapersDir();
-    if (!fs::exists(dir, ec)) return {};
+    if (!fs::exists(dir, ec) || ec) return {};
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
+        std::error_code fileEc;
+        if (!entry.is_regular_file(fileEc) || fileEc) continue;
         auto ext = entry.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
         if (ext == L".mp4" || ext == L".mkv" || ext == L".webm" || ext == L".mov" || ext == L".wmv") {
@@ -124,10 +125,25 @@ std::vector<fs::path> ListLocalWallpapers() {
 
 AppSettings LoadSettings() {
     AppSettings s;
-    std::ifstream in(GetConfigFile(), std::ios::binary);
+    const fs::path cfgPath = GetConfigFile();
+    std::ifstream in(cfgPath, std::ios::binary);
     if (!in.is_open()) {
-        SaveSettings(s);
-        return s;
+        std::error_code ec;
+        const bool exists = fs::exists(cfgPath, ec);
+        if (!exists && !ec) {
+            SaveSettings(s);
+            return s;
+        }
+        // File exists (or status uncertain, e.g. transiently locked by AV/sync tool): retry briefly without overwriting
+        for (int attempt = 0; attempt < 3 && !in.is_open(); ++attempt) {
+            Sleep(30);
+            in.clear();
+            in.open(cfgPath, std::ios::binary);
+        }
+        if (!in.is_open()) {
+            AppendLog(L"SettingsStore: settings.ini exists but could not be opened; using in-memory defaults without overwriting.");
+            return s;
+        }
     }
     std::string line;
     while (std::getline(in, line)) {

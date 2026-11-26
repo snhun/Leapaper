@@ -188,7 +188,7 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
     }
 }
 
-// Classify a BGRA32 pixel as solid black or solid white letterbox/pillarbox bar
+// Classify a BGRA32 or NV12 luma pixel as solid black or solid white letterbox/pillarbox bar
 static inline bool IsBlackBarPixel(const BYTE* px) {
     return px[0] <= 18 && px[1] <= 18 && px[2] <= 18;
 }
@@ -197,40 +197,58 @@ static inline bool IsWhiteBarPixel(const BYTE* px) {
     return px[0] >= 238 && px[1] >= 238 && px[2] >= 238;
 }
 
-static bool IsRowBar(const BYTE* row, UINT32 w, bool checkWhite) {
+static inline bool IsBlackBarLuma(BYTE yVal) {
+    return yVal <= 24;
+}
+
+static inline bool IsWhiteBarLuma(BYTE yVal) {
+    return yVal >= 232;
+}
+
+static bool IsRowBar(const BYTE* row, UINT32 w, bool checkWhite, bool isLuma) {
     const UINT32 step = std::max<UINT32>(1u, w / 160u);
     UINT32 total = 0, barCount = 0;
     for (UINT32 x = 0; x < w; x += step) {
-        const BYTE* px = row + static_cast<size_t>(x) * 4u;
         ++total;
-        if (checkWhite ? IsWhiteBarPixel(px) : IsBlackBarPixel(px)) ++barCount;
+        if (isLuma) {
+            const BYTE yVal = row[x];
+            if (checkWhite ? IsWhiteBarLuma(yVal) : IsBlackBarLuma(yVal)) ++barCount;
+        } else {
+            const BYTE* px = row + static_cast<size_t>(x) * 4u;
+            if (checkWhite ? IsWhiteBarPixel(px) : IsBlackBarPixel(px)) ++barCount;
+        }
     }
     return total > 0 && (barCount * 100u >= total * 98u);
 }
 
-static bool IsColBar(const BYTE* base, ptrdiff_t pitch, UINT32 h, UINT32 x, bool checkWhite) {
+static bool IsColBar(const BYTE* base, ptrdiff_t pitch, UINT32 h, UINT32 x, bool checkWhite, bool isLuma) {
     const UINT32 step = std::max<UINT32>(1u, h / 120u);
     UINT32 total = 0, barCount = 0;
-    const size_t xOff = static_cast<size_t>(x) * 4u;
+    // Signed ptrdiff_t prevents unsigned wraparound UB on bottom-up frames (pitch < 0) (BUG-09)
+    const ptrdiff_t xOff = static_cast<ptrdiff_t>(x) * (isLuma ? 1 : 4);
     for (UINT32 y = 0; y < h; y += step) {
         const BYTE* px = base + static_cast<ptrdiff_t>(y) * pitch + xOff;
         ++total;
-        if (checkWhite ? IsWhiteBarPixel(px) : IsBlackBarPixel(px)) ++barCount;
+        if (isLuma) {
+            if (checkWhite ? IsWhiteBarLuma(*px) : IsBlackBarLuma(*px)) ++barCount;
+        } else {
+            if (checkWhite ? IsWhiteBarPixel(px) : IsBlackBarPixel(px)) ++barCount;
+        }
     }
     return total > 0 && (barCount * 100u >= total * 98u);
 }
 
-static void MeasureFrameBars(const BYTE* base, ptrdiff_t pitch, UINT32 w, UINT32 h,
+static void MeasureFrameBars(const BYTE* base, ptrdiff_t pitch, UINT32 w, UINT32 h, bool isLuma,
                              UINT32& outL, UINT32& outT, UINT32& outR, UINT32& outB) {
     const UINT32 maxX = (w * 28u) / 100u;
     const UINT32 maxY = (h * 28u) / 100u;
 
     auto scanEdge = [&](bool white) {
         UINT32 t = 0, b = 0, l = 0, r = 0;
-        while (t < maxY && IsRowBar(base + static_cast<ptrdiff_t>(t) * pitch, w, white)) ++t;
-        while (b < maxY && IsRowBar(base + static_cast<ptrdiff_t>(h - 1u - b) * pitch, w, white)) ++b;
-        while (l < maxX && IsColBar(base, pitch, h, l, white)) ++l;
-        while (r < maxX && IsColBar(base, pitch, h, w - 1u - r, white)) ++r;
+        while (t < maxY && IsRowBar(base + static_cast<ptrdiff_t>(t) * pitch, w, white, isLuma)) ++t;
+        while (b < maxY && IsRowBar(base + static_cast<ptrdiff_t>(h - 1u - b) * pitch, w, white, isLuma)) ++b;
+        while (l < maxX && IsColBar(base, pitch, h, l, white, isLuma)) ++l;
+        while (r < maxX && IsColBar(base, pitch, h, w - 1u - r, white, isLuma)) ++r;
         outL = std::max(outL, l);
         outT = std::max(outT, t);
         outR = std::max(outR, r);
@@ -269,13 +287,18 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
             reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
 
             ComPtr<IMFMediaType> outType;
-            bool rgb32Ready = false;
+            bool formatReady = false;
             if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
                 outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                rgb32Ready = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
+                // Prefer NV12 luma plane (37.5% of RGB32 memory, no software YUV->RGB conversion)
+                outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                formatReady = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
+                if (!formatReady) {
+                    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                    formatReady = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
+                }
             }
-            if (!rgb32Ready) {
+            if (!formatReady) {
                 reader.Reset();
             }
         }
@@ -326,17 +349,18 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 UINT32 w = 0, h = 0;
                 if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
                     FAILED(curType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
-                    (subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
+                    (subtype != MFVideoFormat_NV12 && subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
                     FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
                     continue;
                 }
+                const bool isLuma = (subtype == MFVideoFormat_NV12);
 
                 ComPtr<IMFMediaBuffer> buf;
                 if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
 
                 UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
                 bool measured = false;
-                const size_t minRowBytes = static_cast<size_t>(w) * 4u;
+                const size_t minRowBytes = static_cast<size_t>(w) * (isLuma ? 1u : 4u);
 
                 ComPtr<IMF2DBuffer> buf2d;
                 if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
@@ -345,7 +369,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                     if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
                         const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
                         if (scan0 && absPitch >= minRowBytes) {
-                            MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, fL, fT, fR, fB);
+                            MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
                             measured = true;
                         }
                         buf2d->Unlock2D();
@@ -363,7 +387,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                             const BYTE* topRow = (stride > 0)
                                 ? data
                                 : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
-                            MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, fL, fT, fR, fB);
+                            MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
                             measured = true;
                         }
                         buf->Unlock();
@@ -421,6 +445,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 
     if (SUCCEEDED(mfHr)) MFShutdown();
     if (SUCCEEDED(coHr)) CoUninitialize();
+    HeapCompact(GetProcessHeap(), 0);
     return 0;
 }
 
