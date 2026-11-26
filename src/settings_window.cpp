@@ -716,7 +716,7 @@ void SettingsWindow::UpdateScrollMetrics() {
     if (workH <= 0) workH = S(720);
 
     const DWORD baseStyle = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE)) & ~(WS_VSCROLL | WS_HSCROLL);
-    RECT frame{ 0, 0, _contentW, 0 };
+    RECT frame{}; // Measure non-client chrome only; the content width is added below.
     AdjustWindowRectExForDpi(&frame, baseStyle, FALSE, 0, _dpi);
     const int frameW = std::max<int>(0, static_cast<int>(frame.right - frame.left));
     const int frameH = std::max<int>(0, static_cast<int>(frame.bottom - frame.top));

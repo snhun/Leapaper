@@ -71,7 +71,7 @@ constexpr StrEntry kStrings[] = {
     {"TbStyleAcrylic", L"亚克力", L"Acrylic"},                                        // [shared]
 
     // ---- audio & power saving ----
-    {"SecAudioPerf", L"音频与省电", L"Audio & Power Saving"},
+    {"SecAudioPerf", L"音频与省电", L"Audio and Power Saving"},
     {"OptMute", L"静音", L"Mute"},
     {"VolLabel", L"音量：", L"Volume:"},
     {"OptFullscreen", L"全屏时暂停", L"Pause on fullscreen"},
