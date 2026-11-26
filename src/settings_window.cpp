@@ -80,6 +80,17 @@ int SettingsWindow::MeasureTextWidth(HFONT font, const wchar_t* text) const {
     return sz.cx;
 }
 
+void SettingsWindow::RebuildThemeBrushes() {
+    if (_bgBrush)       { DeleteObject(_bgBrush);       _bgBrush = nullptr; }
+    if (_cardBgBrush)   { DeleteObject(_cardBgBrush);   _cardBgBrush = nullptr; }
+    if (_listBgBrush)   { DeleteObject(_listBgBrush);   _listBgBrush = nullptr; }
+    if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
+    _bgBrush       = CreateSolidBrush(_isDark ? RGB(22, 25, 32) : RGB(242, 244, 248));
+    _cardBgBrush   = CreateSolidBrush(_isDark ? RGB(32, 36, 45) : RGB(255, 255, 255));
+    _listBgBrush   = CreateSolidBrush(_isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
+    _cardBorderPen = CreatePen(PS_SOLID, 1, _isDark ? RGB(50, 56, 68) : RGB(222, 227, 236));
+}
+
 void SettingsWindow::RecreateFonts() {
     HFONT newReg   = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     HFONT newBold  = CreateFontW(-S(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
@@ -277,11 +288,7 @@ void SettingsWindow::ShowOrActivate() {
     if (_dpi < 96) _dpi = 96;
     _isDark = IsWindowsDarkTheme();
     ReleaseGdiObjects();
-
-    _bgBrush       = CreateSolidBrush(_isDark ? RGB(22, 25, 32) : RGB(242, 244, 248));
-    _cardBgBrush   = CreateSolidBrush(_isDark ? RGB(32, 36, 45) : RGB(255, 255, 255));
-    _listBgBrush   = CreateSolidBrush(_isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
-    _cardBorderPen = CreatePen(PS_SOLID, 1, _isDark ? RGB(50, 56, 68) : RGB(222, 227, 236));
+    RebuildThemeBrushes();
 
     static bool classRegistered = false;
     if (!classRegistered) {
@@ -535,26 +542,30 @@ struct AsyncCopyArgs {
     fs::path src;
     fs::path dest;
     HWND notifyHwnd = nullptr;
+    std::shared_ptr<BOOL> cancelFlag;
 };
 
 static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
     std::unique_ptr<AsyncCopyArgs> args(reinterpret_cast<AsyncCopyArgs*>(param));
     if (!args) return 0;
-    // Let Media Foundation decode and present Frame 0 with uncontended disk I/O first.
-    Sleep(1500);
+    auto isCanceled = [&args]() {
+        return args->cancelFlag && InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(args->cancelFlag.get()), 0, 0) != FALSE;
+    };
+    // Let Media Foundation decode and present Frame 0 with uncontended disk I/O first, while staying cancelable.
+    for (int i = 0; i < 10; ++i) {
+        if (isCanceled()) return 0;
+        Sleep(150);
+    }
+    if (isCanceled()) return 0;
+
     std::error_code ec;
     fs::path tmp = args->dest;
     tmp += L".tmp";
-    if (fs::copy_file(args->src, tmp, fs::copy_options::overwrite_existing, ec)) {
-        ec.clear();
-        fs::rename(tmp, args->dest, ec);
-        if (ec) {
-            ec.clear();
-            fs::remove(args->dest, ec);
-            ec.clear();
-            fs::rename(tmp, args->dest, ec);
-        }
-        if (!ec) {
+    BOOL copied = CopyFileExW(
+        args->src.c_str(), tmp.c_str(), nullptr, nullptr,
+        args->cancelFlag ? args->cancelFlag.get() : nullptr, 0);
+    if (copied && !isCanceled()) {
+        if (MoveFileExW(tmp.c_str(), args->dest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
                 auto* payload = new ImportCopyDonePayload{ args->src, args->dest };
                 if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
@@ -564,7 +575,6 @@ static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
             return 0;
         }
     }
-    ec.clear();
     fs::remove(tmp, ec);
     return 0;
 }
@@ -613,7 +623,7 @@ void SettingsWindow::OnChooseVideo() {
     // Start playback immediately from source (zero UI freeze), then copy to portable library in background.
     // Notify the persistent tray window so closing Settings mid-copy still updates the portable path.
     _app->ApplyWallpaper(src);
-    auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle() };
+    auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle(), _app->ImportCancelFlag() };
     HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
     if (hThread) {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
@@ -650,7 +660,11 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         if (self) {
             self->_hwnd = nullptr;
             self->ReleaseGdiObjects();
-            TrimWorkingSet();
+            if (self->_app && self->_app->HasActiveWallpaper() && !self->_app->IsEffectivelyPaused()) {
+                TrimWorkingSetIfAboveMb(48);
+            } else {
+                TrimWorkingSet();
+            }
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
@@ -677,6 +691,20 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
             LayoutAllControls();
+        }
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE: {
+        if (lParam != 0 && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) {
+            const bool nextDark = IsWindowsDarkTheme();
+            if (nextDark != _isDark) {
+                _isDark = nextDark;
+                int dark = _isDark ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+                RebuildThemeBrushes();
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            }
         }
         return 0;
     }

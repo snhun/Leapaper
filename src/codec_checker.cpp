@@ -44,9 +44,14 @@ CodecCheckResult CheckVideoCodecs() {
 void InstallMissingCodecs(const CodecCheckResult& result) {
     std::vector<std::wstring> wingetIds;
     bool needHevc = false;
+    bool needMediaFeaturePack = false;
 
     for (const auto& c : result.codecs) {
-        if (c.installed || c.storeProductId.empty()) continue;
+        if (c.installed) continue;
+        if (c.storeProductId.empty()) {
+            needMediaFeaturePack = true;
+            continue;
+        }
         if (c.freeViaWinget) wingetIds.push_back(c.storeProductId);
         else needHevc = true;
     }
@@ -65,6 +70,10 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
 
     if (needHevc) {
         ShellExecuteW(nullptr, L"open", L"ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ", nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    if (needMediaFeaturePack) {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:optionalfeatures", nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 

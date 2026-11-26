@@ -117,7 +117,6 @@ endif()
 target_link_libraries(LeapaperTaskbarTAP PRIVATE
     user32
     ole32
-    oleaut32
     runtimeobject
     uuid
     dxguid

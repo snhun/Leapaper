@@ -1,4 +1,5 @@
 #include "desktop_host.h"
+#include "win_utils.h"
 #include <dwmapi.h>
 #include <psapi.h>
 #include <shellapi.h>
@@ -30,36 +31,20 @@ static BOOL CALLBACK EnumTopWindowsProc(HWND topHandle, LPARAM lParam) {
     return TRUE;
 }
 
-static bool IsWindowCloaked(HWND hwnd) {
-    DWORD cloaked = 0;
-    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
-}
-
 static bool IsIgnoredOverlayOrShellProcess(HWND hwnd, const wchar_t* cls) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return false;
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) return false;
-    wchar_t path[512]{};
-    DWORD sz = 512;
-    bool ignored = false;
-    if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
-        const wchar_t* base = wcsrchr(path, L'\\');
-        const wchar_t* name = base ? (base + 1) : path;
-        if (_wcsicmp(name, L"explorer.exe") == 0) {
-            ignored = (!cls || wcscmp(cls, L"CabinetWClass") != 0);
-        } else if (_wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
-                   _wcsicmp(name, L"SearchHost.exe") == 0 ||
-                   _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
-                   _wcsicmp(name, L"TextInputHost.exe") == 0 ||
-                   _wcsicmp(name, L"NVIDIA Overlay.exe") == 0 ||
-                   _wcsicmp(name, L"NVIDIA Share.exe") == 0) {
-            ignored = true;
-        }
+    wchar_t name[128]{};
+    if (!QueryProcessImageBaseName(pid, name, 128)) return false;
+    if (_wcsicmp(name, L"explorer.exe") == 0) {
+        return (!cls || wcscmp(cls, L"CabinetWClass") != 0);
     }
-    CloseHandle(proc);
-    return ignored;
+    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"SearchHost.exe") == 0 ||
+           _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"TextInputHost.exe") == 0 ||
+           _wcsicmp(name, L"NVIDIA Overlay.exe") == 0 ||
+           _wcsicmp(name, L"NVIDIA Share.exe") == 0;
 }
 
 static bool IsShellOrDesktopClass(const wchar_t* cls) {
@@ -131,7 +116,7 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     // child WorkerW wallpaper layer yet until 0x052C is sent.
     if (!ctx.defView || !ctx.workerW) {
         DWORD_PTR result = 0;
-        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &result);
+        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL | SMTO_ABORTIFHUNG, 1000, &result);
         progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
         if (progmanRaised) {
             ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -140,9 +125,13 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         if (!ctx.defView) {
             EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
             if (!ctx.workerW) {
-                ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-                ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
-                progmanRaised = (ctx.defView != nullptr);
+                HWND childDefView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+                HWND childWorkerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+                if (childDefView && childWorkerW) {
+                    ctx.defView = childDefView;
+                    ctx.workerW = childWorkerW;
+                    progmanRaised = true;
+                }
             }
         }
     }
@@ -161,24 +150,30 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
-    // Configure child style and reparent BEFORE showing so the host never flashes as a top-level popup.
-    LONG_PTR exStyle = GetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE);
-    exStyle = (exStyle & ~(WS_EX_LAYERED | WS_EX_APPWINDOW)) | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-    SetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE, exStyle);
-
-    LONG_PTR style = GetWindowLongPtrW(wallpaperHwnd, GWL_STYLE);
-    SetWindowLongPtrW(wallpaperHwnd, GWL_STYLE,
-        (style & ~WS_POPUP) | WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
-
-    if (g_isRaisedDesktop) {
-        SetParent(wallpaperHwnd, progman);
-        SetWindowPos(wallpaperHwnd, ctx.defView, 0, 0, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        return GetParent(wallpaperHwnd) == progman;
+    // Configure child style and reparent only when changed so WM_DISPLAYCHANGE avoids redundant style churn.
+    LONG_PTR curEx = GetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE);
+    LONG_PTR nextEx = (curEx & ~(WS_EX_LAYERED | WS_EX_APPWINDOW)) | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+    bool styleChanged = false;
+    if (nextEx != curEx) {
+        SetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE, nextEx);
+        styleChanged = true;
     }
 
-    SetParent(wallpaperHwnd, ctx.workerW);
-    SetWindowPos(wallpaperHwnd, nullptr, 0, 0, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-    return GetParent(wallpaperHwnd) == ctx.workerW;
+    LONG_PTR curStyle = GetWindowLongPtrW(wallpaperHwnd, GWL_STYLE);
+    LONG_PTR nextStyle = (curStyle & ~WS_POPUP) | WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+    if (nextStyle != curStyle) {
+        SetWindowLongPtrW(wallpaperHwnd, GWL_STYLE, nextStyle);
+        styleChanged = true;
+    }
+
+    HWND targetParent = g_isRaisedDesktop ? progman : ctx.workerW;
+    if (GetParent(wallpaperHwnd) != targetParent) {
+        SetParent(wallpaperHwnd, targetParent);
+        styleChanged = true;
+    }
+    UINT swpFlags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (styleChanged ? SWP_FRAMECHANGED : 0u);
+    SetWindowPos(wallpaperHwnd, g_isRaisedDesktop ? ctx.defView : nullptr, 0, 0, vw, vh, swpFlags);
+    return GetParent(wallpaperHwnd) == targetParent;
 }
 
 bool IsWallpaperProperlyAttached(HWND wallpaperHwnd) {
@@ -271,6 +266,13 @@ static bool IsZeroAlphaLayered(HWND hwnd, LONG_PTR exStyle) {
 }
 
 bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
+    // Check exclusive D3D / presentation state first so overlays (e.g. NVIDIA Overlay) cannot short-circuit it.
+    QUERY_USER_NOTIFICATION_STATE quns{};
+    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+        (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE)) {
+        return true;
+    }
+
     HWND fg = GetForegroundWindow();
     if (!fg || fg == hostHwnd || fg == settingsHwnd) return false;
 
@@ -286,20 +288,14 @@ bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
     if (fgEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
     if ((fgEx & WS_EX_NOACTIVATE) != 0 && (fgEx & WS_EX_APPWINDOW) == 0) return false;
     if (IsZeroAlphaLayered(rootFg, fgEx)) return false;
-    if (IsWindowCloaked(rootFg)) return false;
+    if (IsWindowCloakedAttr(rootFg)) return false;
 
     HMONITOR mon = MonitorFromWindow(rootFg, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
     RECT winRc = GetVisualWindowRect(rootFg);
-    bool isFullscreen = ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98;
-    if (!isFullscreen) {
-        QUERY_USER_NOTIFICATION_STATE state{};
-        isFullscreen = SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-            (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE);
-    }
-    if (!isFullscreen) return false;
+    if (ComputeOverlapRatio(winRc, mi.rcMonitor) < 0.98) return false;
 
     return !IsIgnoredOverlayOrShellProcess(rootFg, rootCls);
 }
@@ -327,7 +323,7 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
         wchar_t cls[64]{};
         if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
         if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
-        if (IsWindowCloaked(hwnd) || IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
+        if (IsWindowCloakedAttr(hwnd) || IsIgnoredOverlayOrShellProcess(hwnd, cls)) return TRUE;
         ctx->covered = true;
         return FALSE;
     }
@@ -339,7 +335,9 @@ static BOOL CALLBACK EnumOcclusionProc(HWND hwnd, LPARAM lParam) {
     if (!GetMonitorInfoW(mon, &mi) || ComputeOverlapRatio(rawRc, mi.rcWork) < 0.90) return TRUE;
 
     wchar_t cls[64]{};
-    if (IsShellOrDesktopWindow(hwnd, cls, 64) || IsWindowCloaked(hwnd)) return TRUE;
+    if (IsShellOrDesktopWindow(hwnd, cls, 64)) return TRUE;
+    if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return TRUE;
+    if (IsWindowCloakedAttr(hwnd)) return TRUE;
 
     RECT winRc = GetVisualWindowRect(hwnd);
     if (ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95) {
@@ -372,13 +370,7 @@ void TrimWorkingSetIfAboveMb(size_t thresholdMb) {
 }
 
 bool IsWindowsDarkTheme() {
-    DWORD val = 1, sz = sizeof(val);
-    if (RegGetValueW(HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
-        return val == 0;
-    }
-    return false;
+    return ReadPersonalizeIsDark(L"AppsUseLightTheme", false);
 }
 
 } // namespace leapaper

@@ -31,6 +31,7 @@ public:
     bool RebindHost(HWND newHostHwnd);
     bool RecreateDCompTarget();
     bool LoadFile(const std::wstring& path, bool startPaused = false);
+    void UpdateCurrentPath(const std::wstring& newPath);
     void OnMetadataReady();
     void OnFirstFrameReady();
     void OnPlaybackEnded();

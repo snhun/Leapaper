@@ -2,6 +2,7 @@
 #include "settings_store.h"
 #include <windows.h>
 #include <filesystem>
+#include <memory>
 
 namespace leapaper {
 
@@ -17,6 +18,7 @@ public:
     virtual ~IAppController() = default;
     virtual AppSettings& Settings() = 0;
     virtual HWND TrayHandle() const = 0;
+    virtual std::shared_ptr<BOOL> ImportCancelFlag() const = 0;
     virtual bool IsEffectivelyPaused() const = 0;
     virtual bool HasActiveWallpaper() const = 0;
     virtual void ApplyWallpaper(const std::filesystem::path& fullPath) = 0;

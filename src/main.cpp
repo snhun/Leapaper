@@ -159,6 +159,7 @@ public:
 
     AppSettings& Settings() override { return _settings; }
     HWND TrayHandle() const override { return _trayHwnd; }
+    std::shared_ptr<BOOL> ImportCancelFlag() const override { return _importCancelFlag; }
     bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked; }
     bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
 
@@ -219,6 +220,9 @@ public:
         if (_shutdownDone) return;
         _shutdownDone = true;
         g_instance = nullptr;
+        if (_importCancelFlag) {
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
+        }
         if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
         if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
         if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
@@ -249,7 +253,15 @@ public:
         }
         RestoreSystemSlideshow();
         RefreshDesktopAfterDetach();
-        if (_trayHwnd) { DestroyWindow(_trayHwnd); _trayHwnd = nullptr; }
+        if (_trayHwnd) {
+            // Drain any queued WM_IMPORT_COPY_DONE payloads so no heap object leaks on exit
+            MSG pending{};
+            while (PeekMessageW(&pending, _trayHwnd, WM_IMPORT_COPY_DONE, WM_IMPORT_COPY_DONE, PM_REMOVE)) {
+                delete reinterpret_cast<ImportCopyDonePayload*>(pending.lParam);
+            }
+            DestroyWindow(_trayHwnd);
+            _trayHwnd = nullptr;
+        }
     }
 
 private:
@@ -261,15 +273,22 @@ private:
     }
 
     void SyncAutoPauseHooks() {
-        const bool needHooks = _settings.pauseOnFullscreen || _settings.pauseOnMaximized;
+        // Only hook global WinEvents when actively monitoring desktop occlusion (zero wakeups on battery/manual pause/lock/idle)
+        const bool needHooks = HasActiveWallpaper() && !_manualPaused && !_sessionLocked && !_pausedByBattery &&
+                               (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
+        constexpr DWORD kFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         if (needHooks) {
-            if (!_fgHook) _fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
-            if (!_minHook) _minHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
-            if (!_locHook) _locHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, LocationHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+            if (!_fgHook) _fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventHookProc, 0, 0, kFlags);
+            if (!_minHook) _minHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventHookProc, 0, 0, kFlags);
+            if (!_locHook) _locHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, LocationHookProc, 0, 0, kFlags);
         } else {
             if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
             if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
             if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
+            if (_trayHwnd && _evalPending) {
+                KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
+                _evalPending = false;
+            }
         }
     }
 
@@ -332,7 +351,9 @@ private:
             return true;
         }
 
+        _suppressSizeBind = true;
         _hostAttached = AttachWindowToDesktop(_hostHwnd);
+        _suppressSizeBind = false;
         if (!_hostAttached) {
             return false;
         }
@@ -405,6 +426,7 @@ private:
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
         }
+        SyncAutoPauseHooks();
         UpdateTrayIconAndTip();
     }
 
@@ -524,7 +546,7 @@ private:
                 g_instance->_player.OnPlaybackError();
                 return 0;
             case WM_SIZE:
-                if (IsWindowVisible(hwnd)) {
+                if (!g_instance->_suppressSizeBind && IsWindowVisible(hwnd)) {
                     g_instance->_player.OnResize();
                 }
                 break;
@@ -574,10 +596,11 @@ private:
             if (payload && fs::exists(payload->dest, ec) && !ec) {
                 const fs::path curResolved = ResolvePortablePath(g_instance->_settings.activeWallpaper);
                 std::error_code eqEc;
-                if (!curResolved.empty() &&
-                    (fs::equivalent(curResolved, payload->src, eqEc) ||
-                     (!eqEc && _wcsicmp(curResolved.c_str(), payload->src.c_str()) == 0))) {
+                const bool sameFile = !curResolved.empty() && fs::equivalent(curResolved, payload->src, eqEc);
+                const bool samePath = !curResolved.empty() && (_wcsicmp(curResolved.c_str(), payload->src.c_str()) == 0);
+                if (sameFile || samePath) {
                     g_instance->_settings.activeWallpaper = ToPortablePath(payload->dest);
+                    g_instance->_player.UpdateCurrentPath(payload->dest.wstring());
                     SaveSettings(g_instance->_settings);
                 }
                 if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen()) {
@@ -680,7 +703,8 @@ private:
                 g_instance->_sessionLocked = false;
                 g_instance->EvaluateAutoPause(false);
                 if (g_instance->HasActiveWallpaper()) {
-                    g_instance->AttachWallpaperWithRetry(true);
+                    // Reattach + recreate DComp target once; ApplyPauseState(false) below handles Play/timers/hooks
+                    g_instance->EnsureHostAttached(true, true);
                 }
                 g_instance->_taskbar.OnSessionLockChanged(false);
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -736,7 +760,9 @@ private:
     MediaFoundationPlayer _player;
     TaskbarManager _taskbar;
     std::unique_ptr<SettingsWindow> _settingsWnd;
+    std::shared_ptr<BOOL> _importCancelFlag = std::make_shared<BOOL>(FALSE);
     bool _hostAttached = false;
+    bool _suppressSizeBind = false;
     bool _pendingRecreateDComp = false;
     bool _manualPaused = false;
     bool _autoPaused = false;

@@ -23,6 +23,7 @@ private:
     int S(int px) const { return MulDiv(px, _dpi, 96); }
     int MeasureTextWidth(HFONT font, const wchar_t* text) const;
     void RecreateFonts();
+    void RebuildThemeBrushes();
     void LayoutAllControls();
     void CreateControls();
     void ReleaseGdiObjects();

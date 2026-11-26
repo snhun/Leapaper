@@ -1,6 +1,7 @@
 #include "taskbar_manager.h"
 #include "taskbar_tap_ipc.h"
 #include "settings_store.h"
+#include "win_utils.h"
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -21,19 +22,7 @@ constexpr DWORD kEventSystemPeekStart = 0x0021;
 constexpr DWORD kEventSystemPeekEnd = 0x0022;
 
 static bool IsTaskbarDarkTheme() {
-    DWORD light = 0;
-    DWORD sz = sizeof(light);
-    if (RegGetValueW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            L"SystemUsesLightTheme",
-            RRF_RT_REG_DWORD,
-            nullptr,
-            &light,
-            &sz) == ERROR_SUCCESS) {
-        return light == 0;
-    }
-    return true;
+    return ReadPersonalizeIsDark(L"SystemUsesLightTheme", true);
 }
 
 static uint32_t GetWindowsBuildNumber() {
@@ -54,27 +43,6 @@ static bool ClassNameEquals(HWND hwnd, const wchar_t* target) {
     wchar_t buf[64]{};
     int n = GetClassNameW(hwnd, buf, 64);
     return n > 0 && wcscmp(buf, target) == 0;
-}
-
-static bool IsWindowCloakedAttr(HWND hwnd) {
-    DWORD cloaked = 0;
-    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
-}
-
-static bool IsProcessImageName(DWORD pid, const wchar_t* targetExe) {
-    if (!pid || !targetExe) return false;
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) return false;
-    wchar_t path[MAX_PATH]{};
-    DWORD sz = MAX_PATH;
-    bool match = false;
-    if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
-        const wchar_t* base = wcsrchr(path, L'\\');
-        const wchar_t* name = base ? (base + 1) : path;
-        match = (_wcsicmp(name, targetExe) == 0);
-    }
-    CloseHandle(proc);
-    return match;
 }
 
 static bool IsExplorerWindow(HWND hwnd) {
@@ -200,10 +168,7 @@ bool TaskbarManager::InitTapIpc() {
     _tapSessionId = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) | (GetTickCount64() & 0xFFFFFFFFull);
     if (_tapSessionId == 0) _tapSessionId = 1;
 
-    st->version = kTapIpcVersion;
-    st->hostPid = GetCurrentProcessId();
-    st->sessionId = _tapSessionId;
-    st->hostExiting = 0;
+    // Defer actual shared-memory writes to PushTapState() so every update uses the Seqlock protocol.
     return true;
 }
 
@@ -212,16 +177,9 @@ struct TaskbarManager::TapAttachContext {
     std::atomic<bool> attachInProgress{ false };
     std::atomic<bool> shuttingDown{ false };
     std::atomic<DWORD> tapExplorerPid{ 0 };
+    std::atomic<DWORD> targetExplorerPid{ 0 };
     HWND ownerHwnd = nullptr;
     UINT tapAttachedMsg = 0;
-    DWORD targetExplorerPid = 0;
-    HANDLE dupStopEvt = nullptr;
-    HANDLE dupReadyEvt = nullptr;
-
-    ~TapAttachContext() {
-        if (dupStopEvt) CloseHandle(dupStopEvt);
-        if (dupReadyEvt) CloseHandle(dupReadyEvt);
-    }
 };
 
 void TaskbarManager::ShutdownTapIpc() {
@@ -262,18 +220,10 @@ struct TaskbarManager::TapAttachWorkerArg {
 DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
     std::unique_ptr<TapAttachWorkerArg> arg(reinterpret_cast<TapAttachWorkerArg*>(param));
     if (arg && arg->ctx) {
-        arg->ctx->targetExplorerPid = arg->explorerPid;
-        // Move duplicated handles into local scope via temporary context copy
-        auto runCtx = std::make_shared<TapAttachContext>();
-        runCtx->ownerHwnd = arg->ctx->ownerHwnd;
-        runCtx->tapAttachedMsg = arg->ctx->tapAttachedMsg;
-        runCtx->targetExplorerPid = arg->explorerPid;
-        runCtx->dupStopEvt = arg->dupStopEvt;
-        runCtx->dupReadyEvt = arg->dupReadyEvt;
-        arg->dupStopEvt = nullptr;
-        arg->dupReadyEvt = nullptr;
-
-        // Pass shared state flags through arg->ctx while reading handles from runCtx
+        auto isStale = [&arg]() {
+            return arg->ctx->shuttingDown.load() ||
+                   arg->ctx->targetExplorerPid.load() != arg->explorerPid;
+        };
         fs::path srcDll = GetAppRoot() / L"LeapaperTaskbarTAP.dll";
         std::error_code ec;
         if (!fs::exists(srcDll, ec)) {
@@ -320,7 +270,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         HWND mainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
         DWORD barPid = 0;
         DWORD barTid = mainBar ? GetWindowThreadProcessId(mainBar, &barPid) : 0;
-        if (!barTid || barPid != arg->explorerPid || arg->ctx->shuttingDown.load()) {
+        if (!barTid || barPid != arg->explorerPid || isStale()) {
             arg->ctx->attachInProgress.store(false);
             return 0;
         }
@@ -353,16 +303,16 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         SendMessageTimeoutW(mainBar, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
 
         bool ready = false;
-        HANDLE waitHandles[2]{ runCtx->dupStopEvt, runCtx->dupReadyEvt };
-        const DWORD waitCount = (runCtx->dupStopEvt && runCtx->dupReadyEvt) ? 2u : 0u;
+        HANDLE waitHandles[2]{ arg->dupStopEvt, arg->dupReadyEvt };
+        const DWORD waitCount = (arg->dupStopEvt && arg->dupReadyEvt) ? 2u : 0u;
         const DWORD phaseTimeouts[3] = { 500u, 1500u, 10000u };
-        for (int phase = 0; phase < 3 && waitCount == 2u && !arg->ctx->shuttingDown.load(); ++phase) {
+        for (int phase = 0; phase < 3 && waitCount == 2u && !isStale(); ++phase) {
             if (phase > 0) {
                 SendMessageTimeoutW(mainBar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
                 SendMessageTimeoutW(mainBar, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 250, &msgRes);
             }
             DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, phaseTimeouts[phase]);
-            if (res == WAIT_OBJECT_0) {
+            if (res == WAIT_OBJECT_0 || isStale()) {
                 break;
             }
             if (res == WAIT_OBJECT_0 + 1) {
@@ -374,14 +324,14 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         UnhookWindowsHookEx(hHook);
         FreeLibrary(hTap);
 
-        if (ready && !arg->ctx->shuttingDown.load()) {
+        if (ready && !isStale()) {
             arg->ctx->tapExplorerPid.store(arg->explorerPid);
             arg->ctx->xamlTapActive.store(true);
-            if (runCtx->ownerHwnd && runCtx->tapAttachedMsg && IsWindow(runCtx->ownerHwnd)) {
-                PostMessageW(runCtx->ownerHwnd, runCtx->tapAttachedMsg, 0, 0);
+            if (arg->ctx->ownerHwnd && arg->ctx->tapAttachedMsg && IsWindow(arg->ctx->ownerHwnd)) {
+                PostMessageW(arg->ctx->ownerHwnd, arg->ctx->tapAttachedMsg, 0, 0);
             }
             AppendLog(L"TaskbarManager: LeapaperTaskbarTAP attached cleanly.");
-        } else if (!arg->ctx->shuttingDown.load()) {
+        } else if (!isStale()) {
             AppendLog(L"TaskbarManager: Timed out waiting for LeapaperTaskbarTAP ready signal.");
         }
         arg->ctx->attachInProgress.store(false);
@@ -411,6 +361,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
         _tapAttachThread = nullptr;
     }
     if (_tapStopEvt) ResetEvent(_tapStopEvt);
+    _tapCtx->targetExplorerPid.store(explorerPid);
 
     auto arg = std::make_unique<TapAttachWorkerArg>();
     arg->ctx = _tapCtx;
@@ -527,7 +478,7 @@ bool TaskbarManager::NeedsKeepAliveTimer() const {
 }
 
 UINT TaskbarManager::KeepAliveIntervalMs() const {
-    return 500u;
+    return 1000u;
 }
 
 void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
@@ -578,6 +529,7 @@ void TaskbarManager::OnTaskbarCreated() {
         }
     }
     if (_tapCtx) {
+        _tapCtx->targetExplorerPid.store(0);
         _tapCtx->xamlTapActive.store(false);
         _tapCtx->tapExplorerPid.store(0);
     }
@@ -717,7 +669,7 @@ void TaskbarManager::InstallHooks(bool needMaximized, bool needForeground) {
     if (_hooksHaveMax == needMaximized && _hooksHaveFg == needForeground && !_hooks.empty()) return;
     UninstallHooks();
     auto addHook = [this](DWORD minEvt, DWORD maxEvt) {
-        if (HWINEVENTHOOK h = SetWinEventHook(minEvt, maxEvt, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT)) {
+        if (HWINEVENTHOOK h = SetWinEventHook(minEvt, maxEvt, nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)) {
             _hooks.push_back(h);
         }
     };

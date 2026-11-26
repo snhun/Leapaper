@@ -1,6 +1,7 @@
 #include "localization.h"
 #include <windows.h>
-#include <cstring>
+#include <string_view>
+#include <unordered_map>
 
 namespace leapaper {
 
@@ -79,13 +80,19 @@ bool IsChineseUi(const std::wstring& langPref) {
 }
 
 const wchar_t* Tr(const char* key, const std::wstring& langPref) {
-    const bool zh = IsChineseUi(langPref);
-    for (const auto& entry : kStrings) {
-        if (std::strcmp(entry.key, key) == 0) {
-            return zh ? entry.zh : entry.en;
+    if (!key) return L"";
+    static const std::unordered_map<std::string_view, size_t> kIndex = []() {
+        std::unordered_map<std::string_view, size_t> m;
+        m.reserve(std::size(kStrings));
+        for (size_t i = 0; i < std::size(kStrings); ++i) {
+            m.emplace(kStrings[i].key, i);
         }
-    }
-    return L"";
+        return m;
+    }();
+    auto it = kIndex.find(key);
+    if (it == kIndex.end()) return L"";
+    const auto& entry = kStrings[it->second];
+    return IsChineseUi(langPref) ? entry.zh : entry.en;
 }
 
 } // namespace leapaper

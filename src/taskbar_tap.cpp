@@ -42,7 +42,7 @@ std::atomic<LONG> g_moduleRefs{ 0 };
 std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteReady{ false };
 
-constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v8";
+constexpr wchar_t kDispatchWndClass[] = L"LeapaperTapUiDispatchWnd_v9";
 constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 
@@ -416,17 +416,35 @@ public:
         VisualElement element,
         VisualMutationType mutationType) override {
         if (mutationType == Remove) {
-            std::lock_guard<std::mutex> lock(_mtx);
-            auto it = _handleToKey.find(element.Handle);
-            if (it != _handleToKey.end()) {
-                const InstanceHandle targetKey = it->second;
-                _fills.erase(targetKey);
-                _strokes.erase(targetKey);
-                _themeRoots.erase(targetKey);
-                for (auto hit = _handleToKey.begin(); hit != _handleToKey.end(); ) {
-                    if (hit->second == targetKey) hit = _handleToKey.erase(hit);
-                    else ++hit;
+            FillEntry droppedFill{};
+            StrokeEntry droppedStroke{};
+            ThemeRootEntry droppedRoot{};
+            {
+                std::lock_guard<std::mutex> lock(_mtx);
+                auto it = _handleToKey.find(element.Handle);
+                if (it != _handleToKey.end()) {
+                    const InstanceHandle targetKey = it->second;
+                    if (auto f = _fills.find(targetKey); f != _fills.end()) {
+                        droppedFill = std::move(f->second);
+                        _fills.erase(f);
+                    }
+                    if (auto s = _strokes.find(targetKey); s != _strokes.end()) {
+                        droppedStroke = std::move(s->second);
+                        _strokes.erase(s);
+                    }
+                    if (auto r = _themeRoots.find(targetKey); r != _themeRoots.end()) {
+                        droppedRoot = std::move(r->second);
+                        _themeRoots.erase(r);
+                    }
+                    for (auto hit = _handleToKey.begin(); hit != _handleToKey.end(); ) {
+                        if (hit->second == targetKey) hit = _handleToKey.erase(hit);
+                        else ++hit;
+                    }
                 }
+            }
+            // Release COM references outside _mtx to prevent re-entrancy deadlocks.
+            if (droppedFill.uiThreadId == GetCurrentThreadId()) {
+                ResetFillResources(droppedFill);
             }
             return S_OK;
         }
@@ -555,7 +573,9 @@ public:
         }
 
         if (mode == kApplyRestoreAndAck) {
-            SignalRestoredEvent();
+            if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                SignalRestoredEvent();
+            }
         }
     }
 
@@ -588,6 +608,7 @@ private:
         ComPtr<WUC::ICompositionBrush> cachedAcrylicBrush;
         ComPtr<WUC::ICompositionBrush> cachedOpaqueBrush;
         DWORD uiThreadId = 0;
+        uint32_t lastAppliedStyle = UINT32_MAX;
     };
 
     struct StrokeEntry {
@@ -938,6 +959,7 @@ private:
         entry.cachedOpaqueBrush.Reset();
         entry.sharedBackdrop.Reset();
         entry.compositor.Reset();
+        entry.lastAppliedStyle = UINT32_MAX;
     }
 
     static bool ApplyThemeRootOnUiThread(ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
@@ -956,6 +978,13 @@ private:
             ? leapaper::TAP_STYLE_NORMAL
             : st.style;
 
+        // Idempotent fast-path: skip redundant SpriteVisual rebuild & UpdateLayout when state is unchanged
+        if (!st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
+            if (effStyle == leapaper::TAP_STYLE_NORMAL || effStyle == leapaper::TAP_STYLE_CLEAR || entry.sprite) {
+                return true;
+            }
+        }
+
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
             DetachAndReleaseSprite(entry);
             if (!st.enabled || st.restoreAll || st.hostExiting) {
@@ -965,6 +994,9 @@ private:
             entry.fillUi->put_Visibility(WUX::Visibility_Visible);
             HRESULT hr = entry.fillUi->put_Opacity(1.0);
             FlushHostVisualTree(entry.hostUi.Get());
+            if (SUCCEEDED(hr) && st.enabled && !st.restoreAll && !st.hostExiting) {
+                entry.lastAppliedStyle = effStyle;
+            }
             return !IsDeadObjectHr(hr);
         }
 
@@ -976,6 +1008,9 @@ private:
             HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Collapsed);
             HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
             FlushHostVisualTree(entry.hostUi.Get());
+            if (SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
+                entry.lastAppliedStyle = effStyle;
+            }
             return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
         }
 
@@ -1035,6 +1070,7 @@ private:
             if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && SUCCEEDED(hr4)) {
                 entry.sprite = std::move(newSprite);
                 entry.spriteVisual = std::move(newVisual);
+                entry.lastAppliedStyle = effStyle;
                 FlushHostVisualTree(entry.hostUi.Get());
                 return true;
             }
@@ -1063,8 +1099,15 @@ private:
                 if (hwnd && IsWindow(hwnd)) targets.push_back(hwnd);
             }
         }
+        if (mode == kApplyRestoreAndAck) {
+            _pendingRestoreAcks.store(static_cast<LONG>(targets.size()), std::memory_order_release);
+        }
         for (HWND hwnd : targets) {
-            PostMessageW(hwnd, kMsgApplyTapState, mode, 0);
+            if (!PostMessageW(hwnd, kMsgApplyTapState, mode, 0) && mode == kApplyRestoreAndAck) {
+                if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    SignalRestoredEvent();
+                }
+            }
         }
         return !targets.empty();
     }
@@ -1203,6 +1246,7 @@ private:
     HANDLE _ipcMap = nullptr;
     const void* _ipcView = nullptr;
 
+    std::atomic<LONG> _pendingRestoreAcks{ 0 };
     HANDLE _stopEvent = nullptr;
     HANDLE _watcherThread = nullptr;
 };

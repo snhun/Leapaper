@@ -112,13 +112,15 @@ static std::unordered_map<std::string, MFVideoNormalizedRect> g_cropCache;
 
 static std::string BuildCropCacheKey(const std::wstring& path) {
     namespace fs = std::filesystem;
-    std::error_code ec;
+    std::error_code ecSz, ecTime;
     fs::path p(path);
-    auto sz = fs::file_size(p, ec);
-    if (ec) return {};
+    auto sz = fs::file_size(p, ecSz);
+    if (ecSz) return {};
+    auto mtime = fs::last_write_time(p, ecTime);
+    const long long mtimeTicks = ecTime ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
     std::string utf8 = WideToUtf8(p.filename().wstring());
     if (utf8.empty()) return {};
-    return utf8 + "|" + std::to_string(sz);
+    return utf8 + "|" + std::to_string(sz) + "|" + std::to_string(mtimeTicks);
 }
 
 static void EnsureCropCacheLoadedLocked() {
@@ -369,6 +371,9 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 }
 
                 if (measured) {
+                    if (validFrames > 0 && (w != sampledW || h != sampledH)) {
+                        continue; // Skip mismatched resolution frame in variable-res streams
+                    }
                     sampledW = w;
                     sampledH = h;
                     minL = std::min(minL, fL);
@@ -596,6 +601,12 @@ void MediaFoundationPlayer::OnPlaybackError() {
     }
     _lastErrorRecoverTick = now;
     RecoverIfDeviceLost();
+}
+
+void MediaFoundationPlayer::UpdateCurrentPath(const std::wstring& newPath) {
+    if (!newPath.empty()) {
+        _currentPath = newPath;
+    }
 }
 
 bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused) {
