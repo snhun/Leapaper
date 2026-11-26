@@ -122,20 +122,6 @@ inline bool IsIgnoredOverlayProcess(HWND hwnd, const wchar_t* cls) {
            _wcsicmp(name, L"NVIDIA Share.exe") == 0;
 }
 
-inline uint32_t GetWindowsBuildNumber() {
-    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll) return 0;
-    auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
-    if (!fn) return 0;
-    RTL_OSVERSIONINFOW info{};
-    info.dwOSVersionInfoSize = sizeof(info);
-    if (fn(&info) != 0) return 0;
-    if (info.dwMajorVersion > 10) return 99999u;
-    if (info.dwMajorVersion == 10) return static_cast<uint32_t>(info.dwBuildNumber);
-    return 0;
-}
-
 inline bool ReadPersonalizeIsDark(const wchar_t* valueName, bool defaultVal) {
     DWORD light = 0;
     DWORD sz = sizeof(light);

@@ -42,7 +42,6 @@ enum TrayMenuId : UINT {
     IDM_TB_CLEAR,
     IDM_TB_ACRYLIC,
     IDM_TB_BLUR,
-    IDM_TB_OPAQUE,
     IDM_AUTOSTART,
     IDM_EXIT
 };
@@ -54,21 +53,17 @@ static void DisableBackgroundPowerThrottling() {
     pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     pts.StateMask = 0;
-    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts))) {
-        // Fallback for Windows 10 and Windows 11 21H2 where IGNORE_TIMER_RESOLUTION is unsupported
-        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
-    }
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
 }
 
 static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
     TaskbarConfig cfg{};
     cfg.enabled = s.taskbarEnabled;
-    cfg.desktopStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarDesktopStyle, 0, 4));
+    cfg.desktopStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarDesktopStyle, 0, 3));
     cfg.dynamicMaximized = s.taskbarDynamicMaximized;
-    cfg.maximizedStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarMaximizedStyle, 0, 4));
+    cfg.maximizedStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarMaximizedStyle, 0, 3));
     cfg.dynamicStart = s.taskbarDynamicStart;
-    cfg.startStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarStartStyle, 0, 4));
+    cfg.startStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarStartStyle, 0, 3));
     cfg.iconStyle = static_cast<TaskbarIconStyle>(std::clamp(s.taskbarIconStyle, 0, 2));
     cfg.hideTaskbarLine = s.taskbarHideLine;
     return cfg;
@@ -135,10 +130,12 @@ public:
         std::error_code existEc;
         if (!active.empty() && fs::exists(active, existEc)) {
             RecoverSuspendedSlideshowIfNeeded(false);
-            _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
-            // Start async MF demux/decode in parallel with Explorer desktop attachment.
-            _player.LoadFile(active.wstring(), IsEffectivelyPaused());
-            AttachWallpaperWithRetry(false);
+            if (_player.Initialize(_hostHwnd, _settings.mute, _settings.volume) &&
+                _player.LoadFile(active.wstring(), IsEffectivelyPaused())) {
+                AttachWallpaperWithRetry(false);
+            } else {
+                AppendLog(L"Startup: failed to initialize/load saved activeWallpaper; skipping desktop attach.");
+            }
         } else {
             if (!_settings.activeWallpaper.empty()) {
                 _settings.activeWallpaper.clear();
@@ -569,7 +566,6 @@ private:
             AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 1 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_CLEAR, Tr("TrayTbClear", lang));
             AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 3 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_ACRYLIC, Tr("TrayTbAcrylic", lang));
             AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 2 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_BLUR, Tr("TrayTbBlur", lang));
-            AppendMenuW(tbMenu, MF_STRING | (tbOn && tbStyle == 4 ? MF_CHECKED : MF_UNCHECKED), IDM_TB_OPAQUE, Tr("TrayTbOpaque", lang));
             if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(tbMenu), Tr("TrayTaskbarMenu", lang))) {
                 DestroyMenu(tbMenu);
             }
@@ -877,7 +873,6 @@ private:
             case IDM_TB_CLEAR: g_instance->SetQuickTaskbarMode(true, 1); break;
             case IDM_TB_BLUR: g_instance->SetQuickTaskbarMode(true, 2); break;
             case IDM_TB_ACRYLIC: g_instance->SetQuickTaskbarMode(true, 3); break;
-            case IDM_TB_OPAQUE: g_instance->SetQuickTaskbarMode(true, 4); break;
             case IDM_AUTOSTART:
                 g_instance->SetAutoStart(!g_instance->_settings.autoStart);
                 break;

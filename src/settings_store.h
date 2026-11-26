@@ -17,10 +17,10 @@ struct AppSettings {
 
     // Taskbar transparency & icon settings
     bool taskbarEnabled = true;
-    int taskbarDesktopStyle = 2;      // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic, 4=Opaque
-    int taskbarMaximizedStyle = 3;    // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic, 4=Opaque
-    int taskbarStartStyle = 3;        // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic, 4=Opaque
-    int taskbarIconStyle = 0;         // 0=Auto, 1=Light(White), 2=Dark(Black)
+    int taskbarDesktopStyle = 2;      // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic
+    int taskbarMaximizedStyle = 3;    // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic
+    int taskbarStartStyle = 3;        // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic
+    int taskbarIconStyle = 1;         // 0=Auto, 1=Light(default), 2=Dark
     bool taskbarDynamicMaximized = false;
     bool taskbarDynamicStart = false;
     bool taskbarHideLine = true;

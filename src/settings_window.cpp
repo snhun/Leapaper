@@ -2,7 +2,6 @@
 #include "desktop_host.h"
 #include "localization.h"
 #include "resource.h"
-#include "win_utils.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -49,8 +48,7 @@ static void PopulateStyleCombo(HWND combo, const std::wstring& lang, int selecte
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbStyleClear", lang));
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbStyleBlur", lang));
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbStyleAcrylic", lang));
-    SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbStyleOpaque", lang));
-    SendMessageW(combo, CB_SETCURSEL, std::clamp(selected, 0, 4), 0);
+    SendMessageW(combo, CB_SETCURSEL, std::clamp(selected, 0, 3), 0);
 }
 
 static void PopulateIconStyleCombo(HWND combo, const std::wstring& lang, int selected) {
@@ -59,11 +57,6 @@ static void PopulateIconStyleCombo(HWND combo, const std::wstring& lang, int sel
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbIconLight", lang));
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbIconDark", lang));
     SendMessageW(combo, CB_SETCURSEL, std::clamp(selected, 0, 2), 0);
-}
-
-static bool IsWin11XamlTaskbarSupported() {
-    static const bool s_supported = (GetWindowsBuildNumber() >= 22621u);
-    return s_supported;
 }
 
 SettingsWindow::SettingsWindow(HINSTANCE hInst, IAppController* app)
@@ -176,12 +169,11 @@ void SettingsWindow::LayoutAllControls() {
     const int padX      = S(14);
     const int x         = margin + padX;
     const int cw        = cardW - padX * 2; // 568
-    const int comboW    = S(118);
+    const int comboW    = S(130);
     const int gap       = S(6);
     const int btnPad    = S(28);
     const int btnGap    = S(8);
     const int chkBoxW   = S(20);
-    const int rightCmbX = x + cw - comboW;
 
     HDWP hdwp = BeginDeferWindowPos(38);
     auto place = [&](HWND ctrl, int cx, int cy, int w, int h) {
@@ -226,47 +218,38 @@ void SettingsWindow::LayoutAllControls() {
     int c0Bot = y + S(84);
     _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
 
-    // Card 1: Taskbar Transparency (with horizontal collision guard)
+    // Card 1: Taskbar & Transparency (balanced 2-column x 3-row aligned grid)
     int c1Top = c0Bot + S(10);
     y = c1Top + S(12);
     place(_lblSecTaskbar, x, y, cw, S(20));
     y += S(26);
-    int wEnable   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbEnable",   lang)) + S(6);
-    int wHideLine = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbHideLine", lang)) + S(6);
-    int wMax      = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel",    lang)) + S(4);
-    int dynMaxX   = rightCmbX - gap - wMax;
-    const int hideX = x + wEnable + S(12);
-    const int minSafeGap = S(8);
-    if (hideX + wHideLine + minSafeGap > dynMaxX) {
-        int availHide = std::max(S(60), dynMaxX - hideX - minSafeGap);
-        wHideLine = std::min(wHideLine, availHide);
-        if (hideX + wHideLine + minSafeGap > dynMaxX) {
-            wMax = std::max(S(60), rightCmbX - gap - (hideX + wHideLine + minSafeGap));
-            dynMaxX = rightCmbX - gap - wMax;
-        }
-    }
-    place(_chkTbEnable,   x,         y + S(2), wEnable,   S(22));
-    place(_chkTbHideLine, hideX,     y + S(2), wHideLine, S(22));
-    place(_chkTbDynMax,   dynMaxX,   y + S(2), wMax,      S(22));
-    place(_cmbTbMax,      rightCmbX, y,        comboW,    S(160));
+
+    const int colGap    = S(24);
+    const int colW      = (cw - colGap) / 2;
+    const int col1X     = x;
+    const int col2X     = x + colW + colGap;
+    const int col1CmbX  = col1X + colW - comboW;
+    const int col2CmbX  = x + cw - comboW;
+    const int colLblW   = colW - comboW - gap;
+
+    // Row 1: Primary switches
+    place(_chkTbEnable,   col1X, y + S(2), colW, S(22));
+    place(_chkTbHideLine, col2X, y + S(2), colW, S(22));
+    y += S(30);
+
+    // Row 2: Desktop style | Taskbar icon style
+    place(_lblTbDesktop,   col1X,    y + S(4), colLblW, S(20));
+    place(_cmbTbDesktop,   col1CmbX, y,        comboW,  S(140));
+    place(_lblTbIconStyle, col2X,    y + S(4), colLblW, S(20));
+    place(_cmbTbIconStyle, col2CmbX, y,        comboW,  S(120));
     y += S(32);
-    const int wDesk   = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(4);
-    const int deskCmbX = x + wDesk + gap;
-    int wStart        = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(4);
-    int dynStartX     = rightCmbX - gap - wStart;
-    if (deskCmbX + comboW + minSafeGap > dynStartX) {
-        wStart = std::max(S(60), rightCmbX - gap - (deskCmbX + comboW + minSafeGap));
-        dynStartX = rightCmbX - gap - wStart;
-    }
-    place(_lblTbDesktop,  x,         y + S(4), wDesk,  S(20));
-    place(_cmbTbDesktop,  deskCmbX,  y,        comboW, S(160));
-    place(_chkTbDynStart, dynStartX, y + S(2), wStart, S(22));
-    place(_cmbTbStart,    rightCmbX, y,        comboW, S(160));
-    y += S(32);
-    const int wIconLbl = MeasureTextWidth(_fontRegular, Tr("TbIconStyleLabel", lang)) + S(4);
-    const int iconCmbW = S(138);
-    place(_lblTbIconStyle, x,                y + S(4), wIconLbl, S(20));
-    place(_cmbTbIconStyle, x + wIconLbl + gap, y,      iconCmbW, S(120));
+
+    // Row 3: Dynamic maximized style | Dynamic start menu style
+    place(_chkTbDynMax,   col1X,    y + S(2), colLblW, S(22));
+    place(_cmbTbMax,      col1CmbX, y,        comboW,  S(140));
+    place(_chkTbDynStart, col2X,    y + S(2), colLblW, S(22));
+    place(_cmbTbStart,    col2CmbX, y,        comboW,  S(140));
+
     int c1Bot = y + S(36);
     _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
 
@@ -491,7 +474,7 @@ void SettingsWindow::UpdateTaskbarControlStates() {
     EnableWindow(_chkTbDynStart, en);
     EnableWindow(_cmbTbStart, (en && s.taskbarDynamicStart) ? TRUE : FALSE);
     EnableWindow(_chkTbHideLine, en);
-    EnableWindow(_cmbTbIconStyle, (en && IsWin11XamlTaskbarSupported()) ? TRUE : FALSE);
+    EnableWindow(_cmbTbIconStyle, en);
 }
 
 void SettingsWindow::SyncStatusOnly() {
@@ -562,9 +545,9 @@ void SettingsWindow::ApplyLocalization() {
     SetWindowTextW(_lblCurWp, s.activeWallpaper.empty() ? Tr("NoWallpaper", lang) : s.activeWallpaper.c_str());
 
     if (!langChanged) {
-        SendMessageW(_cmbTbDesktop,   CB_SETCURSEL, std::clamp(s.taskbarDesktopStyle, 0, 4), 0);
-        SendMessageW(_cmbTbMax,       CB_SETCURSEL, std::clamp(s.taskbarMaximizedStyle, 0, 4), 0);
-        SendMessageW(_cmbTbStart,     CB_SETCURSEL, std::clamp(s.taskbarStartStyle, 0, 4), 0);
+        SendMessageW(_cmbTbDesktop,   CB_SETCURSEL, std::clamp(s.taskbarDesktopStyle, 0, 3), 0);
+        SendMessageW(_cmbTbMax,       CB_SETCURSEL, std::clamp(s.taskbarMaximizedStyle, 0, 3), 0);
+        SendMessageW(_cmbTbStart,     CB_SETCURSEL, std::clamp(s.taskbarStartStyle, 0, 3), 0);
         SendMessageW(_cmbTbIconStyle, CB_SETCURSEL, std::clamp(s.taskbarIconStyle, 0, 2), 0);
         return;
     }
@@ -1027,7 +1010,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_DESKTOP:
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbDesktop, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarDesktopStyle = std::clamp(sel, 0, 4);
+                _app->Settings().taskbarDesktopStyle = std::clamp(sel, 0, 3);
                 _app->ApplySettingsChanged();
             }
             break;
@@ -1040,7 +1023,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_MAX:
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbMax, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarMaximizedStyle = std::clamp(sel, 0, 4);
+                _app->Settings().taskbarMaximizedStyle = std::clamp(sel, 0, 3);
                 _app->ApplySettingsChanged();
             }
             break;
@@ -1053,7 +1036,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_START:
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbStart, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarStartStyle = std::clamp(sel, 0, 4);
+                _app->Settings().taskbarStartStyle = std::clamp(sel, 0, 3);
                 _app->ApplySettingsChanged();
             }
             break;

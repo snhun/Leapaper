@@ -8,7 +8,6 @@
 #include <shobjidl.h>
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cwchar>
 #include <filesystem>
 
@@ -57,17 +56,6 @@ static BOOL CALLBACK EnumMonitorAutoHideProc(HMONITOR hMon, HDC, LPRECT lprcMon,
         if (bar == ctx->target) {
             ctx->found = hMon;
             return FALSE;
-        }
-    }
-    return TRUE;
-}
-
-static BOOL CALLBACK CountXamlIslandsProc(HWND hwnd, LPARAM lParam) {
-    if (ClassNameEquals(hwnd, L"Windows.UI.Composition.DesktopWindowContentBridge")) {
-        wchar_t title[64]{};
-        if (GetWindowTextW(hwnd, title, 64) > 0 && wcscmp(title, L"DesktopWindowXamlSource") == 0) {
-            auto* count = reinterpret_cast<uint32_t*>(lParam);
-            ++(*count);
         }
     }
     return TRUE;
@@ -438,7 +426,6 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
                                   const std::vector<TapMonitorEntry>* monitorEntries) {
     if (!_tapView) return;
     const uint32_t nextEnabled   = (_config.enabled && !restoreAll && !hostExiting) ? 1u : 0u;
-    const uint32_t nextIsDark    = _isTaskbarDark ? 1u : 0u;
     const uint32_t nextIconStyle = nextEnabled ? static_cast<uint32_t>(_config.iconStyle) : static_cast<uint32_t>(TAP_ICON_AUTO);
     const uint32_t nextStyle     = static_cast<uint32_t>(app.style);
     const uint32_t nextBorder  = (restoreAll || hostExiting || app.showLine) ? 1u : 0u;
@@ -469,7 +456,6 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         st->sessionId == _tapSessionId &&
         st->expectedTapHash == _tapDllHash &&
         st->enabled == nextEnabled &&
-        st->isDarkTheme == nextIsDark &&
         st->iconStyle == nextIconStyle &&
         st->style == nextStyle &&
         st->showBorder == nextBorder &&
@@ -496,7 +482,6 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     st->expectedTapHash = _tapDllHash;
     st->forceNonce      = _tapForceNonce;
     st->enabled         = nextEnabled;
-    st->isDarkTheme     = nextIsDark;
     st->iconStyle       = nextIconStyle;
     st->style           = nextStyle;
     st->showBorder      = nextBorder;
@@ -530,9 +515,6 @@ bool TaskbarManager::Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT s
     _startVisibilityMsg = startVisibilityMsg;
     _tapAttachedMsg = tapAttachedMsg;
     _config = config;
-    const uint32_t winBuild = GetWindowsBuildNumber();
-    _isWindows11 = (winBuild >= 22000u);
-    _isWin11XamlBuild = (winBuild >= 22621u);
     _isTaskbarDark = IsTaskbarDarkTheme();
     _tapCtx = std::make_shared<TapAttachContext>();
     _tapCtx->ownerHwnd = ownerHwnd;
@@ -567,12 +549,8 @@ void TaskbarManager::Shutdown() {
 
 bool TaskbarManager::NeedsKeepAliveTimer() const {
     if (!_initialized || !_config.enabled || _sessionLocked) return false;
-    // On Windows 11 XAML, once TAP is attached, maximized windows and Explorer restarts
-    // are tracked 100% event-driven (WinEvents + TaskbarCreated), so zero polling is needed.
-    if (_taskbarType == TaskbarType::XAML && _tapCtx && _tapCtx->xamlTapActive.load()) {
-        return false;
-    }
-    return true;
+    // Once TAP is attached on Windows 11, maximized windows and Explorer restarts are 100% event-driven.
+    return !(_tapCtx && _tapCtx->xamlTapActive.load());
 }
 
 UINT TaskbarManager::KeepAliveIntervalMs() const {
@@ -591,7 +569,7 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
 
     if (!_config.enabled) {
         CancelTransitionReassert();
-        if (wasEnabled || _taskbarType == TaskbarType::XAML) ReturnToStock(false);
+        if (wasEnabled) ReturnToStock(false);
         return;
     }
 
@@ -697,7 +675,7 @@ void TaskbarManager::StopStartMenuGuardTimer() {
 }
 
 void TaskbarManager::ScheduleTransitionReassert() {
-    if (!_ownerHwnd || _taskbarType != TaskbarType::XAML || _sessionLocked) return;
+    if (!_ownerHwnd || _sessionLocked) return;
     if (SetTimer(_ownerHwnd, kTransitionReassertTimerId, 220u, TransitionReassertTimerProc) != 0) {
         _reassertTimerActive = true;
     }
@@ -877,7 +855,7 @@ void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
 }
 
 bool TaskbarManager::SyncExplorerTapState(bool throttled) {
-    if (_taskbarType != TaskbarType::XAML || !_tapCtx) return false;
+    if (!_tapCtx) return false;
     HWND liveMainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD livePid = 0;
     if (liveMainBar) GetWindowThreadProcessId(liveMainBar, &livePid);
@@ -916,16 +894,10 @@ void TaskbarManager::TickKeepAlive() {
     if (SyncExplorerTapState(true)) return;
 
     bool missingTaskbar = _taskbars.empty();
-    for (auto& [mon, info] : _taskbars) {
+    for (const auto& [mon, info] : _taskbars) {
         if (!IsWindow(info.taskbar.taskbarWindow)) {
             missingTaskbar = true;
             break;
-        }
-        if (_taskbarType != TaskbarType::XAML) {
-            Appearance app = ResolveAppearance(mon, info);
-            if (app.style != TaskbarStyle::Normal) {
-                ApplyAccentToTaskbar(info.taskbar.taskbarWindow, app, true);
-            }
         }
     }
     if (missingTaskbar) {
@@ -1079,36 +1051,11 @@ HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd) const {
     return MonitorFromWindow(taskbarHwnd, MONITOR_DEFAULTTONEAREST);
 }
 
-TaskbarManager::TaskbarType TaskbarManager::DetectTaskbarType(HWND taskbarHwnd) const {
-    // On Windows 11 22H2+ (build >= 22621), Shell_TrayWnd retains a hidden legacy ReBarWindow32
-    // child for Win32 compatibility, while rendering the actual taskbar via DesktopWindowXamlSource
-    // (1 or more islands). Therefore, any DesktopWindowXamlSource on build >= 22621 is XAML.
-    uint32_t islands = 0;
-    EnumChildWindows(taskbarHwnd, CountXamlIslandsProc, reinterpret_cast<LPARAM>(&islands));
-    if (islands >= 1) {
-        return _isWin11XamlBuild ? TaskbarType::XAML : TaskbarType::Mixed;
-    }
-
-    if (HWND rebar = FindWindowExW(taskbarHwnd, nullptr, L"ReBarWindow32", nullptr)) {
-        RECT rc{};
-        if (IsWindowVisible(rebar) && GetWindowRect(rebar, &rc) &&
-            (rc.right - rc.left) > 10 && (rc.bottom - rc.top) > 10) {
-            return TaskbarType::Classic;
-        }
-    }
-    return _isWin11XamlBuild ? TaskbarType::XAML : TaskbarType::Classic;
-}
-
 void TaskbarManager::InsertTaskbar(HMONITOR mon, HWND hwnd) {
     TaskbarInfo info{};
     info.taskbarWindow = hwnd;
-    if (_taskbarType == TaskbarType::Mixed) {
-        info.workerWWindow = FindWindowExW(hwnd, nullptr, L"WorkerW", nullptr);
-        info.innerXamlContent = FindWindowExW(hwnd, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", L"DesktopWindowXamlSource");
-    } else if (_taskbarType == TaskbarType::Classic || _taskbarType == TaskbarType::XAML) {
-        if (HWND trayNotify = FindWindowExW(hwnd, nullptr, L"TrayNotifyWnd", nullptr)) {
-            info.peekWindow = FindWindowExW(trayNotify, nullptr, L"TrayShowDesktopButtonWClass", nullptr);
-        }
+    if (HWND trayNotify = FindWindowExW(hwnd, nullptr, L"TrayNotifyWnd", nullptr)) {
+        info.peekWindow = FindWindowExW(trayNotify, nullptr, L"TrayShowDesktopButtonWClass", nullptr);
     }
     _normalTaskbars.insert(hwnd);
     _taskbars[mon] = MonitorInfo{ info, {} };
@@ -1129,14 +1076,12 @@ void TaskbarManager::ResetState() {
     _startMonitor = nullptr;
     _startStaleTicks = 0;
     _isTaskbarDark = IsTaskbarDarkTheme();
-    _taskbarType = TaskbarType::Unknown;
 
     DWORD xamlExplorerPid = 0;
     HWND mainBar = nullptr;
     while ((mainBar = FindWindowExW(nullptr, mainBar, L"Shell_TrayWnd", nullptr)) != nullptr) {
         if (IsExplorerWindow(mainBar)) {
-            _taskbarType = DetectTaskbarType(mainBar);
-            if (_taskbarType == TaskbarType::XAML && _config.enabled) {
+            if (_config.enabled) {
                 GetWindowThreadProcessId(mainBar, &xamlExplorerPid);
             }
             InsertTaskbar(GetTaskbarMonitor(mainBar), mainBar);
@@ -1229,7 +1174,7 @@ void TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
     const bool maximized = (IsZoomed(hwnd) != FALSE) && (IsIconic(hwnd) == FALSE) && IsTrackedUserWindow(hwnd);
     const HMONITOR mon = maximized ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
 
-    bool anyXamlTransition = false;
+    bool anyTransition = false;
     for (auto& [tbMon, info] : _taskbars) {
         const bool wasEmpty = info.maximizedWindows.empty();
         bool changed = false;
@@ -1241,27 +1186,25 @@ void TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
 
         // Only push taskbar update when empty <-> non-empty state actually transitions
         if (changed && refresh && _config.enabled && (wasEmpty != info.maximizedWindows.empty())) {
-            if (_taskbarType == TaskbarType::XAML) {
-                anyXamlTransition = true;
-            } else {
-                RefreshAttribute(tbMon, info, false);
-            }
+            anyTransition = true;
         }
     }
     // Coalesce cross-monitor drag transitions into a single IPC write + event wakeup
-    if (anyXamlTransition) {
+    if (anyTransition) {
         RefreshAllAttributes(false);
     }
 }
 
 void TaskbarManager::RemoveWindowFromAll(HWND hwnd, bool refresh) {
     if (!hwnd) return;
+    bool anyBecameEmpty = false;
     for (auto& [tbMon, info] : _taskbars) {
-        if (info.maximizedWindows.erase(hwnd) > 0) {
-            if (refresh && _config.enabled && info.maximizedWindows.empty()) {
-                RefreshAttribute(tbMon, info, false);
-            }
+        if (info.maximizedWindows.erase(hwnd) > 0 && info.maximizedWindows.empty()) {
+            anyBecameEmpty = true;
         }
+    }
+    if (anyBecameEmpty && refresh && _config.enabled) {
+        RefreshAllAttributes(false);
     }
 }
 
@@ -1288,10 +1231,7 @@ TaskbarManager::Appearance TaskbarManager::ResolveAppearance(HMONITOR mon, const
 void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& app, bool force) {
     if (!_setWCA || !taskbarHwnd || !IsWindow(taskbarHwnd)) return;
 
-    // On Windows 11 XAML, Normal and Opaque are rendered natively by XAML BackgroundFill; disable WCA backdrop.
-    const bool disableWca = (app.style == TaskbarStyle::Normal) ||
-                            (_taskbarType == TaskbarType::XAML && app.style == TaskbarStyle::Opaque);
-    if (disableWca) {
+    if (app.style == TaskbarStyle::Normal) {
         _lastAccentPolicy.erase(taskbarHwnd);
         auto [it, inserted] = _normalTaskbars.insert(taskbarHwnd);
         if (inserted || force) {
@@ -1299,10 +1239,6 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
             off.AccentState = ACCENT_DISABLED;
             WINDOWCOMPOSITIONATTRIBDATA data{ kWcaAccentPolicy, &off, sizeof(off) };
             _setWCA(taskbarHwnd, &data);
-            if (_taskbarType != TaskbarType::XAML) {
-                DWORD_PTR res = 0;
-                SendMessageTimeoutW(taskbarHwnd, WM_DWMCOMPOSITIONCHANGED, 1, 0, SMTO_ABORTIFHUNG, 200, &res);
-            }
         }
         return;
     }
@@ -1313,27 +1249,19 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
     ACCENT_STATE state = ACCENT_ENABLE_TRANSPARENTGRADIENT;
     uint32_t argb = 0;
 
+    // Clear = pure transparent; Blur & Acrylic layer DWM blur/frosted-acrylic directly over the transparent base.
     switch (app.style) {
     case TaskbarStyle::Clear:
         state = ACCENT_ENABLE_TRANSPARENTGRADIENT;
         argb = 0u;
         break;
     case TaskbarStyle::Blur:
-        if (_isWindows11) {
-            state = ACCENT_ENABLE_ACRYLICBLURBEHIND;
-            argb = 0x1A000000u | neutralRgb;
-        } else {
-            state = ACCENT_ENABLE_BLURBEHIND;
-            argb = neutralRgb;
-        }
+        state = ACCENT_ENABLE_BLURBEHIND;
+        argb = 0u;
         break;
     case TaskbarStyle::Acrylic:
         state = ACCENT_ENABLE_ACRYLICBLURBEHIND;
-        argb = 0x78000000u | neutralRgb;
-        break;
-    case TaskbarStyle::Opaque:
-        state = ACCENT_ENABLE_GRADIENT;
-        argb = 0xFF000000u | neutralRgb;
+        argb = 0x26000000u | neutralRgb;
         break;
     case TaskbarStyle::Normal:
     default:
@@ -1382,29 +1310,6 @@ void TaskbarManager::ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& ap
     _lastAccentPolicy[taskbarHwnd] = { state, gradColor };
 }
 
-void TaskbarManager::ApplyTaskbarLineVisibility(const TaskbarInfo& info, bool show) {
-    if (info.workerWWindow && IsWindow(info.workerWWindow)) {
-        ShowWindow(info.workerWWindow, show ? SW_SHOWNA : SW_HIDE);
-    } else if (info.innerXamlContent && IsWindow(info.innerXamlContent)) {
-        if (!show) {
-            RECT rc{};
-            if (GetClientRect(info.innerXamlContent, &rc)) {
-                UINT dpi = GetDpiForWindow(info.innerXamlContent);
-                if (dpi < 96) dpi = 96;
-                float scale = static_cast<float>(dpi) / 96.0f;
-                rc.top += static_cast<LONG>(std::lround(1.0f * scale));
-                if (HRGN rgn = CreateRectRgnIndirect(&rc)) {
-                    if (!SetWindowRgn(info.innerXamlContent, rgn, TRUE)) {
-                        DeleteObject(rgn);
-                    }
-                }
-            }
-        } else {
-            SetWindowRgn(info.innerXamlContent, nullptr, TRUE);
-        }
-    }
-}
-
 void TaskbarManager::ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show) {
     if (!info.peekWindow || !IsWindow(info.peekWindow)) return;
     LONG_PTR style = GetWindowLongPtrW(info.peekWindow, GWL_EXSTYLE);
@@ -1417,91 +1322,49 @@ void TaskbarManager::ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show)
     }
 }
 
-void TaskbarManager::RefreshAttribute(HMONITOR mon, MonitorInfo& info, bool force) {
-    if (_taskbarType == TaskbarType::XAML) {
-        // Aggregate maximized/start-menu state across all monitors before pushing global XAML TAP state.
-        RefreshAllAttributes(force);
-        return;
-    }
-
-    const TaskbarInfo tbCopy = info.taskbar;
-    const Appearance app = ResolveAppearance(mon, info);
-
-    ApplyAccentToTaskbar(tbCopy.taskbarWindow, app, force);
-    if (_taskbarType == TaskbarType::Mixed && (tbCopy.workerWWindow || tbCopy.innerXamlContent)) {
-        ApplyTaskbarLineVisibility(tbCopy, app.showLine);
-    } else if (_taskbarType == TaskbarType::Classic && tbCopy.peekWindow && !_peekActive) {
-        ApplyAeroPeekVisibility(tbCopy, app.showLine);
-    }
-}
-
 void TaskbarManager::RefreshAllAttributes(bool force) {
-    if (_taskbarType == TaskbarType::XAML) {
-        if (!_taskbars.empty()) {
-            HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-            auto fallbackIt = _taskbars.find(primary);
-            if (fallbackIt == _taskbars.end()) fallbackIt = _taskbars.begin();
-            const Appearance fallbackApp = ResolveAppearance(fallbackIt->first, fallbackIt->second);
+    if (_taskbars.empty()) return;
 
-            std::vector<TapMonitorEntry> monEntries;
-            monEntries.reserve(_taskbars.size());
-            for (const auto& [mon, info] : _taskbars) {
-                const Appearance app = ResolveAppearance(mon, info);
-                // Dual-layer Win11 architecture: host WCA drives real DWM Clear/Blur/Acrylic compositing
-                // while TAP hides XAML BackgroundFill and manages BorderStroke & ThemeRoot icon theme.
-                ApplyAccentToTaskbar(info.taskbar.taskbarWindow, app, force);
-                if (info.taskbar.peekWindow && !_peekActive) {
-                    const bool showPeek = !(_config.enabled && app.style == TaskbarStyle::Clear);
-                    ApplyAeroPeekVisibility(info.taskbar, showPeek);
-                }
-                if (monEntries.size() < kMaxTapMonitors) {
-                    TapMonitorEntry entry{};
-                    entry.taskbarHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.taskbar.taskbarWindow));
-                    entry.monitorId   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
-                    entry.style       = static_cast<uint32_t>(app.style);
-                    entry.showBorder  = app.showLine ? 1u : 0u;
-                    monEntries.push_back(entry);
-                }
-            }
-            if (_tapView) {
-                PushTapState(fallbackApp, false, force, false, &monEntries);
-            }
+    HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    auto fallbackIt = _taskbars.find(primary);
+    if (fallbackIt == _taskbars.end()) fallbackIt = _taskbars.begin();
+    const Appearance fallbackApp = ResolveAppearance(fallbackIt->first, fallbackIt->second);
+
+    std::vector<TapMonitorEntry> monEntries;
+    monEntries.reserve(_taskbars.size());
+    for (const auto& [mon, info] : _taskbars) {
+        const Appearance app = ResolveAppearance(mon, info);
+        // Dual-layer Win11 architecture: host WCA drives real DWM Clear/Blur/Acrylic compositing
+        // while TAP hides XAML BackgroundFill and manages BorderStroke & ThemeRoot icon theme.
+        ApplyAccentToTaskbar(info.taskbar.taskbarWindow, app, force);
+        if (info.taskbar.peekWindow && !_peekActive) {
+            const bool showPeek = !(_config.enabled && app.style == TaskbarStyle::Clear);
+            ApplyAeroPeekVisibility(info.taskbar, showPeek);
         }
-        return;
+        if (monEntries.size() < kMaxTapMonitors) {
+            TapMonitorEntry entry{};
+            entry.taskbarHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.taskbar.taskbarWindow));
+            entry.monitorId   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
+            entry.style       = static_cast<uint32_t>(app.style);
+            entry.showBorder  = app.showLine ? 1u : 0u;
+            monEntries.push_back(entry);
+        }
     }
-    for (auto& [mon, info] : _taskbars) {
-        RefreshAttribute(mon, info, force);
+    if (_tapView) {
+        PushTapState(fallbackApp, false, force, false, &monEntries);
     }
 }
 
 void TaskbarManager::ReturnToStock(bool hostExiting) {
-    if (_taskbarType == TaskbarType::XAML) {
-        Appearance normal{ TaskbarStyle::Normal, true };
-        for (const auto& [mon, info] : _taskbars) {
-            ApplyAccentToTaskbar(info.taskbar.taskbarWindow, normal, true);
-            if (info.taskbar.peekWindow) {
-                ApplyAeroPeekVisibility(info.taskbar, true);
-            }
-        }
-        if (_tapView) {
-            PushTapState(normal, true, true, hostExiting);
-        }
-        return;
-    }
-
-    std::vector<TaskbarInfo> copies;
-    copies.reserve(_taskbars.size());
-    for (auto& [mon, info] : _taskbars) {
-        Appearance normal{ TaskbarStyle::Normal, true };
+    Appearance normal{ TaskbarStyle::Normal, true };
+    for (const auto& [mon, info] : _taskbars) {
         ApplyAccentToTaskbar(info.taskbar.taskbarWindow, normal, true);
-        copies.push_back(info.taskbar);
-    }
-    for (const auto& tb : copies) {
-        if (_taskbarType == TaskbarType::Mixed && (tb.workerWWindow || tb.innerXamlContent)) {
-            ApplyTaskbarLineVisibility(tb, true);
-        } else if (_taskbarType == TaskbarType::Classic && tb.peekWindow) {
-            ApplyAeroPeekVisibility(tb, true);
+        if (info.taskbar.peekWindow) {
+            ApplyAeroPeekVisibility(info.taskbar, true);
         }
+    }
+    if (_tapView) {
+        PushTapState(normal, true, true, hostExiting);
     }
 }
 

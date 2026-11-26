@@ -19,8 +19,7 @@ enum class TaskbarStyle : int {
     Normal = 0,
     Clear = 1,
     Blur = 2,
-    Acrylic = 3,
-    Opaque = 4
+    Acrylic = 3
 };
 
 enum class TaskbarIconStyle : int {
@@ -36,7 +35,7 @@ struct TaskbarConfig {
     TaskbarStyle maximizedStyle = TaskbarStyle::Acrylic;
     bool dynamicStart = false;
     TaskbarStyle startStyle = TaskbarStyle::Acrylic;
-    TaskbarIconStyle iconStyle = TaskbarIconStyle::Auto;
+    TaskbarIconStyle iconStyle = TaskbarIconStyle::Light;
     bool hideTaskbarLine = true;
     bool operator==(const TaskbarConfig&) const = default;
 };
@@ -69,17 +68,8 @@ public:
     UINT KeepAliveIntervalMs() const;
 
 private:
-    enum class TaskbarType {
-        Unknown,
-        Classic,
-        Mixed,
-        XAML
-    };
-
     struct TaskbarInfo {
         HWND taskbarWindow = nullptr;
-        HWND workerWWindow = nullptr;
-        HWND innerXamlContent = nullptr;
         HWND peekWindow = nullptr;
     };
 
@@ -125,10 +115,8 @@ private:
     void ResetState();
     void ReturnToStock(bool hostExiting = false);
     void RefreshAllAttributes(bool force = false);
-    void RefreshAttribute(HMONITOR mon, MonitorInfo& info, bool force);
     Appearance ResolveAppearance(HMONITOR mon, const MonitorInfo& info) const;
     void ApplyAccentToTaskbar(HWND taskbarHwnd, const Appearance& app, bool force);
-    void ApplyTaskbarLineVisibility(const TaskbarInfo& info, bool show);
     void ApplyAeroPeekVisibility(const TaskbarInfo& info, bool show);
 
     // Windows 11 XAML TAP IPC & async attachment
@@ -150,7 +138,6 @@ private:
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
     HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
-    TaskbarType DetectTaskbarType(HWND taskbarHwnd) const;
     HMONITOR QueryStartMenuMonitor() const;
 
     void SyncDynamicSubscriptions();
@@ -185,8 +172,6 @@ private:
     bool _peekActive = false;
     bool _startMenuOpen = false;
     bool _resetting = false;
-    bool _isWindows11 = false;
-    bool _isWin11XamlBuild = false;
     bool _isTaskbarDark = true;
     std::shared_ptr<TapAttachContext> _tapCtx;
     std::filesystem::path _tapSrcDllPath;
@@ -197,7 +182,6 @@ private:
     DWORD _tapReadyEvtPid = 0;
     bool _tapIpcExisted = false;
     ULONGLONG _nextTapRetryTick = 0;
-    TaskbarType _taskbarType = TaskbarType::Unknown;
 
     HANDLE _tapMap = nullptr;
     void* _tapView = nullptr;

@@ -8,12 +8,10 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.foundation.h>
-#include <windows.ui.h>
 #include <windows.ui.xaml.h>
 #include <windows.ui.xaml.hosting.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #include <windows.ui.xaml.media.h>
-#include <windows.ui.xaml.shapes.h>
 #include <wrl/client.h>
 #include <atomic>
 #include <cwchar>
@@ -27,7 +25,6 @@ using Microsoft::WRL::ComPtr;
 namespace WUX  = ABI::Windows::UI::Xaml;
 namespace WUXH = ABI::Windows::UI::Xaml::Hosting;
 namespace WUXM = ABI::Windows::UI::Xaml::Media;
-namespace WUXS = ABI::Windows::UI::Xaml::Shapes;
 
 namespace {
 
@@ -94,8 +91,6 @@ static bool IsDeadObjectHr(HRESULT hr) {
 // Per-STA-thread cached WinRT activation factories (released on the same UI thread in CleanupThreadEntriesOnUiThread)
 struct UiThreadFactories {
     ComPtr<WUXM::IVisualTreeHelperStatics> vth;
-    ComPtr<WUXM::ISolidColorBrushFactory> solidBrushFactory;
-    ComPtr<WUXS::IShapeStatics> shapeStatics;
     ComPtr<WUX::IFrameworkElementStatics2> feStatics2;
 
     WUXM::IVisualTreeHelperStatics* GetVth() {
@@ -104,20 +99,6 @@ struct UiThreadFactories {
             RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&vth));
         }
         return vth.Get();
-    }
-    WUXM::ISolidColorBrushFactory* GetSolidBrushFactory() {
-        if (!solidBrushFactory) {
-            HStringRef cls(RuntimeClass_Windows_UI_Xaml_Media_SolidColorBrush);
-            RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&solidBrushFactory));
-        }
-        return solidBrushFactory.Get();
-    }
-    WUXS::IShapeStatics* GetShapeStatics() {
-        if (!shapeStatics) {
-            HStringRef cls(RuntimeClass_Windows_UI_Xaml_Shapes_Shape);
-            RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&shapeStatics));
-        }
-        return shapeStatics.Get();
     }
     WUX::IFrameworkElementStatics2* GetFeStatics2() {
         if (!feStatics2) {
@@ -179,18 +160,6 @@ static void ResolveMonitorAppearance(
             }
         }
     }
-}
-
-static ComPtr<WUXM::IBrush> CreateXamlOpaqueBrush(UiThreadFactories& factories, bool isDarkTheme) {
-    auto* factory = factories.GetSolidBrushFactory();
-    if (!factory) return nullptr;
-    const BYTE c = isDarkTheme ? 32 : 243;
-    ABI::Windows::UI::Color col{ 255, c, c, c };
-    ComPtr<WUXM::ISolidColorBrush> solid;
-    if (FAILED(factory->CreateInstanceWithColor(col, &solid)) || !solid) return nullptr;
-    ComPtr<WUXM::IBrush> out;
-    solid.As(&out);
-    return out;
 }
 
 static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
@@ -352,10 +321,9 @@ public:
                     }
                 }
             }
-            // Release same-thread COM references outside _mtx using cached factories so ClearValue restores ThemeResource
+            // Release same-thread COM references outside _mtx
             if (localFill && localFill->uiThreadId == curTid) {
-                auto factories = GetUiFactoriesForCurrentThread();
-                ResetFillResources(*localFill, factories.get());
+                ResetFillResources(*localFill);
             }
             for (HWND h : notifyDropHwnds) {
                 PostMessageW(h, kMsgDrainDrops, 0, 0);
@@ -394,8 +362,11 @@ public:
             if (SUCCEEDED(xamlSource->get_Content(&content)) && content) {
                 ComPtr<WUX::IDependencyObject> rootDep;
                 if (SUCCEEDED(content.As(&rootDep)) && rootDep) {
-                    RegisterThemeRoot(rootDep.Get(), element.Handle, islandHwnd, tbHwnd, monId);
+                    RegisterThemeRoot(rootDep.Get(), element.Handle, islandHwnd, tbHwnd, monId, false);
                     WalkSubtree(rootDep.Get(), vth, 0, tbHwnd, monId);
+                    if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
+                        PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                    }
                 }
             }
             return S_OK;
@@ -403,10 +374,15 @@ public:
 
         ComPtr<WUX::IDependencyObject> depObj;
         if (SUCCEEDED(insp.As(&depObj)) && depObj) {
-            TryRegisterElement(depObj.Get(), element.Handle, vth, 0, 0);
-            if (element.Type && (wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
-                                 wcsstr(element.Type, L"TaskbarBackground") != nullptr)) {
+            const bool isContainer = element.Type &&
+                (wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
+                 wcsstr(element.Type, L"TaskbarBackground") != nullptr);
+            TryRegisterElement(depObj.Get(), element.Handle, vth, 0, 0, !isContainer);
+            if (isContainer) {
                 WalkSubtree(depObj.Get(), vth, 0, 0, 0);
+                if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
+                    PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                }
             }
         }
         return S_OK;
@@ -485,7 +461,7 @@ public:
                 }
             }
             const bool rootThemeChanged = (entry->themeRootKey != 0 && themeChangedRoots.count(entry->themeRootKey) != 0);
-            if (!ApplyFillOnUiThread(*entry, st, *factories, rootThemeChanged)) {
+            if (!ApplyFillOnUiThread(*entry, st, rootThemeChanged)) {
                 deadFills.push_back(entry->key);
             }
         }
@@ -541,7 +517,7 @@ public:
             }
         }
         for (auto& f : droppedDeadFills) {
-            if (f) ResetFillResources(*f, factories.get());
+            if (f) ResetFillResources(*f);
         }
 
         if (mode == kApplyRestoreAndAck) {
@@ -577,22 +553,17 @@ public:
     }
 
 private:
-    // Lightweight XAML element state: TAP handles BackgroundFill opacity/opaque fill,
-    // BackgroundStroke visibility, and ThemeRoot RequestedTheme; DWM Blur/Acrylic is driven by host WCA.
+    // Minimal XAML element state: TAP hides BackgroundFill via Opacity=0.0 for Clear/Blur/Acrylic,
+    // controls BackgroundStroke visibility, and manages ThemeRoot RequestedTheme; host WCA drives DWM compositing.
     struct FillEntry {
         InstanceHandle key = 0;
         InstanceHandle themeRootKey = 0;
         uint64_t taskbarHwnd = 0;
         uint64_t monitorId = 0;
         ComPtr<WUX::IUIElement> fillUi;
-        ComPtr<WUXS::IShape> fillShape;
-        ComPtr<WUXM::IBrush> originalFill;
-        ComPtr<WUXM::IBrush> xamlOpaqueBrush;
-        bool fillOverridden = false;
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
         uint32_t lastForceNonce = 0;
-        int lastIsDark = -1;
     };
 
     struct StrokeEntry {
@@ -642,9 +613,8 @@ private:
             drops = std::move(it->second);
             _pendingDrops.erase(it);
         }
-        auto factories = GetUiFactoriesForCurrentThread();
         for (auto& f : drops.fills) {
-            if (f) ResetFillResources(*f, factories.get());
+            if (f) ResetFillResources(*f);
         }
     }
 
@@ -694,10 +664,10 @@ private:
             }
         }
         for (auto& f : fillsToDrop) {
-            if (f) ResetFillResources(*f, factoriesToDrop.get());
+            if (f) ResetFillResources(*f);
         }
         for (auto& f : pendingDrops.fills) {
-            if (f) ResetFillResources(*f, factoriesToDrop.get());
+            if (f) ResetFillResources(*f);
         }
     }
 
@@ -799,7 +769,7 @@ private:
     void WalkSubtree(WUX::IDependencyObject* node, WUXM::IVisualTreeHelperStatics* vth, int depth,
                      uint64_t taskbarHwnd, uint64_t monitorId) {
         if (!node || !vth || depth > 12) return;
-        TryRegisterElement(node, 0, vth, taskbarHwnd, monitorId);
+        TryRegisterElement(node, 0, vth, taskbarHwnd, monitorId, false);
 
         INT32 count = 0;
         if (FAILED(vth->GetChildrenCount(node, &count)) || count <= 0) return;
@@ -812,7 +782,8 @@ private:
     }
 
     InstanceHandle RegisterThemeRoot(WUX::IDependencyObject* depObj, InstanceHandle diagHandle,
-                                     HWND islandHwnd = nullptr, uint64_t taskbarHwnd = 0, uint64_t monitorId = 0) {
+                                     HWND islandHwnd = nullptr, uint64_t taskbarHwnd = 0, uint64_t monitorId = 0,
+                                     bool postApply = true) {
         if (!depObj) return 0;
         ComPtr<WUX::IFrameworkElement2> fe2;
         if (FAILED(depObj->QueryInterface(IID_PPV_ARGS(&fe2))) || !fe2) return 0;
@@ -864,14 +835,15 @@ private:
             }
         }
         // Defer XAML mutations out of OnVisualTreeChange callback to prevent layout re-entrancy
-        if (uiHwnd) {
+        if (postApply && uiHwnd) {
             PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
         }
         return key;
     }
 
     void TryRegisterElement(WUX::IDependencyObject* depObj, InstanceHandle diagHandle,
-                            WUXM::IVisualTreeHelperStatics* vth, uint64_t taskbarHwnd, uint64_t monitorId) {
+                            WUXM::IVisualTreeHelperStatics* vth, uint64_t taskbarHwnd, uint64_t monitorId,
+                            bool postApply = true) {
         if (!depObj) return;
         ComPtr<WUX::IFrameworkElement> fe;
         if (FAILED(depObj->QueryInterface(IID_PPV_ARGS(&fe))) || !fe) return;
@@ -912,7 +884,7 @@ private:
                 cur = up;
             }
             if (topRoot) {
-                rootKey = RegisterThemeRoot(topRoot.Get(), 0, nullptr, taskbarHwnd, monitorId);
+                rootKey = RegisterThemeRoot(topRoot.Get(), 0, nullptr, taskbarHwnd, monitorId, false);
             }
         }
 
@@ -947,7 +919,7 @@ private:
                     if (resolvedMon != 0) it->second->monitorId = resolvedMon;
                 }
             }
-            if (uiHwnd) {
+            if (postApply && uiHwnd) {
                 PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
             }
             SignalReadyEvent();
@@ -982,7 +954,7 @@ private:
                     if (resolvedMon != 0) it->second->monitorId = resolvedMon;
                 }
             }
-            if (uiHwnd) {
+            if (postApply && uiHwnd) {
                 PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
             }
         }
@@ -1025,7 +997,6 @@ private:
             out.generation      = gen1;
             out.forceNonce      = shared->forceNonce;
             out.enabled         = shared->enabled;
-            out.isDarkTheme     = shared->isDarkTheme;
             out.iconStyle       = shared->iconStyle;
             out.style           = shared->style;
             out.showBorder      = shared->showBorder;
@@ -1054,34 +1025,9 @@ private:
         return ReadSharedStateEx(out) == ReadResult::Ok;
     }
 
-    static void RestoreOriginalShapeFill(FillEntry& entry, UiThreadFactories* factories = nullptr) {
-        if (!entry.fillOverridden) return;
-        if (factories && entry.fillUi) {
-            if (auto* shapeStatics = factories->GetShapeStatics()) {
-                ComPtr<WUX::IDependencyProperty> fillProp;
-                ComPtr<WUX::IDependencyObject> depObj;
-                if (SUCCEEDED(shapeStatics->get_FillProperty(&fillProp)) && fillProp &&
-                    SUCCEEDED(entry.fillUi.As(&depObj)) && depObj) {
-                    depObj->ClearValue(fillProp.Get());
-                }
-            }
-        }
-        if (entry.fillShape) {
-            ComPtr<WUXM::IBrush> curFill;
-            entry.fillShape->get_Fill(&curFill);
-            if (!curFill && entry.originalFill) {
-                entry.fillShape->put_Fill(entry.originalFill.Get());
-            }
-        }
-        entry.fillOverridden = false;
-    }
-
-    static void ResetFillResources(FillEntry& entry, UiThreadFactories* factories = nullptr) {
-        RestoreOriginalShapeFill(entry, factories);
-        entry.xamlOpaqueBrush.Reset();
+    static void ResetFillResources(FillEntry& entry) {
         entry.lastAppliedStyle = UINT32_MAX;
         entry.lastForceNonce = 0;
-        entry.lastIsDark = -1;
     }
 
     static bool ApplyThemeRootOnUiThread(
@@ -1152,73 +1098,38 @@ private:
     static bool ApplyFillOnUiThread(
         FillEntry& entry,
         const leapaper::TapSharedState& st,
-        UiThreadFactories& factories,
         bool forceRefresh) {
         if (!entry.fillUi) return false;
-
-        if (!entry.fillShape) {
-            if (SUCCEEDED(entry.fillUi.As(&entry.fillShape)) && entry.fillShape) {
-                entry.fillShape->get_Fill(&entry.originalFill);
-            }
-        }
 
         uint32_t effStyle = leapaper::TAP_STYLE_NORMAL;
         uint32_t effBorder = 1;
         ResolveMonitorAppearance(st, entry.taskbarHwnd, entry.monitorId, effStyle, effBorder);
 
         const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
-        const bool themeChanged = (entry.lastIsDark != static_cast<int>(st.isDarkTheme));
-        if (!forced && !themeChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
+        if (!forced && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
             return true;
         }
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
-            RestoreOriginalShapeFill(entry, &factories);
             if (!st.enabled || st.restoreAll || st.hostExiting) {
-                ResetFillResources(entry, &factories);
+                ResetFillResources(entry);
             }
             entry.fillUi->put_Visibility(WUX::Visibility_Visible);
             HRESULT hr = entry.fillUi->put_Opacity(1.0);
             if (SUCCEEDED(hr) && st.enabled && !st.restoreAll && !st.hostExiting) {
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
-                entry.lastIsDark = static_cast<int>(st.isDarkTheme);
             }
             return !IsDeadObjectHr(hr);
         }
 
-        if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
-            const bool isDark = (st.isDarkTheme != 0);
-            if (entry.fillShape) {
-                if (!entry.xamlOpaqueBrush || themeChanged) {
-                    entry.xamlOpaqueBrush = CreateXamlOpaqueBrush(factories, isDark);
-                }
-                if (entry.xamlOpaqueBrush) {
-                    HRESULT hrFill = entry.fillShape->put_Fill(entry.xamlOpaqueBrush.Get());
-                    HRESULT hrVis  = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-                    HRESULT hrOp   = entry.fillUi->put_Opacity(1.0);
-                    if (SUCCEEDED(hrFill) && SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
-                        entry.fillOverridden = true;
-                        entry.lastAppliedStyle = effStyle;
-                        entry.lastForceNonce = st.forceNonce;
-                        entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                        return true;
-                    }
-                    return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
-                }
-            }
-            return true;
-        }
-
         // Clear / Blur / Acrylic: hide XAML BackgroundFill via Opacity=0.0 (keeping Visibility_Visible so
-        // Win11 native XamlCompositionBrushBase stays connected), while host WCA renders DWM Clear/Blur/Acrylic.
-        RestoreOriginalShapeFill(entry, &factories);
+        // Win11 native XamlCompositionBrushBase stays connected), while host WCA layers DWM Blur/Acrylic over Clear.
         HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
         HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
         if (SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
             entry.lastAppliedStyle = effStyle;
             entry.lastForceNonce = st.forceNonce;
-            entry.lastIsDark = static_cast<int>(st.isDarkTheme);
         }
         return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
     }
