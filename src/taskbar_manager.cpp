@@ -22,6 +22,7 @@ constexpr DWORD kWcaAccentPolicy = 19;
 constexpr DWORD kEventSystemPeekStart = 0x0021;
 constexpr DWORD kEventSystemPeekEnd = 0x0022;
 constexpr UINT_PTR kStartMenuGuardTimerId = 0x5442u;
+constexpr UINT_PTR kTransitionReassertTimerId = 0x5443u;
 
 static bool IsTaskbarDarkTheme() {
     return ReadPersonalizeIsDark(L"SystemUsesLightTheme", true);
@@ -451,6 +452,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
                                   const std::vector<TapMonitorEntry>* monitorEntries) {
     if (!_tapView) return;
     const uint32_t nextEnabled = (_config.enabled && !restoreAll && !hostExiting) ? 1u : 0u;
+    const uint32_t nextIsDark  = _isTaskbarDark ? 1u : 0u;
     const uint32_t nextStyle   = static_cast<uint32_t>(app.style);
     const uint32_t nextBorder  = (restoreAll || hostExiting || app.showLine) ? 1u : 0u;
     const uint32_t nextRestore = (restoreAll || hostExiting) ? 1u : 0u;
@@ -464,7 +466,8 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     if (monitorsMatch && nextMonCount > 0) {
         for (uint32_t i = 0; i < nextMonCount; ++i) {
             const auto& m = (*monitorEntries)[i];
-            if (st->monitors[i].monitorId != m.monitorId ||
+            if (st->monitors[i].taskbarHwnd != m.taskbarHwnd ||
+                st->monitors[i].monitorId != m.monitorId ||
                 st->monitors[i].style != m.style ||
                 st->monitors[i].showBorder != m.showBorder) {
                 monitorsMatch = false;
@@ -479,6 +482,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         st->sessionId == _tapSessionId &&
         st->expectedTapHash == _tapDllHash &&
         st->enabled == nextEnabled &&
+        st->isDarkTheme == nextIsDark &&
         st->style == nextStyle &&
         st->showBorder == nextBorder &&
         st->restoreAll == nextRestore &&
@@ -504,6 +508,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     st->expectedTapHash = _tapDllHash;
     st->forceNonce      = _tapForceNonce;
     st->enabled         = nextEnabled;
+    st->isDarkTheme     = nextIsDark;
     st->style           = nextStyle;
     st->showBorder      = nextBorder;
     st->restoreAll      = nextRestore;
@@ -511,9 +516,10 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     st->monitorCount    = nextMonCount;
     for (uint32_t i = 0; i < nextMonCount; ++i) {
         const auto& m = (*monitorEntries)[i];
-        st->monitors[i].monitorId  = m.monitorId;
-        st->monitors[i].style      = m.style;
-        st->monitors[i].showBorder = m.showBorder;
+        st->monitors[i].taskbarHwnd = m.taskbarHwnd;
+        st->monitors[i].monitorId   = m.monitorId;
+        st->monitors[i].style       = m.style;
+        st->monitors[i].showBorder  = m.showBorder;
     }
     MemoryBarrier();
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->generation), static_cast<LONG>(nextEven));
@@ -554,6 +560,7 @@ void TaskbarManager::Shutdown() {
     if (!_initialized) return;
 
     StopStartMenuGuardTimer();
+    CancelTransitionReassert();
     ShutdownAppVisibility();
 
     if (_tapRestoredEvt) ResetEvent(_tapRestoredEvt);
@@ -594,6 +601,7 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
     SyncDynamicSubscriptions();
 
     if (!_config.enabled) {
+        CancelTransitionReassert();
         if (wasEnabled || _taskbarType == TaskbarType::XAML) ReturnToStock(false);
         return;
     }
@@ -613,10 +621,13 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
         return;
     }
     RefreshAllAttributes(true);
+    ScheduleTransitionReassert();
 }
 
 void TaskbarManager::OnTaskbarCreated() {
     if (!_initialized) return;
+    CancelTransitionReassert();
+    ShutdownAppVisibility();
     if (_tapCtx) {
         // Invalidate any in-flight worker before signaling stop so a timed-out worker cannot block or clobber new attaches (BUG-04)
         _tapCtx->targetExplorerPid.store(0);
@@ -637,6 +648,7 @@ void TaskbarManager::OnTaskbarCreated() {
         _tapReadyEvt = nullptr;
         _tapReadyEvtPid = 0;
     }
+    SyncDynamicSubscriptions();
     ResetState();
 }
 
@@ -673,7 +685,10 @@ void TaskbarManager::OnSettingChange(UINT uiAction, LPARAM lParam) {
 void TaskbarManager::OnSessionLockChanged(bool locked) {
     _sessionLocked = locked;
     if (!_initialized) return;
-    if (!locked && _config.enabled) {
+    if (locked) {
+        StopStartMenuGuardTimer();
+        CancelTransitionReassert();
+    } else if (_config.enabled) {
         ResetState();
     }
 }
@@ -690,6 +705,32 @@ void TaskbarManager::StopStartMenuGuardTimer() {
     if (!_startGuardTimerActive) return;
     if (_ownerHwnd) KillTimer(_ownerHwnd, kStartMenuGuardTimerId);
     _startGuardTimerActive = false;
+}
+
+void TaskbarManager::ScheduleTransitionReassert() {
+    if (!_ownerHwnd || _taskbarType != TaskbarType::XAML || _sessionLocked) return;
+    if (SetTimer(_ownerHwnd, kTransitionReassertTimerId, 220u, TransitionReassertTimerProc) != 0) {
+        _reassertTimerActive = true;
+    }
+}
+
+void TaskbarManager::CancelTransitionReassert() {
+    if (!_reassertTimerActive) return;
+    if (_ownerHwnd) KillTimer(_ownerHwnd, kTransitionReassertTimerId);
+    _reassertTimerActive = false;
+}
+
+void CALLBACK TaskbarManager::TransitionReassertTimerProc(HWND hwnd, UINT, UINT_PTR idEvent, DWORD) {
+    KillTimer(hwnd, idEvent);
+    TaskbarManager* self = s_instance;
+    if (!self) return;
+    self->_reassertTimerActive = false;
+    if (self->_initialized && self->_config.enabled && !self->_sessionLocked) {
+        if (self->_config.dynamicMaximized) {
+            self->PruneInvalidMaximizedWindows();
+        }
+        self->RefreshAllAttributes(true);
+    }
 }
 
 bool TaskbarManager::QueryAppVisibilityLauncherOpen(bool& outVisible) const {
@@ -722,6 +763,7 @@ bool TaskbarManager::IsStartMenuHwndStillVisible() const {
 
 bool TaskbarManager::IsStartOrShellTransientWindow(HWND hwnd) const {
     if (!hwnd || !IsWindow(hwnd)) return false;
+    if (!IsWindowVisible(hwnd) || IsWindowCloakedAttr(hwnd)) return false;
     wchar_t cls[64]{};
     if (GetClassNameW(hwnd, cls, 64) > 0) {
         if (wcscmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
@@ -754,9 +796,20 @@ void TaskbarManager::PruneInvalidMaximizedWindows() {
     }
 }
 
+size_t TaskbarManager::TotalMaximizedCount() const {
+    size_t total = 0;
+    for (const auto& [mon, info] : _taskbars) {
+        total += info.maximizedWindows.size();
+    }
+    return total;
+}
+
 void TaskbarManager::SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh) {
-    const HMONITOR nextMon = open ? (mon ? mon : QueryStartMenuMonitor()) : nullptr;
+    const HMONITOR nextMon = open ? (_taskbars.size() <= 1 ? nullptr : (mon ? mon : QueryStartMenuMonitor())) : nullptr;
     if (open) {
+        if (!_startMenuOpen) {
+            _startOpenedTick = GetTickCount64();
+        }
         if (startHwnd) _startMenuHwnd = startHwnd;
         _startStaleTicks = 0;
         StartStartMenuGuardTimer();
@@ -777,8 +830,9 @@ void TaskbarManager::SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHw
         if (!open && _config.dynamicMaximized) {
             PruneInvalidMaximizedWindows();
         }
-        // Force refresh on both open and close so Win11 XAML Start animation never overwrites BackgroundFill
+        // Force refresh on both open and close, plus one-shot reassert for Win11 XAML transition tail frames
         RefreshAllAttributes(true);
+        ScheduleTransitionReassert();
     }
 }
 
@@ -789,35 +843,36 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
         return;
     }
 
+    HWND fg = GetForegroundWindow();
+    if (!self->_startMenuHwnd && fg && self->IsStartMenuWindow(fg, true)) {
+        self->_startMenuHwnd = fg;
+    }
+
+    const bool inGracePeriod = (GetTickCount64() - self->_startOpenedTick) < 350u;
+
     bool launcherVis = false;
-    if (self->QueryAppVisibilityLauncherOpen(launcherVis)) {
-        if (!launcherVis) {
-            self->SetStartMenuOpenState(false, nullptr, nullptr, true);
-            return;
-        }
-        // If we captured the Start Menu CoreWindow and it is physically hidden/cloaked, converge immediately
-        if (self->_startMenuHwnd && !self->IsStartMenuHwndStillVisible()) {
-            self->SetStartMenuOpenState(false, nullptr, nullptr, true);
-            return;
-        }
-        HWND fg = GetForegroundWindow();
-        const bool fgIsDesktop = self->IsDesktopShellWindow(fg);
-        const bool fgIsUserApp = fg && !self->IsStartOrShellTransientWindow(fg) && self->IsTrackedUserWindow(fg);
-        const bool fgIsTaskbar = fg && (ClassNameEquals(fg, L"Shell_TrayWnd") || ClassNameEquals(fg, L"Shell_SecondaryTrayWnd"));
-        const bool fgIsNonStart = !fg || fgIsDesktop || fgIsUserApp ||
-            (fgIsTaskbar && !self->IsStartMenuHwndStillVisible());
-        if (fgIsNonStart) {
-            if (++self->_startStaleTicks >= 2) {
-                self->SetStartMenuOpenState(false, nullptr, nullptr, true);
-            }
-        } else {
-            self->_startStaleTicks = 0;
-        }
+    const bool known = self->QueryAppVisibilityLauncherOpen(launcherVis);
+    if (known && !launcherVis) {
+        self->SetStartMenuOpenState(false, nullptr, nullptr, true);
         return;
     }
 
-    if (!self->IsStartMenuVisibleNow()) {
-        self->SetStartMenuOpenState(false, nullptr, nullptr, true);
+    if (self->_startMenuHwnd && !self->IsStartMenuHwndStillVisible()) {
+        if (!inGracePeriod) {
+            self->SetStartMenuOpenState(false, nullptr, nullptr, true);
+            return;
+        }
+    }
+
+    if (inGracePeriod) return;
+
+    const bool fgIsTransient = fg && self->IsStartOrShellTransientWindow(fg);
+    if (!fgIsTransient && !self->IsStartMenuHwndStillVisible()) {
+        if (++self->_startStaleTicks >= 2) {
+            self->SetStartMenuOpenState(false, nullptr, nullptr, true);
+        }
+    } else {
+        self->_startStaleTicks = 0;
     }
 }
 
@@ -1001,12 +1056,23 @@ void TaskbarManager::ShutdownAppVisibility() {
 }
 
 HMONITOR TaskbarManager::QueryStartMenuMonitor() const {
+    if (_taskbars.size() <= 1) return nullptr;
+    if (_startMenuHwnd && IsWindow(_startMenuHwnd) &&
+        IsWindowVisible(_startMenuHwnd) && !IsWindowCloakedAttr(_startMenuHwnd)) {
+        return MonitorFromWindow(_startMenuHwnd, MONITOR_DEFAULTTONEAREST);
+    }
     if (HWND fg = GetForegroundWindow()) {
-        return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid && IsProcessImageName(pid, L"StartMenuExperienceHost.exe")) {
+            return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        }
     }
     POINT pt{};
-    GetCursorPos(&pt);
-    return MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    if (GetCursorPos(&pt)) {
+        return MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    }
+    return MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
 }
 
 HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd) const {
@@ -1068,6 +1134,7 @@ void TaskbarManager::ResetState() {
     _lastAccentPolicy.clear();
     _peekActive = false;
     StopStartMenuGuardTimer();
+    CancelTransitionReassert();
     _startMenuOpen = false;
     _startMenuHwnd = nullptr;
     _startMonitor = nullptr;
@@ -1132,33 +1199,36 @@ void TaskbarManager::ScanMaximizedWindows() {
     windows.reserve(64);
     EnumWindows(CollectTopWindowsProc, reinterpret_cast<LPARAM>(&windows));
     for (HWND w : windows) {
-        if (IsZoomed(w) != FALSE) {
+        if (IsDesktopShellWindow(w) && FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+            break; // Windows behind Desktop (e.g., during Win+D Show Desktop) are occluded by Desktop
+        }
+        if (IsZoomed(w) != FALSE && IsIconic(w) == FALSE) {
             InsertWindow(w, false);
         }
     }
 }
 
 bool TaskbarManager::IsTrackedUserWindow(HWND hwnd) const {
-    if (!hwnd || hwnd == _ignoreWallpaperHwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+    if (!hwnd || hwnd == _ignoreWallpaperHwnd || !IsWindow(hwnd) ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd) != FALSE) {
+        return false;
+    }
 
     LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((exStyle & WS_EX_TOOLWINDOW) != 0) return false;
+    if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0) return false;
     if ((exStyle & WS_EX_NOACTIVATE) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return false;
+    if (IsZeroAlphaLayeredWindow(hwnd, exStyle)) return false;
 
     RECT rc{};
-    if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0) return false;
+    if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 200 || (rc.bottom - rc.top) < 150) {
+        return false;
+    }
 
     wchar_t cls[64]{};
     int n = GetClassNameW(hwnd, cls, 64);
-    if (n <= 0 ||
-        wcscmp(cls, L"Progman") == 0 ||
-        wcscmp(cls, L"WorkerW") == 0 ||
-        wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-        wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-        wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-        (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0)) {
-        return false;
-    }
+    if (n <= 0 || IsShellOrOverlayClassName(cls)) return false;
+    if (wcscmp(cls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return false;
+    if (IsIgnoredOverlayProcess(hwnd, cls)) return false;
 
     // DWM IPC check last so non-user windows are rejected locally first
     return !IsWindowCloakedAttr(hwnd);
@@ -1376,9 +1446,10 @@ void TaskbarManager::RefreshAllAttributes(bool force) {
                 }
                 if (monEntries.size() < kMaxTapMonitors) {
                     TapMonitorEntry entry{};
-                    entry.monitorId  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
-                    entry.style      = static_cast<uint32_t>(app.style);
-                    entry.showBorder = app.showLine ? 1u : 0u;
+                    entry.taskbarHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.taskbar.taskbarWindow));
+                    entry.monitorId   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
+                    entry.style       = static_cast<uint32_t>(app.style);
+                    entry.showBorder  = app.showLine ? 1u : 0u;
                     monEntries.push_back(entry);
                 }
             }
@@ -1426,29 +1497,45 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
 
     if (event == kEventSystemPeekStart || event == kEventSystemPeekEnd) {
         _peekActive = (event == kEventSystemPeekStart);
-        if (_config.enabled) RefreshAllAttributes(false);
+        if (_config.enabled) RefreshAllAttributes(true);
         return;
     }
 
     if (!_config.enabled) return;
 
+    HWND rootHwnd = (hwnd && IsWindow(hwnd)) ? GetAncestor(hwnd, GA_ROOT) : hwnd;
+    if (!rootHwnd) rootHwnd = hwnd;
+
     if (event == EVENT_SYSTEM_FOREGROUND) {
         if (_config.dynamicStart) {
             if (hwnd && IsStartMenuWindow(hwnd, false)) {
-                SetStartMenuOpenState(true, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), hwnd, true);
-            } else if (_startMenuOpen && hwnd && !IsStartOrShellTransientWindow(hwnd)) {
-                bool launcherVis = false;
-                const bool known = QueryAppVisibilityLauncherOpen(launcherVis);
-                if ((known && !launcherVis) || (!known && !IsStartMenuVisibleNow())) {
-                    SetStartMenuOpenState(false, nullptr, nullptr, true);
+                HMONITOR startMon = (_taskbars.size() <= 1) ? nullptr : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                SetStartMenuOpenState(true, startMon, hwnd, true);
+            } else if (_startMenuOpen && (!hwnd || !IsStartOrShellTransientWindow(hwnd))) {
+                const bool inGrace = (GetTickCount64() - _startOpenedTick) < 250u;
+                if (!inGrace) {
+                    bool launcherVis = false;
+                    const bool known = QueryAppVisibilityLauncherOpen(launcherVis);
+                    if ((known && !launcherVis) || (!known && !IsStartMenuVisibleNow()) ||
+                        (_startMenuHwnd && !IsStartMenuHwndStillVisible())) {
+                        SetStartMenuOpenState(false, nullptr, nullptr, true);
+                    }
                 }
             }
         }
-        if (hwnd && _config.dynamicMaximized) {
-            if (IsZoomed(hwnd) != FALSE && !IsTrackedMaximized(hwnd)) {
-                InsertWindow(hwnd, true);
-            } else if (IsZoomed(hwnd) == FALSE && IsTrackedMaximized(hwnd)) {
-                RemoveWindowFromAll(hwnd, true);
+        if (_config.dynamicMaximized) {
+            if (rootHwnd && IsDesktopShellWindow(rootHwnd)) {
+                ScanMaximizedWindows();
+                RefreshAllAttributes(true);
+                ScheduleTransitionReassert();
+            } else {
+                const size_t beforeCount = TotalMaximizedCount();
+                PruneInvalidMaximizedWindows();
+                if (rootHwnd) InsertWindow(rootHwnd, false);
+                if (beforeCount != TotalMaximizedCount()) {
+                    RefreshAllAttributes(true);
+                    ScheduleTransitionReassert();
+                }
             }
         }
         return;
@@ -1481,7 +1568,8 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
                 const bool known = QueryAppVisibilityLauncherOpen(launcherVis);
                 const bool allowOpen = known ? launcherVis : (GetForegroundWindow() == hwnd);
                 if (allowOpen) {
-                    SetStartMenuOpenState(true, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), hwnd, true);
+                    HMONITOR startMon = (_taskbars.size() <= 1) ? nullptr : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    SetStartMenuOpenState(true, startMon, hwnd, true);
                 }
                 return;
             }
@@ -1495,30 +1583,38 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     case EVENT_OBJECT_DESTROY:
     case EVENT_OBJECT_CLOAKED:
     case EVENT_SYSTEM_MINIMIZESTART:
-        if (IsTrackedMaximized(hwnd)) {
-            RemoveWindowFromAll(hwnd, true);
+        if (IsTrackedMaximized(rootHwnd)) {
+            RemoveWindowFromAll(rootHwnd, true);
+            ScheduleTransitionReassert();
         }
         break;
     case EVENT_OBJECT_SHOW:
     case EVENT_OBJECT_UNCLOAKED:
     case EVENT_SYSTEM_MINIMIZEEND:
-        if (IsZoomed(hwnd) != FALSE) {
-            InsertWindow(hwnd, true);
+    case EVENT_SYSTEM_MOVESIZEEND:
+        if (IsZoomed(rootHwnd) != FALSE || IsTrackedMaximized(rootHwnd)) {
+            InsertWindow(rootHwnd, true);
+            ScheduleTransitionReassert();
         }
         break;
     case EVENT_OBJECT_LOCATIONCHANGE: {
-        const bool wasMax = IsTrackedMaximized(hwnd);
-        const bool nowZoomed = (IsZoomed(hwnd) != FALSE);
-        if (!wasMax && !nowZoomed) return;
-        if (wasMax && nowZoomed) {
+        const bool wasMax = IsTrackedMaximized(rootHwnd);
+        const bool nowActiveMax = (IsZoomed(rootHwnd) != FALSE) &&
+                                  (IsIconic(rootHwnd) == FALSE) &&
+                                  (IsWindowVisible(rootHwnd) != FALSE);
+        if (!wasMax && !nowActiveMax) return;
+        if (wasMax && nowActiveMax) {
             if (_taskbars.size() <= 1) return;
-            HMONITOR curMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            HMONITOR curMon = MonitorFromWindow(rootHwnd, MONITOR_DEFAULTTONEAREST);
             auto itMon = _taskbars.find(curMon);
-            if (itMon != _taskbars.end() && itMon->second.maximizedWindows.count(hwnd) != 0) {
+            if (itMon != _taskbars.end() && itMon->second.maximizedWindows.count(rootHwnd) != 0) {
                 return; // Still maximized on the same monitor; skip DWM IPC
             }
         }
-        InsertWindow(hwnd, true);
+        InsertWindow(rootHwnd, true);
+        if (wasMax != nowActiveMax) {
+            ScheduleTransitionReassert();
+        }
         break;
     }
     default:

@@ -139,6 +139,7 @@ private:
     void RemoveWindowFromAll(HWND hwnd, bool refresh);
     void ScanMaximizedWindows();
     void PruneInvalidMaximizedWindows();
+    size_t TotalMaximizedCount() const;
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
     HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
@@ -155,10 +156,13 @@ private:
     void SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh);
     void StartStartMenuGuardTimer();
     void StopStartMenuGuardTimer();
+    void ScheduleTransitionReassert();
+    void CancelTransitionReassert();
     void InitAppVisibility();
     void ShutdownAppVisibility();
 
     static void CALLBACK StartMenuGuardTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD time);
+    static void CALLBACK TransitionReassertTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD time);
 
     static inline TaskbarManager* s_instance = nullptr;
 
@@ -198,8 +202,10 @@ private:
 
     HMONITOR _startMonitor = nullptr;
     HWND _startMenuHwnd = nullptr;
+    ULONGLONG _startOpenedTick = 0;
     uint8_t _startStaleTicks = 0;
     bool _startGuardTimerActive = false;
+    bool _reassertTimerActive = false;
 
     std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
     std::unordered_set<HWND> _normalTaskbars;

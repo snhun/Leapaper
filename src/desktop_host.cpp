@@ -36,39 +36,6 @@ static BOOL CALLBACK EnumTopWindowsProc(HWND topHandle, LPARAM lParam) {
     return TRUE;
 }
 
-static bool IsIgnoredOverlayOrShellProcess(HWND hwnd, const wchar_t* cls) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    wchar_t name[128]{};
-    if (!QueryProcessImageBaseName(pid, name, 128)) return false;
-    if (_wcsicmp(name, L"explorer.exe") == 0) {
-        return (!cls || wcscmp(cls, L"CabinetWClass") != 0);
-    }
-    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
-           _wcsicmp(name, L"SearchHost.exe") == 0 ||
-           _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
-           _wcsicmp(name, L"TextInputHost.exe") == 0 ||
-           _wcsicmp(name, L"NVIDIA Overlay.exe") == 0 ||
-           _wcsicmp(name, L"NVIDIA Share.exe") == 0;
-}
-
-static bool IsShellOrDesktopClass(const wchar_t* cls) {
-    if (!cls || !*cls) return false;
-    return wcscmp(cls, L"Progman") == 0 ||
-           wcscmp(cls, L"WorkerW") == 0 ||
-           wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
-           wcscmp(cls, L"SysListView32") == 0 ||
-           wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-           wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
-           wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
-           wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
-           wcscmp(cls, L"ForegroundStaging") == 0 ||
-           wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
-           wcscmp(cls, L"CEF-OSC-WIDGET") == 0;
-}
-
 static bool IsShellOrDesktopWindow(HWND hwnd, wchar_t* outCls = nullptr, int outClsCap = 0) {
     if (!hwnd) return true;
     if (hwnd == g_cachedProgman || hwnd == g_cachedWorkerW || hwnd == g_cachedDefView ||
@@ -79,7 +46,7 @@ static bool IsShellOrDesktopWindow(HWND hwnd, wchar_t* outCls = nullptr, int out
     wchar_t* buf = (outCls && outClsCap > 0) ? outCls : localBuf;
     int cap = (outCls && outClsCap > 0) ? outClsCap : 64;
     if (GetClassNameW(hwnd, buf, cap) > 0) {
-        return IsShellOrDesktopClass(buf);
+        return IsShellOrOverlayClassName(buf);
     }
     return false;
 }
@@ -291,13 +258,6 @@ bool IsOnBatteryPower() {
     return GetSystemPowerStatus(&st) && st.ACLineStatus == 0;
 }
 
-static bool IsZeroAlphaLayered(HWND hwnd, LONG_PTR exStyle) {
-    if ((exStyle & WS_EX_LAYERED) == 0) return false;
-    BYTE alpha = 255;
-    DWORD flags = 0;
-    return GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
-}
-
 static HWND GetDesktopTopLevelWindow() {
     if (g_cachedDefView && IsWindow(g_cachedDefView)) {
         if (HWND top = GetAncestor(g_cachedDefView, GA_ROOT)) return top;
@@ -348,7 +308,7 @@ static bool IsValidOccludingCandidate(HWND hwnd, wchar_t* outCls, int outClsCap)
     if (IsShellOrDesktopWindow(hwnd, outCls, outClsCap)) return false;
     if (wcscmp(outCls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return false;
     if (IsWindowCloakedAttr(hwnd)) return false;
-    if (IsIgnoredOverlayOrShellProcess(hwnd, outCls)) return false;
+    if (IsIgnoredOverlayProcess(hwnd, outCls)) return false;
     return true;
 }
 
@@ -372,7 +332,7 @@ static BOOL CALLBACK EnumCombinedOcclusionProc(HWND hwnd, LPARAM lParam) {
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return TRUE;
     if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
-    if (IsZeroAlphaLayered(hwnd, ex)) return TRUE;
+    if (IsZeroAlphaLayeredWindow(hwnd, ex)) return TRUE;
 
     // Fast path for maximized windows before monitor/DWM IPC
     if (ctx->checkMaximized && IsZoomed(hwnd) != FALSE) {

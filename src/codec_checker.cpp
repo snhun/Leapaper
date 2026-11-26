@@ -32,6 +32,10 @@ static bool HasMfVideoDecoder(const GUID& subtype) {
     return false;
 }
 
+static bool IsWingetAvailable() {
+    return SearchPathW(nullptr, L"winget.exe", nullptr, 0, nullptr, nullptr) != 0;
+}
+
 CodecCheckResult CheckVideoCodecs() {
     CodecCheckResult res;
     res.codecs.push_back({ L"H.264 (MP4)", HasMfVideoDecoder(MFVideoFormat_H264), L"", false });
@@ -68,14 +72,22 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
         if (needVp9) {
             wingetIds.push_back(L"9N5TDP8VCMHS");
         }
-        std::wstringstream cmd;
-        cmd << L"-NoExit -Command \"";
-        for (const auto& id : wingetIds) {
-            cmd << L"winget install --id " << id
-                << L" --source msstore --accept-package-agreements --accept-source-agreements; ";
+        if (IsWingetAvailable()) {
+            std::wstringstream cmd;
+            cmd << L"-NoExit -Command \"";
+            for (const auto& id : wingetIds) {
+                cmd << L"winget install --id " << id
+                    << L" --source msstore --accept-package-agreements --accept-source-agreements; ";
+            }
+            cmd << L"Write-Host 'Done! Please click Check Video Codecs again.'\"";
+            ShellExecuteW(nullptr, L"open", L"powershell.exe", cmd.str().c_str(), nullptr, SW_SHOWNORMAL);
+        } else {
+            // Fallback for LTSC or minimal Windows editions without winget
+            for (const auto& id : wingetIds) {
+                std::wstring uri = L"ms-windows-store://pdp/?ProductId=" + id;
+                ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
         }
-        cmd << L"Write-Host 'Done! Please click Check Video Codecs again.'\"";
-        ShellExecuteW(nullptr, L"open", L"powershell.exe", cmd.str().c_str(), nullptr, SW_SHOWNORMAL);
     }
 
     if (needHevc) {

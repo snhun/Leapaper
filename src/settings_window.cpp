@@ -612,6 +612,26 @@ struct AsyncCopyArgs {
 static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
     std::unique_ptr<AsyncCopyArgs> args(reinterpret_cast<AsyncCopyArgs*>(param));
     if (!args) return 0;
+
+    // Ensure WM_IMPORT_COPY_DONE is always posted on every exit path so _pendingImportDests never leaks (BUG-10)
+    struct NotifyGuard {
+        HWND hwnd;
+        fs::path src;
+        fs::path dest;
+        bool posted = false;
+        void PostNow() {
+            if (posted) return;
+            posted = true;
+            if (hwnd && IsWindow(hwnd)) {
+                auto* payload = new ImportCopyDonePayload{ src, dest };
+                if (!PostMessageW(hwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+                    delete payload;
+                }
+            }
+        }
+        ~NotifyGuard() { PostNow(); }
+    } guard{ args->notifyHwnd, args->src, args->dest, false };
+
     auto isCanceled = [&args]() {
         return args->cancelFlag && InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(args->cancelFlag.get()), 0, 0) != FALSE;
     };
@@ -630,22 +650,12 @@ static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
         args->cancelFlag ? args->cancelFlag.get() : nullptr, 0);
     if (copied && !isCanceled()) {
         if (MoveFileExW(tmp.c_str(), args->dest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
-                auto* payload = new ImportCopyDonePayload{ args->src, args->dest };
-                if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
-                    delete payload;
-                }
-            }
+            guard.PostNow();
             return 0;
         }
     }
     fs::remove(tmp, ec);
-    if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
-        auto* payload = new ImportCopyDonePayload{ args->src, args->dest };
-        if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
-            delete payload;
-        }
-    }
+    guard.PostNow();
     return 0;
 }
 
@@ -747,6 +757,13 @@ void SettingsWindow::OnChooseVideo() {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
         _app->TrackImportThread(hThread);
     } else {
+        HWND notifyHwnd = args->notifyHwnd;
+        if (notifyHwnd && IsWindow(notifyHwnd)) {
+            auto* payload = new ImportCopyDonePayload{ args->src, args->dest };
+            if (!PostMessageW(notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+        }
         delete args;
     }
 }

@@ -79,6 +79,49 @@ inline bool IsProcessImageName(DWORD pid, const wchar_t* targetExe) {
     return QueryProcessImageBaseName(pid, name, 128) && (_wcsicmp(name, targetExe) == 0);
 }
 
+inline bool IsZeroAlphaLayeredWindow(HWND hwnd, LONG_PTR exStyle) {
+    if ((exStyle & WS_EX_LAYERED) == 0) return false;
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    return GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) &&
+           (flags & LWA_ALPHA) != 0 && alpha == 0;
+}
+
+inline bool IsShellOrOverlayClassName(const wchar_t* cls) {
+    if (!cls || !*cls) return false;
+    return wcscmp(cls, L"Progman") == 0 ||
+           wcscmp(cls, L"WorkerW") == 0 ||
+           wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
+           wcscmp(cls, L"SysListView32") == 0 ||
+           wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+           wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+           wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
+           wcscmp(cls, L"ForegroundStaging") == 0 ||
+           wcscmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
+           wcscmp(cls, L"CEF-OSC-WIDGET") == 0;
+}
+
+inline bool IsIgnoredOverlayProcess(HWND hwnd, const wchar_t* cls) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return false;
+    wchar_t name[128]{};
+    if (!QueryProcessImageBaseName(pid, name, 128)) return false;
+    if (_wcsicmp(name, L"explorer.exe") == 0) {
+        return (!cls || wcscmp(cls, L"CabinetWClass") != 0);
+    }
+    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"SearchHost.exe") == 0 ||
+           _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"ShellHost.exe") == 0 ||
+           _wcsicmp(name, L"TextInputHost.exe") == 0 ||
+           _wcsicmp(name, L"NVIDIA Overlay.exe") == 0 ||
+           _wcsicmp(name, L"NVIDIA Share.exe") == 0;
+}
+
 inline bool ReadPersonalizeIsDark(const wchar_t* valueName, bool defaultVal) {
     DWORD light = 0;
     DWORD sz = sizeof(light);

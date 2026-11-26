@@ -101,6 +101,11 @@ public:
 struct SharedCropResult {
     std::mutex mtx;
     std::atomic<uint32_t> activeGen{ 0 };
+    std::atomic<bool> workerRunning{ false };
+    bool hasPendingJob = false;
+    std::wstring pendingPath;
+    HWND pendingNotifyHwnd = nullptr;
+    uint32_t pendingGen = 0;
     uint32_t generation = 0;
     MFVideoNormalizedRect rect{ 0.0f, 0.0f, 1.0f, 1.0f };
 };
@@ -203,7 +208,15 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
             return;
         }
     }
-    if (!MoveFileExW(tmpFile.c_str(), cacheFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    bool moved = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(tmpFile.c_str(), cacheFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved = true;
+            break;
+        }
+        Sleep(20);
+    }
+    if (!moved) {
         std::error_code ec;
         std::filesystem::remove(tmpFile, ec);
     }
@@ -281,29 +294,44 @@ static void MeasureFrameBars(const BYTE* base, ptrdiff_t pitch, UINT32 w, UINT32
     scanEdge(true);  // white bars
 }
 
-struct CropProbeArgs {
-    std::wstring path;
-    HWND notifyHwnd = nullptr;
-    uint32_t generation = 0;
-    std::shared_ptr<SharedCropResult> result;
+struct CropProbeWorkerArg {
+    std::shared_ptr<SharedCropResult> state;
 };
 
 static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
-    std::unique_ptr<CropProbeArgs> args(reinterpret_cast<CropProbeArgs*>(param));
-    if (!args || !args->result || args->path.empty()) return 0;
-    if (args->result->activeGen.load() != args->generation) return 0;
+    std::unique_ptr<CropProbeWorkerArg> arg(reinterpret_cast<CropProbeWorkerArg*>(param));
+    if (!arg || !arg->state) return 0;
+    auto& state = arg->state;
 
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT mfHr = MFStartup(MF_VERSION);
 
-    if (SUCCEEDED(mfHr) && args->result->activeGen.load() == args->generation) {
+    while (true) {
+        std::wstring jobPath;
+        HWND jobNotifyHwnd = nullptr;
+        uint32_t jobGen = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->mtx);
+            if (!state->hasPendingJob) {
+                state->workerRunning.store(false, std::memory_order_release);
+                break;
+            }
+            jobPath = std::move(state->pendingPath);
+            jobNotifyHwnd = state->pendingNotifyHwnd;
+            jobGen = state->pendingGen;
+            state->hasPendingJob = false;
+        }
+
+        if (jobPath.empty() || state->activeGen.load() != jobGen) continue;
+        if (FAILED(mfHr)) continue;
+
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(MFCreateAttributes(&attrs, 2)) && attrs) {
             attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
         }
 
         ComPtr<IMFSourceReader> reader;
-        if (SUCCEEDED(MFCreateSourceReaderFromURL(args->path.c_str(), attrs.Get(), &reader)) && reader) {
+        if (SUCCEEDED(MFCreateSourceReaderFromURL(jobPath.c_str(), attrs.Get(), &reader)) && reader) {
             reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
             reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
 
@@ -323,147 +351,146 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 reader.Reset();
             }
         }
-        if (reader) {
+        if (!reader) continue;
 
-            LONGLONG dur100ns = 0;
-            PROPVARIANT durVar{};
-            PropVariantInit(&durVar);
-            if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durVar))) {
-                if (durVar.vt == VT_UI8) dur100ns = static_cast<LONGLONG>(durVar.uhVal.QuadPart);
-                else if (durVar.vt == VT_I8) dur100ns = durVar.hVal.QuadPart;
-                PropVariantClear(&durVar);
+        LONGLONG dur100ns = 0;
+        PROPVARIANT durVar{};
+        PropVariantInit(&durVar);
+        if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durVar))) {
+            if (durVar.vt == VT_UI8) dur100ns = static_cast<LONGLONG>(durVar.uhVal.QuadPart);
+            else if (durVar.vt == VT_I8) dur100ns = durVar.hVal.QuadPart;
+            PropVariantClear(&durVar);
+        }
+
+        const double fracs[3] = { 0.15, 0.45, 0.75 };
+        const int numSamples = (dur100ns > 10000000LL) ? 3 : 1;
+
+        UINT32 minL = UINT32_MAX, minT = UINT32_MAX, minR = UINT32_MAX, minB = UINT32_MAX;
+        UINT32 sampledW = 0, sampledH = 0;
+        int validFrames = 0;
+
+        for (int sIdx = 0; sIdx < numSamples; ++sIdx) {
+            if (state->activeGen.load() != jobGen) break;
+            if (numSamples > 1) {
+                PROPVARIANT pos{};
+                PropVariantInit(&pos);
+                pos.vt = VT_I8;
+                pos.hVal.QuadPart = static_cast<LONGLONG>(dur100ns * fracs[sIdx]);
+                reader->SetCurrentPosition(GUID_NULL, pos);
+                PropVariantClear(&pos);
             }
 
-            const double fracs[3] = { 0.15, 0.45, 0.75 };
-            const int numSamples = (dur100ns > 10000000LL) ? 3 : 1;
-
-            UINT32 minL = UINT32_MAX, minT = UINT32_MAX, minR = UINT32_MAX, minB = UINT32_MAX;
-            UINT32 sampledW = 0, sampledH = 0;
-            int validFrames = 0;
-
-            for (int sIdx = 0; sIdx < numSamples; ++sIdx) {
-                if (args->result->activeGen.load() != args->generation) break;
-                if (numSamples > 1) {
-                    PROPVARIANT pos{};
-                    PropVariantInit(&pos);
-                    pos.vt = VT_I8;
-                    pos.hVal.QuadPart = static_cast<LONGLONG>(dur100ns * fracs[sIdx]);
-                    reader->SetCurrentPosition(GUID_NULL, pos);
-                    PropVariantClear(&pos);
+            ComPtr<IMFSample> sample;
+            for (int tries = 0; tries < 8; ++tries) {
+                DWORD flags = 0;
+                ComPtr<IMFSample> cur;
+                HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &cur);
+                if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+                if (cur) {
+                    sample = cur;
+                    break;
                 }
+            }
+            if (!sample) continue;
 
-                ComPtr<IMFSample> sample;
-                for (int tries = 0; tries < 8; ++tries) {
-                    DWORD flags = 0;
-                    ComPtr<IMFSample> cur;
-                    HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &cur);
-                    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
-                    if (cur) {
-                        sample = cur;
-                        break;
+            ComPtr<IMFMediaType> curType;
+            GUID subtype{};
+            UINT32 w = 0, h = 0;
+            if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
+                FAILED(curType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+                (subtype != MFVideoFormat_NV12 && subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
+                FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
+                continue;
+            }
+            const bool isLuma = (subtype == MFVideoFormat_NV12);
+
+            ComPtr<IMFMediaBuffer> buf;
+            if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
+
+            UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
+            bool measured = false;
+            const size_t minRowBytes = static_cast<size_t>(w) * (isLuma ? 1u : 4u);
+
+            ComPtr<IMF2DBuffer> buf2d;
+            if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
+                BYTE* scan0 = nullptr;
+                LONG pitch = 0;
+                if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
+                    const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
+                    if (scan0 && absPitch >= minRowBytes) {
+                        MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
+                        measured = true;
                     }
+                    buf2d->Unlock2D();
                 }
-                if (!sample) continue;
-
-                ComPtr<IMFMediaType> curType;
-                GUID subtype{};
-                UINT32 w = 0, h = 0;
-                if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
-                    FAILED(curType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
-                    (subtype != MFVideoFormat_NV12 && subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
-                    FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
-                    continue;
-                }
-                const bool isLuma = (subtype == MFVideoFormat_NV12);
-
-                ComPtr<IMFMediaBuffer> buf;
-                if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
-
-                UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
-                bool measured = false;
-                const size_t minRowBytes = static_cast<size_t>(w) * (isLuma ? 1u : 4u);
-
-                ComPtr<IMF2DBuffer> buf2d;
-                if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
-                    BYTE* scan0 = nullptr;
-                    LONG pitch = 0;
-                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
-                        const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
-                        if (scan0 && absPitch >= minRowBytes) {
-                            MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
-                            measured = true;
-                        }
-                        buf2d->Unlock2D();
+            }
+            if (!measured) {
+                BYTE* data = nullptr;
+                DWORD maxLen = 0, curLen = 0;
+                if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
+                    UINT32 attrStride = 0;
+                    LONG stride = 0;
+                    if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &attrStride)) && attrStride != 0) {
+                        stride = static_cast<LONG>(attrStride);
+                    } else if (FAILED(MFGetStrideForBitmapInfoHeader(subtype.Data1, w, &stride)) || stride == 0) {
+                        stride = static_cast<LONG>(minRowBytes);
                     }
-                }
-                if (!measured) {
-                    BYTE* data = nullptr;
-                    DWORD maxLen = 0, curLen = 0;
-                    if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
-                        UINT32 attrStride = 0;
-                        LONG stride = 0;
-                        if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &attrStride)) && attrStride != 0) {
-                            stride = static_cast<LONG>(attrStride);
-                        } else if (FAILED(MFGetStrideForBitmapInfoHeader(subtype.Data1, w, &stride)) || stride == 0) {
-                            stride = static_cast<LONG>(minRowBytes);
-                        }
-                        const size_t absStride = static_cast<size_t>(stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride));
-                        if (data && absStride >= minRowBytes &&
-                            static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
-                            const BYTE* topRow = (stride > 0)
-                                ? data
-                                : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
-                            MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
-                            measured = true;
-                        }
-                        buf->Unlock();
+                    const size_t absStride = static_cast<size_t>(stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride));
+                    if (data && absStride >= minRowBytes &&
+                        static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
+                        const BYTE* topRow = (stride > 0)
+                            ? data
+                            : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
+                        MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
+                        measured = true;
                     }
-                }
-
-                if (measured) {
-                    if (validFrames > 0 && (w != sampledW || h != sampledH)) {
-                        continue; // Skip mismatched resolution frame in variable-res streams
-                    }
-                    sampledW = w;
-                    sampledH = h;
-                    minL = std::min(minL, fL);
-                    minT = std::min(minT, fT);
-                    minR = std::min(minR, fR);
-                    minB = std::min(minB, fB);
-                    ++validFrames;
-                    // Early exit: if frame already has zero borders on all 4 sides, intersection is guaranteed zero
-                    if (minL == 0 && minT == 0 && minR == 0 && minB == 0) break;
+                    buf->Unlock();
                 }
             }
 
-            if (validFrames > 0 && sampledW >= 64 && sampledH >= 64 &&
-                args->result->activeGen.load() == args->generation) {
-                // Ignore tiny <4px noise; add +2px safety shave to remove compressed gray edge seam
-                const UINT32 cropL = (minL >= 4u) ? (minL + 2u) : 0u;
-                const UINT32 cropR = (minR >= 4u) ? (minR + 2u) : 0u;
-                const UINT32 cropT = (minT >= 4u) ? (minT + 2u) : 0u;
-                const UINT32 cropB = (minB >= 4u) ? (minB + 2u) : 0u;
-
-                MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
-                bool hasCrop = false;
-                if ((cropL > 0 || cropR > 0 || cropT > 0 || cropB > 0) &&
-                    (cropL + cropR) * 2u < sampledW && (cropT + cropB) * 2u < sampledH) {
-                    nr.left   = static_cast<float>(cropL) / static_cast<float>(sampledW);
-                    nr.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
-                    nr.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
-                    nr.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
-                    hasCrop = true;
+            if (measured) {
+                if (validFrames > 0 && (w != sampledW || h != sampledH)) {
+                    continue; // Skip mismatched resolution frame in variable-res streams
                 }
-                StoreCropCache(args->path, nr);
-                if (hasCrop) {
-                    {
-                        std::lock_guard<std::mutex> lock(args->result->mtx);
-                        args->result->generation = args->generation;
-                        args->result->rect = nr;
-                    }
-                    if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
-                        PostMessageW(args->notifyHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(args->generation), 0);
-                    }
+                sampledW = w;
+                sampledH = h;
+                minL = std::min(minL, fL);
+                minT = std::min(minT, fT);
+                minR = std::min(minR, fR);
+                minB = std::min(minB, fB);
+                ++validFrames;
+                // Early exit: if frame already has zero borders on all 4 sides, intersection is guaranteed zero
+                if (minL == 0 && minT == 0 && minR == 0 && minB == 0) break;
+            }
+        }
+
+        if (validFrames > 0 && sampledW >= 64 && sampledH >= 64 &&
+            state->activeGen.load() == jobGen) {
+            // Ignore tiny <4px noise; add +2px safety shave to remove compressed gray edge seam
+            const UINT32 cropL = (minL >= 4u) ? (minL + 2u) : 0u;
+            const UINT32 cropR = (minR >= 4u) ? (minR + 2u) : 0u;
+            const UINT32 cropT = (minT >= 4u) ? (minT + 2u) : 0u;
+            const UINT32 cropB = (minB >= 4u) ? (minB + 2u) : 0u;
+
+            MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
+            bool hasCrop = false;
+            if ((cropL > 0 || cropR > 0 || cropT > 0 || cropB > 0) &&
+                (cropL + cropR) * 2u < sampledW && (cropT + cropB) * 2u < sampledH) {
+                nr.left   = static_cast<float>(cropL) / static_cast<float>(sampledW);
+                nr.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
+                nr.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
+                nr.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
+                hasCrop = true;
+            }
+            StoreCropCache(jobPath, nr);
+            if (hasCrop) {
+                {
+                    std::lock_guard<std::mutex> lock(state->mtx);
+                    state->generation = jobGen;
+                    state->rect = nr;
+                }
+                if (jobNotifyHwnd && IsWindow(jobNotifyHwnd)) {
+                    PostMessageW(jobNotifyHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
                 }
             }
         }
@@ -711,13 +738,32 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
         }
     }
     _cropState->activeGen.store(generation);
-    auto* args = new CropProbeArgs{ path, _hostHwnd, generation, _cropState };
-    HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, args, 0, nullptr);
-    if (hThread) {
-        SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
-        _cropProbeThreads.push_back(hThread);
-    } else {
-        delete args;
+    bool shouldSpawn = false;
+    {
+        std::lock_guard<std::mutex> lock(_cropState->mtx);
+        _cropState->pendingPath = path;
+        _cropState->pendingNotifyHwnd = _hostHwnd;
+        _cropState->pendingGen = generation;
+        _cropState->hasPendingJob = true;
+        if (!_cropState->workerRunning.load(std::memory_order_acquire)) {
+            _cropState->workerRunning.store(true, std::memory_order_release);
+            shouldSpawn = true;
+        }
+    }
+    if (shouldSpawn) {
+        auto* arg = new CropProbeWorkerArg{ _cropState };
+        HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, arg, 0, nullptr);
+        if (hThread) {
+            SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
+            _cropProbeThreads.push_back(hThread);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(_cropState->mtx);
+                _cropState->hasPendingJob = false;
+                _cropState->workerRunning.store(false, std::memory_order_release);
+            }
+            delete arg;
+        }
     }
 }
 
@@ -758,7 +804,7 @@ void MediaFoundationPlayer::OnFirstFrameReady() {
 }
 
 void MediaFoundationPlayer::OnLoopMarker() {
-    if (_engineEx && !_paused.load() && _hasVideo.load()) {
+    if (_engineEx && !_paused.load() && _hasVideo.load() && std::isfinite(_duration) && _duration > 0.5) {
         _engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
     }
 }
@@ -895,7 +941,11 @@ void MediaFoundationPlayer::OnResize() {
 void MediaFoundationPlayer::Shutdown() {
     _shuttingDown.store(true);
     const uint32_t nextGen = ++_loadGeneration;
-    if (_cropState) _cropState->activeGen.store(nextGen);
+    if (_cropState) {
+        _cropState->activeGen.store(nextGen);
+        std::lock_guard<std::mutex> lock(_cropState->mtx);
+        _cropState->hasPendingJob = false;
+    }
     if (!_cropProbeThreads.empty()) {
         const DWORD count = static_cast<DWORD>(std::min<size_t>(_cropProbeThreads.size(), MAXIMUM_WAIT_OBJECTS));
         WaitForMultipleObjects(count, _cropProbeThreads.data(), TRUE, 1500);

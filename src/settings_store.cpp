@@ -12,6 +12,18 @@ namespace leapaper {
 
 static std::mutex g_logMtx;
 
+static std::string TrimAsciiWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
 static int ParseIntOrDefault(const std::string& s, int fallback, int minVal, int maxVal) {
     if (s.empty()) return fallback;
     char* end = nullptr;
@@ -164,8 +176,9 @@ AppSettings LoadSettings() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto eq = line.find('=');
         if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        std::string v = line.substr(eq + 1);
+        std::string k = TrimAsciiWhitespace(line.substr(0, eq));
+        std::string v = TrimAsciiWhitespace(line.substr(eq + 1));
+        if (k.empty()) continue;
         if (k == "language") {
             std::wstring lang = Utf8ToWide(v);
             if (lang == L"zh-CN" || lang == L"en-US" || lang == L"system") {

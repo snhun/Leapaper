@@ -198,11 +198,21 @@ public:
         std::error_code ec;
         if (!fs::exists(fullPath, ec) || ec) return;
         if (_trayHwnd) KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
-        _player.Initialize(_hostHwnd, _settings.mute, _settings.volume);
-        _settings.activeWallpaper = ToPortablePath(fullPath);
+        if (!_player.Initialize(_hostHwnd, _settings.mute, _settings.volume)) {
+            AppendLog(L"ApplyWallpaper: MediaFoundationPlayer::Initialize failed.");
+            return;
+        }
+        const std::wstring prevWallpaper = _settings.activeWallpaper;
+        const bool prevManualPaused = _manualPaused;
         _manualPaused = false;
         // Kick off async MF source open/decode before desktop attachment and settings save.
-        _player.LoadFile(fullPath.wstring(), IsEffectivelyPaused());
+        if (!_player.LoadFile(fullPath.wstring(), IsEffectivelyPaused())) {
+            _settings.activeWallpaper = prevWallpaper;
+            _manualPaused = prevManualPaused;
+            AppendLog(L"ApplyWallpaper: LoadFile failed; keeping previous activeWallpaper.");
+            return;
+        }
+        _settings.activeWallpaper = ToPortablePath(fullPath);
         AttachWallpaperWithRetry(false);
         ApplyPauseState(false);
         SaveSettings(_settings);
@@ -313,6 +323,7 @@ private:
     void UnhookUnifiedWinEvents() {
         if (_fgHook) { UnhookWinEvent(_fgHook); _fgHook = nullptr; }
         if (_minHook) { UnhookWinEvent(_minHook); _minHook = nullptr; }
+        if (_moveSizeHook) { UnhookWinEvent(_moveSizeHook); _moveSizeHook = nullptr; }
         if (_locHook) { UnhookWinEvent(_locHook); _locHook = nullptr; }
         if (_destroyHook) { UnhookWinEvent(_destroyHook); _destroyHook = nullptr; }
         if (_showHideHook) { UnhookWinEvent(_showHideHook); _showHideHook = nullptr; }
@@ -343,12 +354,13 @@ private:
 
         syncHook(_fgHook,       needAutoPause || needTbMax || needTbStart,             EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
         syncHook(_minHook,      needAutoPause || needTbMax,                            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
+        syncHook(_moveSizeHook, needAutoPause || needTbMax,                            EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);
         // Suppress global LOCATIONCHANGE while auto-paused (resume is handled by FG/MINIMIZE/RESUME_POLL) (OPT-1)
         syncHook(_locHook,      needTbMax || (needAutoPause && !_autoPaused),          EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
         syncHook(_destroyHook,  needTbMax || needTbStart,                  EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
         syncHook(_showHideHook, needTbMax || needTbStart,                  EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
         syncHook(_cloakHook,    needTbMax || needTbStart,                  EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
-        syncHook(_peekHook,     needTbMax,                                 kEventSystemPeekStart, kEventSystemPeekEnd);
+        syncHook(_peekHook,     !_sessionLocked && _settings.taskbarEnabled, kEventSystemPeekStart, kEventSystemPeekEnd);
 
         if (!needAutoPause && _trayHwnd && _evalPending) {
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
@@ -596,7 +608,8 @@ private:
 
         if (event == EVENT_SYSTEM_FOREGROUND ||
             event == EVENT_SYSTEM_MINIMIZESTART ||
-            event == EVENT_SYSTEM_MINIMIZEEND) {
+            event == EVENT_SYSTEM_MINIMIZEEND ||
+            event == EVENT_SYSTEM_MOVESIZEEND) {
             if (!g_instance->_evalPending) g_instance->ScheduleDebouncedEval(false);
         } else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd) {
             HWND fg = GetForegroundWindow();
@@ -677,7 +690,10 @@ private:
         case WM_QUERYENDSESSION:
             return TRUE;
         case WM_ENDSESSION:
-            if (wParam) g_instance->Shutdown();
+            if (wParam) {
+                g_instance->Shutdown();
+                PostQuitMessage(0);
+            }
             return 0;
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP) g_instance->ShowTrayContextMenu();
@@ -806,6 +822,8 @@ private:
                     if (g_instance->HasActiveWallpaper()) {
                         g_instance->AttachWallpaperWithRetry(true);
                     }
+                    g_instance->_taskbar.OnDisplayChange();
+                    g_instance->SyncTaskbarKeepAliveTimer();
                     g_instance->EvaluateAutoPause(false);
                     g_instance->ApplyPauseState(false);
                 }
@@ -884,6 +902,7 @@ private:
     NOTIFYICONDATAW _nid{};
     HWINEVENTHOOK _fgHook = nullptr;
     HWINEVENTHOOK _minHook = nullptr;
+    HWINEVENTHOOK _moveSizeHook = nullptr;
     HWINEVENTHOOK _locHook = nullptr;
     HWINEVENTHOOK _destroyHook = nullptr;
     HWINEVENTHOOK _showHideHook = nullptr;
