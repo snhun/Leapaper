@@ -196,6 +196,7 @@ AppSettings LoadSettings() {
         else if (k == "taskbarDesktopStyle") s.taskbarDesktopStyle = ParseIntOrDefault(v, s.taskbarDesktopStyle, 0, 4);
         else if (k == "taskbarMaximizedStyle") s.taskbarMaximizedStyle = ParseIntOrDefault(v, s.taskbarMaximizedStyle, 0, 4);
         else if (k == "taskbarStartStyle") s.taskbarStartStyle = ParseIntOrDefault(v, s.taskbarStartStyle, 0, 4);
+        else if (k == "taskbarIconStyle") s.taskbarIconStyle = ParseIntOrDefault(v, s.taskbarIconStyle, 0, 2);
         else if (k == "taskbarDynamicMaximized") s.taskbarDynamicMaximized = (v == "1" || v == "true");
         else if (k == "taskbarDynamicStart") s.taskbarDynamicStart = (v == "1" || v == "true");
         else if (k == "taskbarHideLine") s.taskbarHideLine = (v == "1" || v == "true");
@@ -222,6 +223,7 @@ void SaveSettings(const AppSettings& s) {
         out << "taskbarDesktopStyle=" << s.taskbarDesktopStyle << "\n";
         out << "taskbarMaximizedStyle=" << s.taskbarMaximizedStyle << "\n";
         out << "taskbarStartStyle=" << s.taskbarStartStyle << "\n";
+        out << "taskbarIconStyle=" << std::clamp(s.taskbarIconStyle, 0, 2) << "\n";
         out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
         out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
         out << "taskbarHideLine=" << (s.taskbarHideLine ? "1" : "0") << "\n";

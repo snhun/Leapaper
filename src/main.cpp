@@ -69,6 +69,7 @@ static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
     cfg.maximizedStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarMaximizedStyle, 0, 4));
     cfg.dynamicStart = s.taskbarDynamicStart;
     cfg.startStyle = static_cast<TaskbarStyle>(std::clamp(s.taskbarStartStyle, 0, 4));
+    cfg.iconStyle = static_cast<TaskbarIconStyle>(std::clamp(s.taskbarIconStyle, 0, 2));
     cfg.hideTaskbarLine = s.taskbarHideLine;
     return cfg;
 }
@@ -194,13 +195,13 @@ public:
     bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked; }
     bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
 
-    void ApplyWallpaper(const fs::path& fullPath) override {
+    bool ApplyWallpaper(const fs::path& fullPath) override {
         std::error_code ec;
-        if (!fs::exists(fullPath, ec) || ec) return;
+        if (!fs::exists(fullPath, ec) || ec) return false;
         if (_trayHwnd) KillTimer(_trayHwnd, TIMER_PREWARM_PLAYER);
         if (!_player.Initialize(_hostHwnd, _settings.mute, _settings.volume)) {
             AppendLog(L"ApplyWallpaper: MediaFoundationPlayer::Initialize failed.");
-            return;
+            return false;
         }
         const std::wstring prevWallpaper = _settings.activeWallpaper;
         const bool prevManualPaused = _manualPaused;
@@ -210,7 +211,7 @@ public:
             _settings.activeWallpaper = prevWallpaper;
             _manualPaused = prevManualPaused;
             AppendLog(L"ApplyWallpaper: LoadFile failed; keeping previous activeWallpaper.");
-            return;
+            return false;
         }
         _settings.activeWallpaper = ToPortablePath(fullPath);
         AttachWallpaperWithRetry(false);
@@ -218,6 +219,7 @@ public:
         SaveSettings(_settings);
         if (_trayHwnd) SetTimer(_trayHwnd, TIMER_STARTUP_TRIM, 5000, nullptr);
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
+        return true;
     }
 
     void ToggleManualPause() override {
@@ -714,11 +716,12 @@ private:
             if (payload) {
                 g_instance->_pendingImportDests.erase(NormalizePathKey(payload->dest));
             }
+            g_instance->TrackImportThread(nullptr); // Reap finished background import thread handles promptly
             std::error_code ec;
             if (payload && fs::exists(payload->dest, ec) && !ec) {
                 const fs::path curResolved = ResolvePortablePath(g_instance->_settings.activeWallpaper);
                 std::error_code eqEc;
-                const bool sameFile = !curResolved.empty() && fs::equivalent(curResolved, payload->src, eqEc);
+                const bool sameFile = !curResolved.empty() && fs::equivalent(curResolved, payload->src, eqEc) && !eqEc;
                 const bool samePath = !curResolved.empty() && (_wcsicmp(curResolved.c_str(), payload->src.c_str()) == 0);
                 if (sameFile || samePath) {
                     g_instance->_settings.activeWallpaper = ToPortablePath(payload->dest);

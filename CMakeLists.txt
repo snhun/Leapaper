@@ -119,5 +119,4 @@ target_link_libraries(LeapaperTaskbarTAP PRIVATE
     ole32
     runtimeobject
     uuid
-    dxguid
 )

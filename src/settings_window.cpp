@@ -2,6 +2,7 @@
 #include "desktop_host.h"
 #include "localization.h"
 #include "resource.h"
+#include "win_utils.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -30,6 +31,7 @@ enum ControlIds : int {
     ID_CHK_TB_DYN_START,
     ID_CMB_TB_START,
     ID_CHK_TB_HIDE_LINE,
+    ID_CMB_TB_ICON_STYLE,
     ID_CHK_FULL,
     ID_CHK_MAX,
     ID_CHK_BAT,
@@ -49,6 +51,19 @@ static void PopulateStyleCombo(HWND combo, const std::wstring& lang, int selecte
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbStyleAcrylic", lang));
     SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbStyleOpaque", lang));
     SendMessageW(combo, CB_SETCURSEL, std::clamp(selected, 0, 4), 0);
+}
+
+static void PopulateIconStyleCombo(HWND combo, const std::wstring& lang, int selected) {
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbIconAuto", lang));
+    SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbIconLight", lang));
+    SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)Tr("TbIconDark", lang));
+    SendMessageW(combo, CB_SETCURSEL, std::clamp(selected, 0, 2), 0);
+}
+
+static bool IsWin11XamlTaskbarSupported() {
+    static const bool s_supported = (GetWindowsBuildNumber() >= 22621u);
+    return s_supported;
 }
 
 SettingsWindow::SettingsWindow(HINSTANCE hInst, IAppController* app)
@@ -117,6 +132,8 @@ void SettingsWindow::RecreateFonts() {
     setFont(_cmbTbMax, newReg);
     setFont(_chkTbDynStart, newReg);
     setFont(_cmbTbStart, newReg);
+    setFont(_lblTbIconStyle, newReg);
+    setFont(_cmbTbIconStyle, newReg);
     setFont(_lblSecAudioPerf, newBold);
     setFont(_chkMute, newReg);
     setFont(_lblVol, newReg);
@@ -135,7 +152,7 @@ void SettingsWindow::RecreateFonts() {
         SendMessageW(_cmbLang, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
         SendMessageW(_cmbLang, CB_SETITEMHEIGHT, 0, S(22));
     }
-    for (HWND c : { _cmbTbDesktop, _cmbTbMax, _cmbTbStart }) {
+    for (HWND c : { _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
         if (c) {
             SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
             SendMessageW(c, CB_SETITEMHEIGHT, 0, S(24));
@@ -151,7 +168,7 @@ void SettingsWindow::RecreateFonts() {
 }
 
 void SettingsWindow::LayoutAllControls() {
-    if (!_hwnd || !_cmbTbDesktop || !_cmbTbMax || !_cmbTbStart) return;
+    if (!_hwnd || !_cmbTbDesktop || !_cmbTbMax || !_cmbTbStart || !_cmbTbIconStyle) return;
     const auto& lang = _app->Settings().language;
 
     const int margin    = S(10);
@@ -166,7 +183,7 @@ void SettingsWindow::LayoutAllControls() {
     const int chkBoxW   = S(20);
     const int rightCmbX = x + cw - comboW;
 
-    HDWP hdwp = BeginDeferWindowPos(36);
+    HDWP hdwp = BeginDeferWindowPos(38);
     auto place = [&](HWND ctrl, int cx, int cy, int w, int h) {
         if (!ctrl) return;
         if (hdwp) {
@@ -245,6 +262,11 @@ void SettingsWindow::LayoutAllControls() {
     place(_cmbTbDesktop,  deskCmbX,  y,        comboW, S(160));
     place(_chkTbDynStart, dynStartX, y + S(2), wStart, S(22));
     place(_cmbTbStart,    rightCmbX, y,        comboW, S(160));
+    y += S(32);
+    const int wIconLbl = MeasureTextWidth(_fontRegular, Tr("TbIconStyleLabel", lang)) + S(4);
+    const int iconCmbW = S(138);
+    place(_lblTbIconStyle, x,                y + S(4), wIconLbl, S(20));
+    place(_cmbTbIconStyle, x + wIconLbl + gap, y,      iconCmbW, S(120));
     int c1Bot = y + S(36);
     _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
 
@@ -366,7 +388,7 @@ void SettingsWindow::ShowOrActivate() {
     }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(616), S(664) };
+    RECT rc{ 0, 0, S(616), S(696) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, _dpi);
 
     int w = std::min<int>(rc.right - rc.left, workArea.right - workArea.left - 24);
@@ -417,8 +439,10 @@ void SettingsWindow::CreateControls() {
     _cmbTbMax      = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_MAX, _hInst, nullptr);
     _lblTbDesktop  = CreateWindowW(L"STATIC",   L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _cmbTbDesktop  = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_DESKTOP, _hInst, nullptr);
-    _chkTbDynStart = CreateWindowW(L"BUTTON",   L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_DYN_START, _hInst, nullptr);
-    _cmbTbStart    = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_START, _hInst, nullptr);
+    _chkTbDynStart  = CreateWindowW(L"BUTTON",   L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_DYN_START, _hInst, nullptr);
+    _cmbTbStart     = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_START, _hInst, nullptr);
+    _lblTbIconStyle = CreateWindowW(L"STATIC",   L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _cmbTbIconStyle = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_ICON_STYLE, _hInst, nullptr);
 
     _lblSecAudioPerf = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _chkMute   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MUTE, _hInst, nullptr);
@@ -467,6 +491,7 @@ void SettingsWindow::UpdateTaskbarControlStates() {
     EnableWindow(_chkTbDynStart, en);
     EnableWindow(_cmbTbStart, (en && s.taskbarDynamicStart) ? TRUE : FALSE);
     EnableWindow(_chkTbHideLine, en);
+    EnableWindow(_cmbTbIconStyle, (en && IsWin11XamlTaskbarSupported()) ? TRUE : FALSE);
 }
 
 void SettingsWindow::SyncStatusOnly() {
@@ -537,9 +562,10 @@ void SettingsWindow::ApplyLocalization() {
     SetWindowTextW(_lblCurWp, s.activeWallpaper.empty() ? Tr("NoWallpaper", lang) : s.activeWallpaper.c_str());
 
     if (!langChanged) {
-        SendMessageW(_cmbTbDesktop, CB_SETCURSEL, std::clamp(s.taskbarDesktopStyle, 0, 4), 0);
-        SendMessageW(_cmbTbMax,     CB_SETCURSEL, std::clamp(s.taskbarMaximizedStyle, 0, 4), 0);
-        SendMessageW(_cmbTbStart,   CB_SETCURSEL, std::clamp(s.taskbarStartStyle, 0, 4), 0);
+        SendMessageW(_cmbTbDesktop,   CB_SETCURSEL, std::clamp(s.taskbarDesktopStyle, 0, 4), 0);
+        SendMessageW(_cmbTbMax,       CB_SETCURSEL, std::clamp(s.taskbarMaximizedStyle, 0, 4), 0);
+        SendMessageW(_cmbTbStart,     CB_SETCURSEL, std::clamp(s.taskbarStartStyle, 0, 4), 0);
+        SendMessageW(_cmbTbIconStyle, CB_SETCURSEL, std::clamp(s.taskbarIconStyle, 0, 2), 0);
         return;
     }
     _appliedLang = lang;
@@ -559,9 +585,11 @@ void SettingsWindow::ApplyLocalization() {
     SetWindowTextW(_chkTbDynMax, Tr("TbMaxLabel", lang));
     SetWindowTextW(_chkTbDynStart, Tr("OptTbStart", lang));
     SetWindowTextW(_chkTbHideLine, Tr("OptTbHideLine", lang));
+    SetWindowTextW(_lblTbIconStyle, Tr("TbIconStyleLabel", lang));
     PopulateStyleCombo(_cmbTbDesktop, lang, s.taskbarDesktopStyle);
     PopulateStyleCombo(_cmbTbMax, lang, s.taskbarMaximizedStyle);
     PopulateStyleCombo(_cmbTbStart, lang, s.taskbarStartStyle);
+    PopulateIconStyleCombo(_cmbTbIconStyle, lang, s.taskbarIconStyle);
 
     SetWindowTextW(_lblSecAudioPerf, Tr("SecAudioPerf", lang));
     SetWindowTextW(_chkMute, Tr("OptMute", lang));
@@ -749,7 +777,9 @@ void SettingsWindow::OnChooseVideo() {
 
     // Start playback immediately from source (zero UI freeze), then copy to portable library in background.
     // Cancel any prior in-flight import before launching the new copy thread.
-    _app->ApplyWallpaper(src);
+    if (!_app->ApplyWallpaper(src)) {
+        return;
+    }
     _app->ReserveImportDest(dest);
     auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle(), _app->BeginNewImportCancelFlag() };
     HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
@@ -786,7 +816,7 @@ void SettingsWindow::ResetChildHandles() {
     _lblLib = _listLib = nullptr;
     _lblSecTaskbar = _chkTbEnable = _lblTbDesktop = _cmbTbDesktop = nullptr;
     _chkTbDynMax = _cmbTbMax = _chkTbDynStart = _cmbTbStart = nullptr;
-    _chkTbHideLine = nullptr;
+    _chkTbHideLine = _lblTbIconStyle = _cmbTbIconStyle = nullptr;
     _lblSecAudioPerf = _chkMute = _lblVol = _trkVol = _lblVolVal = nullptr;
     _chkFull = _chkMax = _chkBat = nullptr;
     _lblSecCodec = _btnCheckCodec = _btnInstallCodec = _lblCodecStatus = nullptr;
@@ -869,7 +899,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_MEASUREITEM: {
         auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
         if (mis && (mis->CtlID == ID_CMB_LANG || mis->CtlID == ID_CMB_TB_DESKTOP ||
-                    mis->CtlID == ID_CMB_TB_MAX || mis->CtlID == ID_CMB_TB_START)) {
+                    mis->CtlID == ID_CMB_TB_MAX || mis->CtlID == ID_CMB_TB_START ||
+                    mis->CtlID == ID_CMB_TB_ICON_STYLE)) {
             mis->itemHeight = static_cast<UINT>(mis->CtlID == ID_CMB_LANG ? S(22) : S(24));
             return TRUE;
         }
@@ -879,7 +910,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (dis && (dis->CtlID == ID_CMB_LANG || dis->CtlID == ID_CMB_TB_DESKTOP ||
-                    dis->CtlID == ID_CMB_TB_MAX || dis->CtlID == ID_CMB_TB_START)) {
+                    dis->CtlID == ID_CMB_TB_MAX || dis->CtlID == ID_CMB_TB_START ||
+                    dis->CtlID == ID_CMB_TB_ICON_STYLE)) {
             HDC hdc = dis->hDC;
             const bool selected = (dis->itemState & ODS_SELECTED) != 0;
             const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
@@ -1029,6 +1061,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code != BN_CLICKED) break;
             _app->Settings().taskbarHideLine = (SendMessageW(_chkTbHideLine, BM_GETCHECK, 0, 0) == BST_CHECKED);
             _app->ApplySettingsChanged();
+            break;
+        case ID_CMB_TB_ICON_STYLE:
+            if (code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(_cmbTbIconStyle, CB_GETCURSEL, 0, 0);
+                _app->Settings().taskbarIconStyle = std::clamp(sel, 0, 2);
+                _app->ApplySettingsChanged();
+            }
             break;
         case ID_CHK_FULL:
             if (code != BN_CLICKED) break;

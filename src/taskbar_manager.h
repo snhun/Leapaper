@@ -23,6 +23,12 @@ enum class TaskbarStyle : int {
     Opaque = 4
 };
 
+enum class TaskbarIconStyle : int {
+    Auto = 0,
+    Light = 1,
+    Dark = 2
+};
+
 struct TaskbarConfig {
     bool enabled = true;
     TaskbarStyle desktopStyle = TaskbarStyle::Blur;
@@ -30,6 +36,7 @@ struct TaskbarConfig {
     TaskbarStyle maximizedStyle = TaskbarStyle::Acrylic;
     bool dynamicStart = false;
     TaskbarStyle startStyle = TaskbarStyle::Acrylic;
+    TaskbarIconStyle iconStyle = TaskbarIconStyle::Auto;
     bool hideTaskbarLine = true;
     bool operator==(const TaskbarConfig&) const = default;
 };

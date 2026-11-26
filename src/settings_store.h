@@ -15,11 +15,12 @@ struct AppSettings {
     bool pauseOnBattery = true;
     std::wstring activeWallpaper;
 
-    // Taskbar transparency settings
+    // Taskbar transparency & icon settings
     bool taskbarEnabled = true;
     int taskbarDesktopStyle = 2;      // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic, 4=Opaque
     int taskbarMaximizedStyle = 3;    // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic, 4=Opaque
     int taskbarStartStyle = 3;        // 0=Normal, 1=Clear, 2=Blur, 3=Acrylic, 4=Opaque
+    int taskbarIconStyle = 0;         // 0=Auto, 1=Light(White), 2=Dark(Black)
     bool taskbarDynamicMaximized = false;
     bool taskbarDynamicStart = false;
     bool taskbarHideLine = true;

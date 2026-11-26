@@ -10,11 +10,11 @@ static constexpr CLSID CLSID_LeapaperTaskbarTAP = {
     0x9d8a2f41, 0x6b7e, 0x4c19, { 0x9a, 0x42, 0x5e, 0x1c, 0x8d, 0x3b, 0x7f, 0x10 }
 };
 
-static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v15";
-static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v15";
-static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v15_";
-static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v15";
-static constexpr uint32_t kTapIpcVersion            = 15;
+static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v16";
+static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v16";
+static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v16_";
+static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v16";
+static constexpr uint32_t kTapIpcVersion            = 16;
 static constexpr uint32_t kMaxTapMonitors           = 16;
 
 enum TapBrushStyle : uint32_t {
@@ -23,6 +23,12 @@ enum TapBrushStyle : uint32_t {
     TAP_STYLE_BLUR    = 2,
     TAP_STYLE_ACRYLIC = 3,
     TAP_STYLE_OPAQUE  = 4
+};
+
+enum TapIconStyle : uint32_t {
+    TAP_ICON_AUTO  = 0, // Follow system theme (ClearValue RequestedTheme)
+    TAP_ICON_LIGHT = 1, // White icons (ElementTheme_Dark)
+    TAP_ICON_DARK  = 2  // Black icons (ElementTheme_Light)
 };
 
 struct TapMonitorEntry {
@@ -42,6 +48,7 @@ struct TapSharedState {
     uint32_t forceNonce;
     uint32_t enabled;
     uint32_t isDarkTheme; // 1 = dark taskbar theme, 0 = light taskbar theme
+    uint32_t iconStyle;   // TapIconStyle: 0 = Auto, 1 = Light (White), 2 = Dark (Black)
     uint32_t style;       // Global fallback TapBrushStyle
     uint32_t showBorder;  // Global fallback: 1 = show top border line, 0 = hide
     uint32_t restoreAll;  // 1 = restore stock brushes immediately

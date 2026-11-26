@@ -63,7 +63,7 @@ private:
     HWND _lblLib = nullptr, _listLib = nullptr;
     HWND _lblSecTaskbar = nullptr, _chkTbEnable = nullptr, _lblTbDesktop = nullptr, _cmbTbDesktop = nullptr;
     HWND _chkTbDynMax = nullptr, _cmbTbMax = nullptr, _chkTbDynStart = nullptr, _cmbTbStart = nullptr;
-    HWND _chkTbHideLine = nullptr;
+    HWND _chkTbHideLine = nullptr, _lblTbIconStyle = nullptr, _cmbTbIconStyle = nullptr;
     HWND _lblSecAudioPerf = nullptr, _chkMute = nullptr, _lblVol = nullptr, _trkVol = nullptr, _lblVolVal = nullptr;
     HWND _chkFull = nullptr, _chkMax = nullptr, _chkBat = nullptr;
     HWND _lblSecCodec = nullptr, _btnCheckCodec = nullptr, _btnInstallCodec = nullptr, _lblCodecStatus = nullptr;

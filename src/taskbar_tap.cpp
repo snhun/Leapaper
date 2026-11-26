@@ -7,14 +7,8 @@
 #include <xamlom.h>
 #include <roapi.h>
 #include <winstring.h>
-#include <d2d1_1.h>
-#include <d2d1effects.h>
 #include <windows.foundation.h>
-#include <windows.foundation.numerics.h>
-#include <windows.graphics.effects.h>
-#include <windows.graphics.effects.interop.h>
 #include <windows.ui.h>
-#include <windows.ui.composition.h>
 #include <windows.ui.xaml.h>
 #include <windows.ui.xaml.hosting.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
@@ -23,9 +17,10 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <cwchar>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <memory>
+#include <unordered_set>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -33,10 +28,6 @@ namespace WUX  = ABI::Windows::UI::Xaml;
 namespace WUXH = ABI::Windows::UI::Xaml::Hosting;
 namespace WUXM = ABI::Windows::UI::Xaml::Media;
 namespace WUXS = ABI::Windows::UI::Xaml::Shapes;
-namespace WUC  = ABI::Windows::UI::Composition;
-namespace WGE  = ABI::Windows::Graphics::Effects;
-namespace WF   = ABI::Windows::Foundation;
-namespace WFN  = ABI::Windows::Foundation::Numerics;
 
 namespace {
 
@@ -103,11 +94,9 @@ static bool IsDeadObjectHr(HRESULT hr) {
 // Per-STA-thread cached WinRT activation factories (released on the same UI thread in CleanupThreadEntriesOnUiThread)
 struct UiThreadFactories {
     ComPtr<WUXM::IVisualTreeHelperStatics> vth;
-    ComPtr<WUXH::IElementCompositionPreviewStatics> preview;
     ComPtr<WUXM::ISolidColorBrushFactory> solidBrushFactory;
-    ComPtr<WF::IPropertyValueStatics> propVal;
-    ComPtr<WUC::ICompositionEffectSourceParameterFactory> paramFactory;
     ComPtr<WUXS::IShapeStatics> shapeStatics;
+    ComPtr<WUX::IFrameworkElementStatics2> feStatics2;
 
     WUXM::IVisualTreeHelperStatics* GetVth() {
         if (!vth) {
@@ -116,33 +105,12 @@ struct UiThreadFactories {
         }
         return vth.Get();
     }
-    WUXH::IElementCompositionPreviewStatics* GetPreview() {
-        if (!preview) {
-            HStringRef cls(RuntimeClass_Windows_UI_Xaml_Hosting_ElementCompositionPreview);
-            RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&preview));
-        }
-        return preview.Get();
-    }
     WUXM::ISolidColorBrushFactory* GetSolidBrushFactory() {
         if (!solidBrushFactory) {
             HStringRef cls(RuntimeClass_Windows_UI_Xaml_Media_SolidColorBrush);
             RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&solidBrushFactory));
         }
         return solidBrushFactory.Get();
-    }
-    WF::IPropertyValueStatics* GetPropVal() {
-        if (!propVal) {
-            HStringRef cls(RuntimeClass_Windows_Foundation_PropertyValue);
-            RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&propVal));
-        }
-        return propVal.Get();
-    }
-    WUC::ICompositionEffectSourceParameterFactory* GetParamFactory() {
-        if (!paramFactory) {
-            HStringRef cls(RuntimeClass_Windows_UI_Composition_CompositionEffectSourceParameter);
-            RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&paramFactory));
-        }
-        return paramFactory.Get();
     }
     WUXS::IShapeStatics* GetShapeStatics() {
         if (!shapeStatics) {
@@ -151,17 +119,14 @@ struct UiThreadFactories {
         }
         return shapeStatics.Get();
     }
-};
-
-template <typename T>
-static void CloseAndResetComPtr(ComPtr<T>& ptr) {
-    if (!ptr) return;
-    ComPtr<WF::IClosable> closable;
-    if (SUCCEEDED(ptr.As(&closable)) && closable) {
-        closable->Close();
+    WUX::IFrameworkElementStatics2* GetFeStatics2() {
+        if (!feStatics2) {
+            HStringRef cls(RuntimeClass_Windows_UI_Xaml_FrameworkElement);
+            RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&feStatics2));
+        }
+        return feStatics2.Get();
     }
-    ptr.Reset();
-}
+};
 
 static uint64_t TaskbarHwndFromIslandHwnd(HWND islandHwnd) {
     if (!islandHwnd || !IsWindow(islandHwnd)) return 0;
@@ -214,267 +179,6 @@ static void ResolveMonitorAppearance(
             }
         }
     }
-}
-
-// Minimal Win2D-free Direct2D effect descriptor for Windows.UI.Composition
-class D2DEffectNode final
-    : public WGE::IGraphicsEffect
-    , public WGE::IGraphicsEffectSource
-    , public WGE::IGraphicsEffectD2D1Interop {
-public:
-    explicit D2DEffectNode(const GUID& effectId) : _effectId(effectId) {}
-
-    void AddProperty(ComPtr<WF::IPropertyValue> val) { _props.push_back(std::move(val)); }
-    void AddSource(ComPtr<WGE::IGraphicsEffectSource> src) { _sources.push_back(std::move(src)); }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IInspectable || riid == __uuidof(WGE::IGraphicsEffect)) {
-            *ppv = static_cast<WGE::IGraphicsEffect*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (riid == __uuidof(WGE::IGraphicsEffectSource)) {
-            *ppv = static_cast<WGE::IGraphicsEffectSource*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (riid == __uuidof(WGE::IGraphicsEffectD2D1Interop)) {
-            *ppv = static_cast<WGE::IGraphicsEffectD2D1Interop*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++_refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG r = --_refs;
-        if (r == 0) delete this;
-        return r;
-    }
-
-    HRESULT STDMETHODCALLTYPE GetIids(ULONG* iidCount, IID** iids) override {
-        if (iidCount) *iidCount = 0;
-        if (iids) *iids = nullptr;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* className) override {
-        if (className) *className = nullptr;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* trustLevel) override {
-        if (trustLevel) *trustLevel = BaseTrust;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE get_Name(HSTRING* name) override {
-        if (!name) return E_POINTER;
-        *name = nullptr;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE put_Name(HSTRING) override { return S_OK; }
-
-    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) override {
-        if (!id) return E_POINTER;
-        *id = _effectId;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
-        LPCWSTR, UINT*, WGE::GRAPHICS_EFFECT_PROPERTY_MAPPING*) override {
-        return E_INVALIDARG;
-    }
-    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) override {
-        if (!count) return E_POINTER;
-        *count = static_cast<UINT>(_props.size());
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetProperty(UINT index, WF::IPropertyValue** value) override {
-        if (!value) return E_POINTER;
-        if (index >= _props.size() || !_props[index]) {
-            *value = nullptr;
-            return E_BOUNDS;
-        }
-        *value = _props[index].Get();
-        (*value)->AddRef();
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetSource(UINT index, WGE::IGraphicsEffectSource** source) override {
-        if (!source) return E_POINTER;
-        if (index >= _sources.size() || !_sources[index]) {
-            *source = nullptr;
-            return E_BOUNDS;
-        }
-        *source = _sources[index].Get();
-        (*source)->AddRef();
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) override {
-        if (!count) return E_POINTER;
-        *count = static_cast<UINT>(_sources.size());
-        return S_OK;
-    }
-
-private:
-    std::atomic<ULONG> _refs{ 1 };
-    GUID _effectId{};
-    std::vector<ComPtr<WF::IPropertyValue>> _props;
-    std::vector<ComPtr<WGE::IGraphicsEffectSource>> _sources;
-};
-
-static ComPtr<WF::IPropertyValue> MakeFloatProp(WF::IPropertyValueStatics* pv, float v) {
-    ComPtr<IInspectable> box;
-    if (!pv || FAILED(pv->CreateSingle(v, &box)) || !box) return nullptr;
-    ComPtr<WF::IPropertyValue> out;
-    box.As(&out);
-    return out;
-}
-
-static ComPtr<WF::IPropertyValue> MakeUInt32Prop(WF::IPropertyValueStatics* pv, UINT32 v) {
-    ComPtr<IInspectable> box;
-    if (!pv || FAILED(pv->CreateUInt32(v, &box)) || !box) return nullptr;
-    ComPtr<WF::IPropertyValue> out;
-    box.As(&out);
-    return out;
-}
-
-static ComPtr<WF::IPropertyValue> MakeColor4Prop(WF::IPropertyValueStatics* pv, float r, float g, float b, float a) {
-    float arr[4] = { r, g, b, a };
-    ComPtr<IInspectable> box;
-    if (!pv || FAILED(pv->CreateSingleArray(4, arr, &box)) || !box) return nullptr;
-    ComPtr<WF::IPropertyValue> out;
-    box.As(&out);
-    return out;
-}
-
-static ComPtr<WUC::ICompositor> GetCompositorForElement(WUX::IUIElement* ui, UiThreadFactories& factories) {
-    if (!ui) return nullptr;
-    auto* preview = factories.GetPreview();
-    if (!preview) return nullptr;
-
-    ComPtr<WUC::IVisual> elemVisual;
-    if (FAILED(preview->GetElementVisual(ui, &elemVisual)) || !elemVisual) return nullptr;
-
-    ComPtr<WUC::ICompositionObject> compObj;
-    if (FAILED(elemVisual.As(&compObj)) || !compObj) return nullptr;
-
-    ComPtr<WUC::ICompositor> compositor;
-    compObj->get_Compositor(&compositor);
-    return compositor;
-}
-
-static HRESULT SetElementChildBackdropVisual(WUX::IUIElement* hostUi, WUC::IVisual* visual, UiThreadFactories* factories = nullptr) {
-    if (!hostUi) return E_INVALIDARG;
-    if (factories) {
-        auto* preview = factories->GetPreview();
-        if (!preview) return E_FAIL;
-        return preview->SetElementChildVisual(hostUi, visual);
-    }
-    HStringRef previewCls(RuntimeClass_Windows_UI_Xaml_Hosting_ElementCompositionPreview);
-    ComPtr<WUXH::IElementCompositionPreviewStatics> preview;
-    HRESULT hr = RoGetActivationFactory(previewCls.Get(), IID_PPV_ARGS(&preview));
-    if (FAILED(hr) || !preview) return FAILED(hr) ? hr : E_FAIL;
-    return preview->SetElementChildVisual(hostUi, visual);
-}
-
-enum class BackdropBrushKind {
-    Blur,
-    Acrylic
-};
-
-static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
-    WUC::ICompositor* compositor,
-    BackdropBrushKind kind,
-    bool isDarkTheme,
-    UiThreadFactories& factories) {
-    if (!compositor) return nullptr;
-    auto* pv = factories.GetPropVal();
-    if (!pv) return nullptr;
-
-    auto* paramFactory = factories.GetParamFactory();
-    if (!paramFactory) return nullptr;
-    HStringRef paramName(L"backdrop");
-    ComPtr<WUC::ICompositionEffectSourceParameter> srcParam;
-    if (FAILED(paramFactory->Create(paramName.Get(), &srcParam)) || !srcParam) return nullptr;
-    ComPtr<WGE::IGraphicsEffectSource> backdropSource;
-    if (FAILED(srcParam.As(&backdropSource)) || !backdropSource) return nullptr;
-
-    const bool isAcrylic = (kind == BackdropBrushKind::Acrylic);
-    ComPtr<D2DEffectNode> blurNode;
-    blurNode.Attach(new D2DEffectNode(CLSID_D2D1GaussianBlur));
-    blurNode->AddProperty(MakeFloatProp(pv, isAcrylic ? 16.0f : 7.0f));
-    blurNode->AddProperty(MakeUInt32Prop(pv, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED));
-    blurNode->AddProperty(MakeUInt32Prop(pv, D2D1_BORDER_MODE_HARD));
-    blurNode->AddSource(backdropSource);
-
-    ComPtr<WGE::IGraphicsEffect> rootEffect;
-    if (!isAcrylic) {
-        blurNode.As(&rootEffect);
-    } else {
-        const float baseRgb = isDarkTheme ? (28.0f / 255.0f) : (243.0f / 255.0f);
-        const float tintAlpha = isDarkTheme ? 0.36f : 0.42f;
-        ComPtr<D2DEffectNode> floodNode;
-        floodNode.Attach(new D2DEffectNode(CLSID_D2D1Flood));
-        floodNode->AddProperty(MakeColor4Prop(pv, baseRgb, baseRgb, baseRgb, tintAlpha));
-
-        ComPtr<D2DEffectNode> compositeNode;
-        compositeNode.Attach(new D2DEffectNode(CLSID_D2D1Composite));
-        compositeNode->AddProperty(MakeUInt32Prop(pv, D2D1_COMPOSITE_MODE_SOURCE_OVER));
-        ComPtr<WGE::IGraphicsEffectSource> blurSrc, floodSrc;
-        blurNode.As(&blurSrc);
-        floodNode.As(&floodSrc);
-        compositeNode->AddSource(blurSrc);
-        compositeNode->AddSource(floodSrc);
-        compositeNode.As(&rootEffect);
-    }
-
-    ComPtr<WUC::ICompositionEffectFactory> effectFactory;
-    if (FAILED(compositor->CreateEffectFactory(rootEffect.Get(), &effectFactory)) || !effectFactory) return nullptr;
-    return effectFactory;
-}
-
-static ComPtr<WUC::ICompositionBrush> CreateFreshBackdropBrush(
-    WUC::ICompositor* compositor,
-    WUC::ICompositionEffectFactory* factory,
-    ComPtr<WUC::ICompositionBackdropBrush>* outBackdrop = nullptr) {
-    if (!compositor || !factory) return nullptr;
-
-    ComPtr<WUC::ICompositionBackdropBrush> bd;
-    ComPtr<WUC::ICompositor3> comp3;
-    if (SUCCEEDED(compositor->QueryInterface(IID_PPV_ARGS(&comp3))) && comp3) {
-        comp3->CreateHostBackdropBrush(&bd);
-    }
-    if (!bd) {
-        ComPtr<WUC::ICompositor2> comp2;
-        if (SUCCEEDED(compositor->QueryInterface(IID_PPV_ARGS(&comp2))) && comp2) {
-            comp2->CreateBackdropBrush(&bd);
-        }
-    }
-    if (!bd) return nullptr;
-
-    ComPtr<WUC::ICompositionBrush> bdBrush;
-    if (FAILED(bd.As(&bdBrush)) || !bdBrush) {
-        CloseAndResetComPtr(bd);
-        return nullptr;
-    }
-
-    ComPtr<WUC::ICompositionEffectBrush> effectBrush;
-    if (FAILED(factory->CreateBrush(&effectBrush)) || !effectBrush) {
-        CloseAndResetComPtr(bd);
-        return nullptr;
-    }
-    HStringRef paramName(L"backdrop");
-    if (FAILED(effectBrush->SetSourceParameter(paramName.Get(), bdBrush.Get()))) {
-        CloseAndResetComPtr(effectBrush);
-        CloseAndResetComPtr(bd);
-        return nullptr;
-    }
-    if (outBackdrop) *outBackdrop = bd;
-
-    ComPtr<WUC::ICompositionBrush> outBrush;
-    effectBrush.As(&outBrush);
-    return outBrush;
 }
 
 static ComPtr<WUXM::IBrush> CreateXamlOpaqueBrush(UiThreadFactories& factories, bool isDarkTheme) {
@@ -597,9 +301,9 @@ public:
         if (_retired.load(std::memory_order_acquire)) return S_OK;
         if (mutationType == Remove) {
             const DWORD curTid = GetCurrentThreadId();
-            FillEntry localFill{};
-            StrokeEntry localStroke{};
-            ThemeRootEntry localRoot{};
+            std::shared_ptr<FillEntry> localFill;
+            std::shared_ptr<StrokeEntry> localStroke;
+            std::shared_ptr<ThemeRootEntry> localRoot;
             std::vector<HWND> notifyDropHwnds;
             {
                 std::lock_guard<std::mutex> lock(_mtx);
@@ -613,30 +317,30 @@ public:
                 if (it != _handleToKey.end()) {
                     const InstanceHandle targetKey = it->second;
                     if (auto f = _fills.find(targetKey); f != _fills.end()) {
-                        if (f->second.uiThreadId == curTid || f->second.uiThreadId == 0) {
+                        if (f->second->uiThreadId == curTid || f->second->uiThreadId == 0) {
                             localFill = std::move(f->second);
                         } else {
-                            DWORD ownerTid = f->second.uiThreadId;
+                            DWORD ownerTid = f->second->uiThreadId;
                             _pendingDrops[ownerTid].fills.push_back(std::move(f->second));
                             queueNotify(ownerTid);
                         }
                         _fills.erase(f);
                     }
                     if (auto s = _strokes.find(targetKey); s != _strokes.end()) {
-                        if (s->second.uiThreadId == curTid || s->second.uiThreadId == 0) {
+                        if (s->second->uiThreadId == curTid || s->second->uiThreadId == 0) {
                             localStroke = std::move(s->second);
                         } else {
-                            DWORD ownerTid = s->second.uiThreadId;
+                            DWORD ownerTid = s->second->uiThreadId;
                             _pendingDrops[ownerTid].strokes.push_back(std::move(s->second));
                             queueNotify(ownerTid);
                         }
                         _strokes.erase(s);
                     }
                     if (auto r = _themeRoots.find(targetKey); r != _themeRoots.end()) {
-                        if (r->second.uiThreadId == curTid || r->second.uiThreadId == 0) {
+                        if (r->second->uiThreadId == curTid || r->second->uiThreadId == 0) {
                             localRoot = std::move(r->second);
                         } else {
-                            DWORD ownerTid = r->second.uiThreadId;
+                            DWORD ownerTid = r->second->uiThreadId;
                             _pendingDrops[ownerTid].roots.push_back(std::move(r->second));
                             queueNotify(ownerTid);
                         }
@@ -648,10 +352,10 @@ public:
                     }
                 }
             }
-            // Release same-thread COM references outside _mtx using cached factories so ClearValue restores ThemeResource (P0-4)
-            if (localFill.uiThreadId == curTid) {
+            // Release same-thread COM references outside _mtx using cached factories so ClearValue restores ThemeResource
+            if (localFill && localFill->uiThreadId == curTid) {
                 auto factories = GetUiFactoriesForCurrentThread();
-                ResetFillResources(localFill, factories.get());
+                ResetFillResources(*localFill, factories.get());
             }
             for (HWND h : notifyDropHwnds) {
                 PostMessageW(h, kMsgDrainDrops, 0, 0);
@@ -662,7 +366,6 @@ public:
         if (mutationType != Add || !_xamlDiag) return S_OK;
 
         // Fast-reject 99%+ of unrelated Explorer XAML churn (tooltips, badges, animations, text)
-        // before invoking GetIInspectableFromHandle or RoGetActivationFactory.
         const bool interestingName = element.Name &&
             (wcscmp(element.Name, L"BackgroundFill") == 0 ||
              wcscmp(element.Name, L"BackgroundStroke") == 0);
@@ -719,24 +422,29 @@ public:
         bool valid = !forceRestore && ReadSharedState(st);
         if (!valid || st.restoreAll || st.hostExiting || !st.enabled) {
             st.enabled = 0;
+            st.iconStyle = leapaper::TAP_ICON_AUTO;
             st.style = leapaper::TAP_STYLE_NORMAL;
             st.showBorder = 1;
             st.restoreAll = 1;
         }
 
-        std::vector<FillEntry> fillsCopy;
-        std::vector<StrokeEntry> strokesCopy;
-        std::vector<ThemeRootEntry> rootsCopy;
+        // Shallow shared_ptr snapshot avoids per-refresh struct copying and COM AddRef/Release churn
+        std::vector<std::shared_ptr<FillEntry>> fillsRef;
+        std::vector<std::shared_ptr<StrokeEntry>> strokesRef;
+        std::vector<std::shared_ptr<ThemeRootEntry>> rootsRef;
         {
             std::lock_guard<std::mutex> lock(_mtx);
+            fillsRef.reserve(_fills.size());
             for (const auto& [h, entry] : _fills) {
-                if (entry.uiThreadId == tid) fillsCopy.push_back(entry);
+                if (entry && entry->uiThreadId == tid) fillsRef.push_back(entry);
             }
+            strokesRef.reserve(_strokes.size());
             for (const auto& [h, entry] : _strokes) {
-                if (entry.uiThreadId == tid) strokesCopy.push_back(entry);
+                if (entry && entry->uiThreadId == tid) strokesRef.push_back(entry);
             }
+            rootsRef.reserve(_themeRoots.size());
             for (const auto& [h, entry] : _themeRoots) {
-                if (entry.uiThreadId == tid) rootsCopy.push_back(entry);
+                if (entry && entry->uiThreadId == tid) rootsRef.push_back(entry);
             }
         }
 
@@ -746,103 +454,63 @@ public:
         // Refresh taskbarHwnd and HMONITOR from islandHwnd on forced/display updates to prevent drift
         std::unordered_map<InstanceHandle, uint64_t> rootMonitorMap;
         std::unordered_map<InstanceHandle, uint64_t> rootTaskbarMap;
+        std::unordered_set<InstanceHandle> themeChangedRoots;
         std::vector<InstanceHandle> deadRoots;
-        for (auto& entry : rootsCopy) {
-            if (entry.islandHwnd && (st.forceNonce != entry.lastForceNonce || entry.monitorId == 0 || entry.taskbarHwnd == 0)) {
-                uint64_t refreshedTb = TaskbarHwndFromIslandHwnd(entry.islandHwnd);
-                if (refreshedTb != 0) entry.taskbarHwnd = refreshedTb;
-                uint64_t refreshedMon = MonitorIdFromIslandHwnd(entry.islandHwnd);
-                if (refreshedMon != 0) entry.monitorId = refreshedMon;
+        for (const auto& entry : rootsRef) {
+            if (entry->islandHwnd && (st.forceNonce != entry->lastForceNonce || entry->monitorId == 0 || entry->taskbarHwnd == 0)) {
+                uint64_t refreshedTb = TaskbarHwndFromIslandHwnd(entry->islandHwnd);
+                if (refreshedTb != 0) entry->taskbarHwnd = refreshedTb;
+                uint64_t refreshedMon = MonitorIdFromIslandHwnd(entry->islandHwnd);
+                if (refreshedMon != 0) entry->monitorId = refreshedMon;
             }
-            if (entry.taskbarHwnd != 0) {
-                rootTaskbarMap[entry.key] = entry.taskbarHwnd;
-            }
-            if (entry.monitorId != 0) {
-                rootMonitorMap[entry.key] = entry.monitorId;
-            }
-            if (!ApplyThemeRootOnUiThread(entry, st)) {
-                deadRoots.push_back(entry.key);
+            if (entry->taskbarHwnd != 0) rootTaskbarMap[entry->key] = entry->taskbarHwnd;
+            if (entry->monitorId != 0)   rootMonitorMap[entry->key] = entry->monitorId;
+
+            bool themeChanged = false;
+            if (!ApplyThemeRootOnUiThread(*entry, st, *factories, themeChanged)) {
+                deadRoots.push_back(entry->key);
+            } else if (themeChanged) {
+                themeChangedRoots.insert(entry->key);
             }
         }
 
         std::vector<InstanceHandle> deadFills;
-        for (auto& entry : fillsCopy) {
-            if (entry.themeRootKey != 0) {
-                if (auto tit = rootTaskbarMap.find(entry.themeRootKey); tit != rootTaskbarMap.end()) {
-                    entry.taskbarHwnd = tit->second;
+        for (const auto& entry : fillsRef) {
+            if (entry->themeRootKey != 0) {
+                if (auto tit = rootTaskbarMap.find(entry->themeRootKey); tit != rootTaskbarMap.end()) {
+                    entry->taskbarHwnd = tit->second;
                 }
-                if (auto mit = rootMonitorMap.find(entry.themeRootKey); mit != rootMonitorMap.end()) {
-                    entry.monitorId = mit->second;
+                if (auto mit = rootMonitorMap.find(entry->themeRootKey); mit != rootMonitorMap.end()) {
+                    entry->monitorId = mit->second;
                 }
             }
-            if (!ApplyFillOnUiThread(entry, st, *factories)) {
-                deadFills.push_back(entry.key);
+            const bool rootThemeChanged = (entry->themeRootKey != 0 && themeChangedRoots.count(entry->themeRootKey) != 0);
+            if (!ApplyFillOnUiThread(*entry, st, *factories, rootThemeChanged)) {
+                deadFills.push_back(entry->key);
             }
         }
 
         std::vector<InstanceHandle> deadStrokes;
-        for (auto& entry : strokesCopy) {
-            if (entry.themeRootKey != 0) {
-                if (auto tit = rootTaskbarMap.find(entry.themeRootKey); tit != rootTaskbarMap.end()) {
-                    entry.taskbarHwnd = tit->second;
+        for (const auto& entry : strokesRef) {
+            if (entry->themeRootKey != 0) {
+                if (auto tit = rootTaskbarMap.find(entry->themeRootKey); tit != rootTaskbarMap.end()) {
+                    entry->taskbarHwnd = tit->second;
                 }
-                if (auto mit = rootMonitorMap.find(entry.themeRootKey); mit != rootMonitorMap.end()) {
-                    entry.monitorId = mit->second;
+                if (auto mit = rootMonitorMap.find(entry->themeRootKey); mit != rootMonitorMap.end()) {
+                    entry->monitorId = mit->second;
                 }
             }
-            if (!ApplyStrokeOnUiThread(entry, st)) {
-                deadStrokes.push_back(entry.key);
+            if (!ApplyStrokeOnUiThread(*entry, st)) {
+                deadStrokes.push_back(entry->key);
             }
         }
 
-        // Move erased entries out of maps under _mtx and release COM references AFTER unlocking (Sec 5 P1)
-        std::vector<ThemeRootEntry> droppedDeadRoots;
-        std::vector<FillEntry> droppedDeadFills;
-        std::vector<StrokeEntry> droppedDeadStrokes;
-        if (!rootsCopy.empty() || !fillsCopy.empty() || !strokesCopy.empty() ||
-            !deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
+        // Move dead entries out of maps under _mtx and release COM references AFTER unlocking
+        std::vector<std::shared_ptr<ThemeRootEntry>> droppedDeadRoots;
+        std::vector<std::shared_ptr<FillEntry>> droppedDeadFills;
+        std::vector<std::shared_ptr<StrokeEntry>> droppedDeadStrokes;
+        if (!deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
             std::lock_guard<std::mutex> lock(_mtx);
-            for (const auto& updated : rootsCopy) {
-                auto it = _themeRoots.find(updated.key);
-                if (it != _themeRoots.end()) {
-                    it->second.taskbarHwnd    = updated.taskbarHwnd;
-                    it->second.monitorId      = updated.monitorId;
-                    it->second.lastForceNonce = updated.lastForceNonce;
-                }
-            }
-            for (const auto& updated : fillsCopy) {
-                auto it = _fills.find(updated.key);
-                if (it != _fills.end()) {
-                    // Partial field writeback avoids clobbering concurrent hostUi/fillUi updates (BUG-13)
-                    it->second.taskbarHwnd          = updated.taskbarHwnd;
-                    it->second.monitorId            = updated.monitorId;
-                    it->second.staleHostUi          = updated.staleHostUi;
-                    it->second.fillShape            = updated.fillShape;
-                    it->second.originalFill         = updated.originalFill;
-                    it->second.xamlOpaqueBrush      = updated.xamlOpaqueBrush;
-                    it->second.fillOverridden       = updated.fillOverridden;
-                    it->second.spriteAttached       = updated.spriteAttached;
-                    it->second.compositor           = updated.compositor;
-                    it->second.sprite               = updated.sprite;
-                    it->second.spriteVisual         = updated.spriteVisual;
-                    it->second.activeEffectBrush    = updated.activeEffectBrush;
-                    it->second.activeBackdropBrush  = updated.activeBackdropBrush;
-                    it->second.cachedBlurFactory    = updated.cachedBlurFactory;
-                    it->second.cachedAcrylicFactory = updated.cachedAcrylicFactory;
-                    it->second.lastAppliedStyle     = updated.lastAppliedStyle;
-                    it->second.lastForceNonce       = updated.lastForceNonce;
-                    it->second.lastIsDark           = updated.lastIsDark;
-                }
-            }
-            for (const auto& updated : strokesCopy) {
-                auto it = _strokes.find(updated.key);
-                if (it != _strokes.end()) {
-                    it->second.taskbarHwnd    = updated.taskbarHwnd;
-                    it->second.monitorId      = updated.monitorId;
-                    it->second.lastWantShow   = updated.lastWantShow;
-                    it->second.lastForceNonce = updated.lastForceNonce;
-                }
-            }
             for (InstanceHandle k : deadRoots) {
                 if (auto it = _themeRoots.find(k); it != _themeRoots.end()) {
                     droppedDeadRoots.push_back(std::move(it->second));
@@ -861,20 +529,20 @@ public:
                     _strokes.erase(it);
                 }
             }
-            if (!deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
-                for (auto it = _handleToKey.begin(); it != _handleToKey.end(); ) {
-                    const InstanceHandle k = it->second;
-                    if (_fills.find(k) == _fills.end() &&
-                        _strokes.find(k) == _strokes.end() &&
-                        _themeRoots.find(k) == _themeRoots.end()) {
-                        it = _handleToKey.erase(it);
-                    } else {
-                        ++it;
-                    }
+            for (auto it = _handleToKey.begin(); it != _handleToKey.end(); ) {
+                const InstanceHandle k = it->second;
+                if (_fills.find(k) == _fills.end() &&
+                    _strokes.find(k) == _strokes.end() &&
+                    _themeRoots.find(k) == _themeRoots.end()) {
+                    it = _handleToKey.erase(it);
+                } else {
+                    ++it;
                 }
             }
         }
-        for (auto& f : droppedDeadFills) ResetFillResources(f, factories.get());
+        for (auto& f : droppedDeadFills) {
+            if (f) ResetFillResources(*f, factories.get());
+        }
 
         if (mode == kApplyRestoreAndAck) {
             if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -909,28 +577,18 @@ public:
     }
 
 private:
-    // Persistent SpriteVisual + cached D2D EffectFactory per taskbar element:
-    // Zero D2D shader recompilation on style switches, with fresh BackdropBrush binding to prevent stale DWM composition!
+    // Lightweight XAML element state: TAP handles BackgroundFill opacity/opaque fill,
+    // BackgroundStroke visibility, and ThemeRoot RequestedTheme; DWM Blur/Acrylic is driven by host WCA.
     struct FillEntry {
         InstanceHandle key = 0;
         InstanceHandle themeRootKey = 0;
         uint64_t taskbarHwnd = 0;
         uint64_t monitorId = 0;
         ComPtr<WUX::IUIElement> fillUi;
-        ComPtr<WUX::IUIElement> hostUi;
-        ComPtr<WUX::IUIElement> staleHostUi;
         ComPtr<WUXS::IShape> fillShape;
         ComPtr<WUXM::IBrush> originalFill;
         ComPtr<WUXM::IBrush> xamlOpaqueBrush;
         bool fillOverridden = false;
-        bool spriteAttached = false;
-        ComPtr<WUC::ICompositor> compositor;
-        ComPtr<WUC::ISpriteVisual> sprite;
-        ComPtr<WUC::IVisual> spriteVisual;
-        ComPtr<WUC::ICompositionBrush> activeEffectBrush;
-        ComPtr<WUC::ICompositionBackdropBrush> activeBackdropBrush;
-        ComPtr<WUC::ICompositionEffectFactory> cachedBlurFactory;
-        ComPtr<WUC::ICompositionEffectFactory> cachedAcrylicFactory;
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
         uint32_t lastForceNonce = 0;
@@ -954,14 +612,17 @@ private:
         uint64_t taskbarHwnd = 0;
         uint64_t monitorId = 0;
         ComPtr<WUX::IFrameworkElement2> fe2;
+        ComPtr<WUX::IDependencyObject> depObj;
         DWORD uiThreadId = 0;
+        int lastAppliedIconStyle = -1;
+        bool themeOverridden = false;
         uint32_t lastForceNonce = 0;
     };
 
     struct PendingDrops {
-        std::vector<FillEntry> fills;
-        std::vector<StrokeEntry> strokes;
-        std::vector<ThemeRootEntry> roots;
+        std::vector<std::shared_ptr<FillEntry>> fills;
+        std::vector<std::shared_ptr<StrokeEntry>> strokes;
+        std::vector<std::shared_ptr<ThemeRootEntry>> roots;
     };
 
     std::shared_ptr<UiThreadFactories> GetUiFactoriesForCurrentThread() {
@@ -982,31 +643,33 @@ private:
             _pendingDrops.erase(it);
         }
         auto factories = GetUiFactoriesForCurrentThread();
-        for (auto& f : drops.fills) ResetFillResources(f, factories.get());
+        for (auto& f : drops.fills) {
+            if (f) ResetFillResources(*f, factories.get());
+        }
     }
 
     void CleanupThreadEntriesOnUiThread(DWORD tid) {
-        std::vector<FillEntry> fillsToDrop;
-        std::vector<StrokeEntry> strokesToDrop;
-        std::vector<ThemeRootEntry> rootsToDrop;
+        std::vector<std::shared_ptr<FillEntry>> fillsToDrop;
+        std::vector<std::shared_ptr<StrokeEntry>> strokesToDrop;
+        std::vector<std::shared_ptr<ThemeRootEntry>> rootsToDrop;
         PendingDrops pendingDrops{};
         std::shared_ptr<UiThreadFactories> factoriesToDrop;
         {
             std::lock_guard<std::mutex> lock(_mtx);
             for (auto it = _fills.begin(); it != _fills.end(); ) {
-                if (it->second.uiThreadId == tid) {
+                if (it->second && it->second->uiThreadId == tid) {
                     fillsToDrop.push_back(std::move(it->second));
                     it = _fills.erase(it);
                 } else ++it;
             }
             for (auto it = _strokes.begin(); it != _strokes.end(); ) {
-                if (it->second.uiThreadId == tid) {
+                if (it->second && it->second->uiThreadId == tid) {
                     strokesToDrop.push_back(std::move(it->second));
                     it = _strokes.erase(it);
                 } else ++it;
             }
             for (auto it = _themeRoots.begin(); it != _themeRoots.end(); ) {
-                if (it->second.uiThreadId == tid) {
+                if (it->second && it->second->uiThreadId == tid) {
                     rootsToDrop.push_back(std::move(it->second));
                     it = _themeRoots.erase(it);
                 } else ++it;
@@ -1030,8 +693,12 @@ private:
                 }
             }
         }
-        for (auto& f : fillsToDrop) ResetFillResources(f, factoriesToDrop.get());
-        for (auto& f : pendingDrops.fills) ResetFillResources(f, factoriesToDrop.get());
+        for (auto& f : fillsToDrop) {
+            if (f) ResetFillResources(*f, factoriesToDrop.get());
+        }
+        for (auto& f : pendingDrops.fills) {
+            if (f) ResetFillResources(*f, factoriesToDrop.get());
+        }
     }
 
     static LRESULT CALLBACK UiDispatchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1165,36 +832,38 @@ private:
             }
             auto it = _themeRoots.find(key);
             if (it == _themeRoots.end()) {
-                ThemeRootEntry entry{};
-                entry.key = key;
-                entry.islandHwnd = islandHwnd;
-                entry.taskbarHwnd = taskbarHwnd;
-                entry.monitorId = monitorId;
-                entry.fe2 = fe2;
-                entry.uiThreadId = tid;
+                auto entry = std::make_shared<ThemeRootEntry>();
+                entry->key = key;
+                entry->islandHwnd = islandHwnd;
+                entry->taskbarHwnd = taskbarHwnd;
+                entry->monitorId = monitorId;
+                entry->fe2 = fe2;
+                entry->depObj = depObj;
+                entry->uiThreadId = tid;
                 _themeRoots[key] = std::move(entry);
             } else {
-                it->second.uiThreadId = tid;
-                if (islandHwnd) it->second.islandHwnd = islandHwnd;
-                if (taskbarHwnd != 0) it->second.taskbarHwnd = taskbarHwnd;
-                if (monitorId != 0) it->second.monitorId = monitorId;
+                it->second->uiThreadId = tid;
+                if (islandHwnd) it->second->islandHwnd = islandHwnd;
+                if (taskbarHwnd != 0) it->second->taskbarHwnd = taskbarHwnd;
+                if (monitorId != 0) it->second->monitorId = monitorId;
+                if (!it->second->depObj) it->second->depObj = depObj;
             }
             if (taskbarHwnd != 0 || monitorId != 0) {
                 for (auto& [fk, f] : _fills) {
-                    if (f.themeRootKey == key) {
-                        if (taskbarHwnd != 0 && f.taskbarHwnd == 0) f.taskbarHwnd = taskbarHwnd;
-                        if (monitorId != 0 && f.monitorId == 0) f.monitorId = monitorId;
+                    if (f && f->themeRootKey == key) {
+                        if (taskbarHwnd != 0 && f->taskbarHwnd == 0) f->taskbarHwnd = taskbarHwnd;
+                        if (monitorId != 0 && f->monitorId == 0) f->monitorId = monitorId;
                     }
                 }
                 for (auto& [sk, s] : _strokes) {
-                    if (s.themeRootKey == key) {
-                        if (taskbarHwnd != 0 && s.taskbarHwnd == 0) s.taskbarHwnd = taskbarHwnd;
-                        if (monitorId != 0 && s.monitorId == 0) s.monitorId = monitorId;
+                    if (s && s->themeRootKey == key) {
+                        if (taskbarHwnd != 0 && s->taskbarHwnd == 0) s->taskbarHwnd = taskbarHwnd;
+                        if (monitorId != 0 && s->monitorId == 0) s->monitorId = monitorId;
                     }
                 }
             }
         }
-        // Defer XAML mutations out of OnVisualTreeChange callback to prevent layout re-entrancy (BUG-02)
+        // Defer XAML mutations out of OnVisualTreeChange callback to prevent layout re-entrancy
         if (uiHwnd) {
             PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
         }
@@ -1230,12 +899,7 @@ private:
 
         // Walk up to highest FrameworkElement2 ancestor to associate with ThemeRoot, taskbarHwnd & HMONITOR
         InstanceHandle rootKey = 0;
-        ComPtr<WUX::IUIElement> parentUi;
         if (vth) {
-            ComPtr<WUX::IDependencyObject> parentDep;
-            if (isFill && SUCCEEDED(vth->GetParent(depObj, &parentDep)) && parentDep) {
-                parentDep.As(&parentUi);
-            }
             ComPtr<WUX::IDependencyObject> cur = depObj;
             ComPtr<WUX::IDependencyObject> topRoot;
             for (int depth = 0; depth < 32 && cur; ++depth) {
@@ -1261,35 +925,26 @@ private:
                 uint64_t resolvedTb = taskbarHwnd;
                 uint64_t resolvedMon = monitorId;
                 if ((resolvedTb == 0 || resolvedMon == 0) && rootKey != 0) {
-                    if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end()) {
-                        if (resolvedTb == 0) resolvedTb = rit->second.taskbarHwnd;
-                        if (resolvedMon == 0) resolvedMon = rit->second.monitorId;
+                    if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end() && rit->second) {
+                        if (resolvedTb == 0) resolvedTb = rit->second->taskbarHwnd;
+                        if (resolvedMon == 0) resolvedMon = rit->second->monitorId;
                     }
                 }
                 auto it = _fills.find(key);
                 if (it == _fills.end()) {
-                    FillEntry entry{};
-                    entry.key = key;
-                    entry.themeRootKey = rootKey;
-                    entry.taskbarHwnd = resolvedTb;
-                    entry.monitorId = resolvedMon;
-                    entry.fillUi = ui;
-                    entry.hostUi = parentUi ? parentUi : ui;
-                    entry.uiThreadId = tid;
+                    auto entry = std::make_shared<FillEntry>();
+                    entry->key = key;
+                    entry->themeRootKey = rootKey;
+                    entry->taskbarHwnd = resolvedTb;
+                    entry->monitorId = resolvedMon;
+                    entry->fillUi = ui;
+                    entry->uiThreadId = tid;
                     _fills[key] = std::move(entry);
                 } else {
-                    it->second.uiThreadId = tid;
-                    if (rootKey != 0) it->second.themeRootKey = rootKey;
-                    if (resolvedTb != 0) it->second.taskbarHwnd = resolvedTb;
-                    if (resolvedMon != 0) it->second.monitorId = resolvedMon;
-                    if (parentUi && parentUi.Get() != it->second.hostUi.Get()) {
-                        // Record old hostUi so ApplyFillOnUiThread detaches any orphan SpriteVisual cleanly
-                        if (it->second.spriteAttached && it->second.hostUi && !it->second.staleHostUi) {
-                            it->second.staleHostUi = it->second.hostUi;
-                        }
-                        it->second.hostUi = parentUi;
-                        it->second.spriteAttached = false;
-                    }
+                    it->second->uiThreadId = tid;
+                    if (rootKey != 0) it->second->themeRootKey = rootKey;
+                    if (resolvedTb != 0) it->second->taskbarHwnd = resolvedTb;
+                    if (resolvedMon != 0) it->second->monitorId = resolvedMon;
                 }
             }
             if (uiHwnd) {
@@ -1305,26 +960,26 @@ private:
                 uint64_t resolvedTb = taskbarHwnd;
                 uint64_t resolvedMon = monitorId;
                 if ((resolvedTb == 0 || resolvedMon == 0) && rootKey != 0) {
-                    if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end()) {
-                        if (resolvedTb == 0) resolvedTb = rit->second.taskbarHwnd;
-                        if (resolvedMon == 0) resolvedMon = rit->second.monitorId;
+                    if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end() && rit->second) {
+                        if (resolvedTb == 0) resolvedTb = rit->second->taskbarHwnd;
+                        if (resolvedMon == 0) resolvedMon = rit->second->monitorId;
                     }
                 }
                 auto it = _strokes.find(key);
                 if (it == _strokes.end()) {
-                    StrokeEntry entry{};
-                    entry.key = key;
-                    entry.themeRootKey = rootKey;
-                    entry.taskbarHwnd = resolvedTb;
-                    entry.monitorId = resolvedMon;
-                    entry.ui = ui;
-                    entry.uiThreadId = tid;
+                    auto entry = std::make_shared<StrokeEntry>();
+                    entry->key = key;
+                    entry->themeRootKey = rootKey;
+                    entry->taskbarHwnd = resolvedTb;
+                    entry->monitorId = resolvedMon;
+                    entry->ui = ui;
+                    entry->uiThreadId = tid;
                     _strokes[key] = std::move(entry);
                 } else {
-                    it->second.uiThreadId = tid;
-                    if (rootKey != 0) it->second.themeRootKey = rootKey;
-                    if (resolvedTb != 0) it->second.taskbarHwnd = resolvedTb;
-                    if (resolvedMon != 0) it->second.monitorId = resolvedMon;
+                    it->second->uiThreadId = tid;
+                    if (rootKey != 0) it->second->themeRootKey = rootKey;
+                    if (resolvedTb != 0) it->second->taskbarHwnd = resolvedTb;
+                    if (resolvedMon != 0) it->second->monitorId = resolvedMon;
                 }
             }
             if (uiHwnd) {
@@ -1371,6 +1026,7 @@ private:
             out.forceNonce      = shared->forceNonce;
             out.enabled         = shared->enabled;
             out.isDarkTheme     = shared->isDarkTheme;
+            out.iconStyle       = shared->iconStyle;
             out.style           = shared->style;
             out.showBorder      = shared->showBorder;
             out.restoreAll      = shared->restoreAll;
@@ -1385,7 +1041,7 @@ private:
                 out.monitors[i].style       = shared->monitors[i].style;
                 out.monitors[i].showBorder  = shared->monitors[i].showBorder;
             }
-            // seq_cst prevents prior payload loads from reordering after the second generation load on ARM64 (P0-3)
+            // seq_cst prevents prior payload loads from reordering after the second generation load on ARM64
             std::atomic_thread_fence(std::memory_order_seq_cst);
             if (shared->generation == gen1) {
                 return (out.version == leapaper::kTapIpcVersion) ? ReadResult::Ok : ReadResult::Unavailable;
@@ -1396,31 +1052,6 @@ private:
 
     bool ReadSharedState(leapaper::TapSharedState& out) {
         return ReadSharedStateEx(out) == ReadResult::Ok;
-    }
-
-    static void DetachSpriteFromHost(FillEntry& entry, UiThreadFactories* factories = nullptr) {
-        if (entry.staleHostUi) {
-            SetElementChildBackdropVisual(entry.staleHostUi.Get(), nullptr, factories);
-            entry.staleHostUi.Reset();
-        }
-        if (entry.sprite) {
-            entry.sprite->put_Brush(nullptr);
-        }
-        if (entry.spriteVisual) {
-            entry.spriteVisual->put_IsVisible(FALSE);
-        }
-        if (entry.spriteAttached && entry.hostUi) {
-            SetElementChildBackdropVisual(entry.hostUi.Get(), nullptr, factories);
-            entry.spriteAttached = false;
-        }
-    }
-
-    static void DetachAndReleaseSprite(FillEntry& entry, UiThreadFactories* factories = nullptr) {
-        DetachSpriteFromHost(entry, factories);
-        CloseAndResetComPtr(entry.activeEffectBrush);
-        CloseAndResetComPtr(entry.activeBackdropBrush);
-        CloseAndResetComPtr(entry.spriteVisual);
-        CloseAndResetComPtr(entry.sprite);
     }
 
     static void RestoreOriginalShapeFill(FillEntry& entry, UiThreadFactories* factories = nullptr) {
@@ -1446,65 +1077,84 @@ private:
     }
 
     static void ResetFillResources(FillEntry& entry, UiThreadFactories* factories = nullptr) {
-        DetachAndReleaseSprite(entry, factories);
         RestoreOriginalShapeFill(entry, factories);
-        entry.cachedBlurFactory.Reset();
-        entry.cachedAcrylicFactory.Reset();
         entry.xamlOpaqueBrush.Reset();
-        entry.compositor.Reset();
         entry.lastAppliedStyle = UINT32_MAX;
         entry.lastForceNonce = 0;
         entry.lastIsDark = -1;
     }
 
-    static bool ApplyThemeRootOnUiThread(ThemeRootEntry& entry, const leapaper::TapSharedState& st) {
+    static bool ApplyThemeRootOnUiThread(
+        ThemeRootEntry& entry,
+        const leapaper::TapSharedState& st,
+        UiThreadFactories& factories,
+        bool& outThemeChanged) {
+        outThemeChanged = false;
         if (!entry.fe2) return false;
-        // Do not flip RequestedTheme (BUG-07): mutating RequestedTheme reloads the XAML theme tree and breaks
-        // Explorer's native brushes when switching back to System Default. Perform a read-only liveness check only.
-        WUX::ElementTheme curTheme = WUX::ElementTheme_Default;
-        HRESULT hr = entry.fe2->get_RequestedTheme(&curTheme);
+
+        const int targetIconStyle = (st.restoreAll || st.hostExiting || !st.enabled)
+            ? static_cast<int>(leapaper::TAP_ICON_AUTO)
+            : static_cast<int>(st.iconStyle);
+        const bool forced = (st.forceNonce != entry.lastForceNonce);
+
+        if (!forced && !st.hostExiting && !st.restoreAll && entry.lastAppliedIconStyle == targetIconStyle) {
+            WUX::ElementTheme curTheme = WUX::ElementTheme_Default;
+            HRESULT hr = entry.fe2->get_RequestedTheme(&curTheme);
+            return !IsDeadObjectHr(hr);
+        }
+
+        if (targetIconStyle == static_cast<int>(leapaper::TAP_ICON_AUTO)) {
+            if (!entry.themeOverridden) {
+                WUX::ElementTheme curTheme = WUX::ElementTheme_Default;
+                HRESULT hr = entry.fe2->get_RequestedTheme(&curTheme);
+                if (SUCCEEDED(hr)) {
+                    entry.lastAppliedIconStyle = targetIconStyle;
+                    entry.lastForceNonce = st.forceNonce;
+                }
+                return !IsDeadObjectHr(hr);
+            }
+
+            HRESULT hr = E_FAIL;
+            if (auto* feStatics2 = factories.GetFeStatics2()) {
+                ComPtr<WUX::IDependencyProperty> themeProp;
+                if (SUCCEEDED(feStatics2->get_RequestedThemeProperty(&themeProp)) && themeProp && entry.depObj) {
+                    hr = entry.depObj->ClearValue(themeProp.Get());
+                }
+            }
+            if (FAILED(hr)) {
+                hr = entry.fe2->put_RequestedTheme(WUX::ElementTheme_Default);
+            }
+            if (SUCCEEDED(hr)) {
+                entry.themeOverridden = false;
+                entry.lastAppliedIconStyle = targetIconStyle;
+                entry.lastForceNonce = st.forceNonce;
+                outThemeChanged = true;
+            }
+            return !IsDeadObjectHr(hr);
+        }
+
+        // TAP_ICON_LIGHT (1) -> ElementTheme_Dark (white system icons)
+        // TAP_ICON_DARK  (2) -> ElementTheme_Light (black system icons)
+        const WUX::ElementTheme wantTheme = (targetIconStyle == static_cast<int>(leapaper::TAP_ICON_LIGHT))
+            ? WUX::ElementTheme_Dark
+            : WUX::ElementTheme_Light;
+        const bool changed = (!entry.themeOverridden || entry.lastAppliedIconStyle != targetIconStyle);
+        HRESULT hr = entry.fe2->put_RequestedTheme(wantTheme);
         if (SUCCEEDED(hr)) {
+            entry.themeOverridden = true;
+            entry.lastAppliedIconStyle = targetIconStyle;
             entry.lastForceNonce = st.forceNonce;
+            if (changed) outThemeChanged = true;
         }
         return !IsDeadObjectHr(hr);
     }
 
-    static bool EnsureAttachedSprite(FillEntry& entry, UiThreadFactories& factories) {
-        if (entry.staleHostUi) {
-            SetElementChildBackdropVisual(entry.staleHostUi.Get(), nullptr, &factories);
-            entry.staleHostUi.Reset();
-        }
-        if (!entry.compositor) {
-            entry.compositor = GetCompositorForElement(entry.hostUi.Get(), factories);
-            if (!entry.compositor) return false;
-        }
-        if (!entry.sprite || !entry.spriteVisual) {
-            ComPtr<WUC::ISpriteVisual> newSprite;
-            ComPtr<WUC::IVisual> newVisual;
-            if (FAILED(entry.compositor->CreateSpriteVisual(&newSprite)) || !newSprite ||
-                FAILED(newSprite.As(&newVisual)) || !newVisual) {
-                return false;
-            }
-            ComPtr<WUC::IVisual2> visual2;
-            if (SUCCEEDED(newVisual.As(&visual2)) && visual2) {
-                WFN::Vector2 relSize{ 1.0f, 1.0f };
-                visual2->put_RelativeSizeAdjustment(relSize);
-            }
-            entry.sprite = std::move(newSprite);
-            entry.spriteVisual = std::move(newVisual);
-            entry.spriteAttached = false;
-        }
-        if (!entry.spriteAttached) {
-            if (FAILED(SetElementChildBackdropVisual(entry.hostUi.Get(), entry.spriteVisual.Get(), &factories))) {
-                return false;
-            }
-            entry.spriteAttached = true;
-        }
-        return true;
-    }
-
-    static bool ApplyFillOnUiThread(FillEntry& entry, const leapaper::TapSharedState& st, UiThreadFactories& factories) {
-        if (!entry.fillUi || !entry.hostUi) return false;
+    static bool ApplyFillOnUiThread(
+        FillEntry& entry,
+        const leapaper::TapSharedState& st,
+        UiThreadFactories& factories,
+        bool forceRefresh) {
+        if (!entry.fillUi) return false;
 
         if (!entry.fillShape) {
             if (SUCCEEDED(entry.fillUi.As(&entry.fillShape)) && entry.fillShape) {
@@ -1516,19 +1166,13 @@ private:
         uint32_t effBorder = 1;
         ResolveMonitorAppearance(st, entry.taskbarHwnd, entry.monitorId, effStyle, effBorder);
 
-        const bool forced = (st.forceNonce != entry.lastForceNonce);
+        const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
         const bool themeChanged = (entry.lastIsDark != static_cast<int>(st.isDarkTheme));
         if (!forced && !themeChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
-            if (effStyle == leapaper::TAP_STYLE_NORMAL ||
-                effStyle == leapaper::TAP_STYLE_CLEAR ||
-                effStyle == leapaper::TAP_STYLE_OPAQUE ||
-                (entry.sprite && entry.spriteAttached)) {
-                return true;
-            }
+            return true;
         }
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
-            DetachAndReleaseSprite(entry, &factories);
             RestoreOriginalShapeFill(entry, &factories);
             if (!st.enabled || st.restoreAll || st.hostExiting) {
                 ResetFillResources(entry, &factories);
@@ -1543,22 +1187,7 @@ private:
             return !IsDeadObjectHr(hr);
         }
 
-        if (effStyle == leapaper::TAP_STYLE_CLEAR) {
-            DetachAndReleaseSprite(entry, &factories);
-            RestoreOriginalShapeFill(entry, &factories);
-            // Keep Visibility_Visible with Opacity=0.0 so Win11 XamlCompositionBrushBase never disconnects (BUG-03)
-            HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-            HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
-            if (SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
-                entry.lastAppliedStyle = effStyle;
-                entry.lastForceNonce = st.forceNonce;
-                entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-            }
-            return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
-        }
-
         if (effStyle == leapaper::TAP_STYLE_OPAQUE) {
-            DetachAndReleaseSprite(entry, &factories);
             const bool isDark = (st.isDarkTheme != 0);
             if (entry.fillShape) {
                 if (!entry.xamlOpaqueBrush || themeChanged) {
@@ -1575,86 +1204,23 @@ private:
                         entry.lastIsDark = static_cast<int>(st.isDarkTheme);
                         return true;
                     }
-                    return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrOp);
-                }
-            }
-            if (EnsureAttachedSprite(entry, factories) && entry.compositor) {
-                ComPtr<WUC::ICompositionColorBrush> cb;
-                const BYTE c = isDark ? 32 : 243;
-                ABI::Windows::UI::Color col{ 255, c, c, c };
-                if (SUCCEEDED(entry.compositor->CreateColorBrushWithColor(col, &cb)) && cb) {
-                    ComPtr<WUC::ICompositionBrush> brush;
-                    if (SUCCEEDED(cb.As(&brush))) {
-                        entry.sprite->put_Brush(brush.Get());
-                        entry.spriteVisual->put_IsVisible(TRUE);
-                        entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-                        entry.fillUi->put_Opacity(0.0);
-                        entry.activeEffectBrush = brush;
-                        entry.lastAppliedStyle = effStyle;
-                        entry.lastForceNonce = st.forceNonce;
-                        entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                        return true;
-                    }
+                    return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
                 }
             }
             return true;
         }
 
-        // Blur / Acrylic: Close() previous SpriteVisual & BackdropBrush before creating fresh ones (BUG-04)
-        DetachAndReleaseSprite(entry, &factories);
-        if (themeChanged) {
-            entry.cachedAcrylicFactory.Reset();
+        // Clear / Blur / Acrylic: hide XAML BackgroundFill via Opacity=0.0 (keeping Visibility_Visible so
+        // Win11 native XamlCompositionBrushBase stays connected), while host WCA renders DWM Clear/Blur/Acrylic.
+        RestoreOriginalShapeFill(entry, &factories);
+        HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
+        HRESULT hrOp  = entry.fillUi->put_Opacity(0.0);
+        if (SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
+            entry.lastAppliedStyle = effStyle;
+            entry.lastForceNonce = st.forceNonce;
+            entry.lastIsDark = static_cast<int>(st.isDarkTheme);
         }
-        const bool isDark = (st.isDarkTheme != 0);
-
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!EnsureAttachedSprite(entry, factories) || !entry.compositor) {
-                ResetFillResources(entry, &factories);
-                continue;
-            }
-
-            ComPtr<WUC::ICompositionEffectFactory> targetFactory;
-            if (effStyle == leapaper::TAP_STYLE_BLUR) {
-                if (!entry.cachedBlurFactory) {
-                    entry.cachedBlurFactory = CreateBackdropEffectFactory(entry.compositor.Get(), BackdropBrushKind::Blur, isDark, factories);
-                }
-                targetFactory = entry.cachedBlurFactory;
-            } else {
-                if (!entry.cachedAcrylicFactory) {
-                    entry.cachedAcrylicFactory = CreateBackdropEffectFactory(entry.compositor.Get(), BackdropBrushKind::Acrylic, isDark, factories);
-                }
-                targetFactory = entry.cachedAcrylicFactory;
-            }
-
-            ComPtr<WUC::ICompositionBackdropBrush> bdBrush;
-            ComPtr<WUC::ICompositionBrush> targetBrush = CreateFreshBackdropBrush(entry.compositor.Get(), targetFactory.Get(), &bdBrush);
-            if (!targetBrush) {
-                ResetFillResources(entry, &factories);
-                continue;
-            }
-
-            RestoreOriginalShapeFill(entry, &factories);
-            HRESULT hr2   = entry.sprite->put_Brush(targetBrush.Get());
-            HRESULT hr3   = entry.spriteVisual->put_IsVisible(TRUE);
-            HRESULT hrVis = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-            HRESULT hr1   = entry.fillUi->put_Opacity(0.0);
-            if (SUCCEEDED(hrVis) && SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3)) {
-                entry.activeEffectBrush = targetBrush;
-                entry.activeBackdropBrush = bdBrush;
-                entry.lastAppliedStyle = effStyle;
-                entry.lastForceNonce = st.forceNonce;
-                entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                return true;
-            }
-            CloseAndResetComPtr(targetBrush);
-            CloseAndResetComPtr(bdBrush);
-            if (IsDeadObjectHr(hr1) || IsDeadObjectHr(hr2) || IsDeadObjectHr(hr3)) {
-                ResetFillResources(entry, &factories);
-                return false;
-            }
-            ResetFillResources(entry, &factories);
-        }
-        return true;
+        return !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
     }
 
     static bool ApplyStrokeOnUiThread(StrokeEntry& entry, const leapaper::TapSharedState& st) {
@@ -1686,7 +1252,8 @@ private:
                                mode == kApplyRestoreAndDestroy ||
                                mode == kApplyDestroyOnly);
         if (trackAck) {
-            _pendingRestoreAcks.store(static_cast<LONG>(targets.size()), std::memory_order_release);
+            // Sentinel +1 prevents early zeroing race if a UI thread finishes before the loop ends
+            _pendingRestoreAcks.store(static_cast<LONG>(targets.size()) + 1, std::memory_order_release);
         }
         if (mode == kApplyRestoreAndDestroy || mode == kApplyDestroyOnly) {
             std::lock_guard<std::mutex> lock(_mtx);
@@ -1695,9 +1262,12 @@ private:
         }
         for (HWND hwnd : targets) {
             if (!PostMessageW(hwnd, kMsgApplyTapState, mode, 0) && trackAck) {
-                if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    SignalRestoredEvent();
-                }
+                _pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+        if (trackAck) {
+            if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                SignalRestoredEvent();
             }
         }
         return !targets.empty();
@@ -1750,7 +1320,6 @@ private:
             } else if (rr == ReadResult::Ok) {
                 if (st.expectedTapHash != 0 && st.expectedTapHash != selfHash) {
                     // A newer LeapaperTaskbarTAP.dll build has taken over: retire cleanly
-                    // without requiring an explorer.exe restart.
                     self->_retired.store(true, std::memory_order_release);
                     g_siteReady.store(false, std::memory_order_release);
                     g_initStarted.store(false, std::memory_order_release);
@@ -1771,8 +1340,6 @@ private:
                     break;
                 }
                 if (st.hostExiting != 0) {
-                    // Host is shutting down cleanly: restore stock brushes, ack host, and release IPC handles
-                    // immediately so no stale mapping lingers for the next Leapaper launch.
                     if (!self->DispatchUpdate(kApplyRestoreAndAck)) {
                         SignalRestoredEvent();
                     }
@@ -1803,8 +1370,7 @@ private:
                         trackedPid = 0;
                         trackedSessionId = 0;
                         lastAppliedGen = 0;
-                    }
-                    if (st.generation != lastAppliedGen) {
+                    } else if (st.generation != lastAppliedGen) {
                         const WPARAM mode = (st.restoreAll != 0 || !st.enabled) ? kApplyRestore : kApplyNormal;
                         if (self->DispatchUpdate(mode)) {
                             lastAppliedGen = st.generation;
@@ -1829,7 +1395,7 @@ private:
             if (updateEvt) handles[count++] = updateEvt;
             if (hostProc)  handles[count++] = hostProc;
 
-            // Zero periodic wakeups while monitoring hostProc; relax cross-integrity IsWindow fallback to 10s (OPT-3)
+            // Zero periodic wakeups while monitoring hostProc; relax cross-integrity IsWindow fallback to 10s
             DWORD waitMs = pendingUiAttach ? 150u : ((hostProc || (restoredAfterExit && updateEvt)) ? INFINITE : 10000u);
             DWORD waitRes = WaitForMultipleObjects(count, handles, FALSE, waitMs);
             if (waitRes == WAIT_OBJECT_0) {
@@ -1869,9 +1435,9 @@ private:
     std::mutex _mtx;
     std::unordered_map<DWORD, HWND> _uiWindows;
     std::unordered_map<InstanceHandle, InstanceHandle> _handleToKey;
-    std::unordered_map<InstanceHandle, FillEntry> _fills;
-    std::unordered_map<InstanceHandle, StrokeEntry> _strokes;
-    std::unordered_map<InstanceHandle, ThemeRootEntry> _themeRoots;
+    std::unordered_map<InstanceHandle, std::shared_ptr<FillEntry>> _fills;
+    std::unordered_map<InstanceHandle, std::shared_ptr<StrokeEntry>> _strokes;
+    std::unordered_map<InstanceHandle, std::shared_ptr<ThemeRootEntry>> _themeRoots;
     std::unordered_map<DWORD, PendingDrops> _pendingDrops;
     std::unordered_map<DWORD, std::shared_ptr<UiThreadFactories>> _uiFactories;
 
@@ -1977,13 +1543,11 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
     }
 
     DWORD selfPid = GetCurrentProcessId();
-    // Bound attempts (12) and concurrent hung RPC calls (max 2) so explorer.exe never accumulates leaked threads (BUG-11)
     for (int attempt = 1; attempt <= 12; ++attempt) {
         if (g_siteReady.load()) break;
         if (g_inFlightDiagAttempts.load(std::memory_order_acquire) >= 2) break;
         auto ctx = std::make_shared<DiagAttemptCtx>();
         ctx->fn = initDiag;
-        // Hold per-thread module reference so Windows.UI.Xaml.dll can never be unloaded under a hung RPC call (P0-1)
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             reinterpret_cast<LPCWSTR>(initDiag),
@@ -2014,7 +1578,6 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
     if (loadedXaml && g_inFlightDiagAttempts.load(std::memory_order_acquire) == 0) {
         FreeLibrary(xamlMod);
     }
-    // Allow future attach retries if XAML diagnostics failed to initialize this time.
     if (!g_siteReady.load()) {
         g_initStarted.store(false);
     }
