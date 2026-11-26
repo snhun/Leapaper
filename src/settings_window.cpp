@@ -135,12 +135,12 @@ void SettingsWindow::RecreateFonts() {
     setFont(_chkAutoStart, newReg);
 
     if (_cmbLang) {
-        SendMessageW(_cmbLang, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
-        SendMessageW(_cmbLang, CB_SETITEMHEIGHT, 0, S(22));
+        SendMessageW(_cmbLang, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(21));
+        SendMessageW(_cmbLang, CB_SETITEMHEIGHT, 0, S(23));
     }
     for (HWND c : { _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
         if (c) {
-            SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(20));
+            SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(22));
             SendMessageW(c, CB_SETITEMHEIGHT, 0, S(24));
         }
     }
@@ -166,83 +166,70 @@ void SettingsWindow::LayoutAllControls() {
         if (oldFont) SelectObject(measureDc, oldFont);
         return sz.cx;
     };
-    auto measureLabelTight = [&](HFONT font, const wchar_t* text) -> int {
-        if (!text || !*text) return 0;
-        int w = measureTextWidth(font, text);
-        const size_t len = wcslen(text);
-        // Trim built-in right half-em blank space of full-width Chinese colon L'：'
-        if (len > 0 && text[len - 1] == L'：') {
-            w = std::max(0, w - S(5));
-        }
-        return w;
-    };
+
+    const int arrowW  = std::max(S(17), GetSystemMetricsForDpi(SM_CXVSCROLL, _dpi));
+    const int chkBoxW = std::max(S(24), GetSystemMetricsForDpi(SM_CXMENUCHECK, _dpi) + S(10));
+
     auto fitComboWidth = [&](HWND combo, HFONT font, std::initializer_list<const char*> keys) -> int {
         int maxTxt = 0;
         for (const char* k : keys) {
             maxTxt = std::max(maxTxt, measureTextWidth(font, Tr(k, lang)));
         }
+        // Account for left/right text padding + borders + dropdown arrow button so all items display in full
+        const int boxW = std::max(S(64), maxTxt + arrowW + S(15));
         if (combo) {
-            SendMessageW(combo, CB_SETDROPPEDWIDTH, maxTxt + S(22), 0);
+            SendMessageW(combo, CB_SETDROPPEDWIDTH, boxW + S(4), 0);
         }
-        int curTxt = 0;
-        if (combo) {
-            LRESULT sel = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-            if (sel != CB_ERR) {
-                LRESULT len = SendMessageW(combo, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
-                if (len > 0 && len < 128) {
-                    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
-                    if (SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(buf.data())) != CB_ERR) {
-                        curTxt = measureTextWidth(font, buf.c_str());
-                    }
-                }
-            }
-        }
-        if (curTxt <= 0) curTxt = maxTxt;
-        return std::max(S(42), curTxt + S(20));
+        return boxW;
     };
 
-    const int margin  = S(10);
-    const int padX    = S(12);
-    const int x       = margin + padX;
-    const int gap     = S(2);
-    const int btnPad  = S(24);
-    const int btnGap  = S(8);
-    const int chkBoxW = S(17);
+    const int margin = S(10);
+    const int padX   = S(14);
+    const int x      = margin + padX;
+    const int gap    = S(3);
+    const int btnPad = S(26);
+    const int btnGap = S(8);
 
-    // Pre-measure Card 1 (Taskbar & Transparency) & other rows so card width fits tightly without trailing whitespace
+    // Pre-measure all rows so every label, checkbox, button, and combo box displays completely without clipping
     const auto styleKeys = { "TbStyleNormal", "TbStyleClear", "TbStyleBlur", "TbStyleAcrylic" };
     const auto iconKeys  = { "TbIconAuto", "TbIconLight", "TbIconDark" };
     const auto langKeys  = { "LangSystem", "LangZh", "LangEn" };
 
-    const int wCmbDesk  = fitComboWidth(_cmbTbDesktop,   _fontRegular, styleKeys);
-    const int wCmbMax   = fitComboWidth(_cmbTbMax,       _fontRegular, styleKeys);
-    const int wCmbStart = fitComboWidth(_cmbTbStart,     _fontRegular, styleKeys);
-    const int wCmbIcon  = fitComboWidth(_cmbTbIconStyle, _fontRegular, iconKeys);
-    const int langComboW = fitComboWidth(_cmbLang,       _fontSmall,   langKeys);
+    const int styleCmbW  = fitComboWidth(_cmbTbDesktop,   _fontRegular, styleKeys);
+    fitComboWidth(_cmbTbMax,   _fontRegular, styleKeys);
+    fitComboWidth(_cmbTbStart, _fontRegular, styleKeys);
+    const int iconCmbW   = fitComboWidth(_cmbTbIconStyle, _fontRegular, iconKeys);
+    const int langComboW = fitComboWidth(_cmbLang,        _fontSmall,   langKeys);
 
-    const int wEnable   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptTbEnable",   lang)) + S(2);
-    const int wHideLine = chkBoxW + measureTextWidth(_fontRegular, Tr("OptTbHideLine", lang)) + S(2);
-    const int wIconLbl  = measureLabelTight(_fontRegular, Tr("TbIconStyleLabel", lang));
-    const int wDesk     = measureLabelTight(_fontRegular, Tr("TbDesktopLabel",   lang));
-    const int wMax      = chkBoxW + measureLabelTight(_fontRegular, Tr("TbMaxLabel", lang));
-    const int wStart    = chkBoxW + measureLabelTight(_fontRegular, Tr("OptTbStart", lang));
+    const int wEnable   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptTbEnable",      lang)) + S(4);
+    const int wHideLine = chkBoxW + measureTextWidth(_fontRegular, Tr("OptTbHideLine",    lang)) + S(4);
+    const int wIconLbl  = measureTextWidth(_fontRegular, Tr("TbIconStyleLabel", lang)) + S(2);
+    const int wDesk     = measureTextWidth(_fontRegular, Tr("TbDesktopLabel",   lang)) + S(2);
+    const int wMax      = chkBoxW + measureTextWidth(_fontRegular, Tr("TbMaxLabel",       lang)) + S(2);
+    const int wStart    = chkBoxW + measureTextWidth(_fontRegular, Tr("OptTbStart",       lang)) + S(2);
 
-    const int tbCol1W = std::max(wEnable,   wDesk    + gap + wCmbDesk);
-    const int tbCol2W = std::max(wHideLine, wMax     + gap + wCmbMax);
-    const int tbCol3W = std::max(wIconLbl + gap + wCmbIcon, wStart + gap + wCmbStart);
+    const int tbCol1W = std::max(wEnable,   wDesk    + gap + styleCmbW);
+    const int tbCol2W = std::max(wHideLine, wMax     + gap + styleCmbW);
+    const int tbCol3W = std::max(wIconLbl + gap + iconCmbW, wStart + gap + styleCmbW);
     const int tbMinGap = S(12);
     const int tbNaturalW = tbCol1W + tbCol2W + tbCol3W + tbMinGap * 2;
 
-    const int wImport  = std::max(S(144), measureTextWidth(_fontBold,    Tr("BtnImport",  lang)) + btnPad);
-    const int wPause   = std::max(S(96),  measureTextWidth(_fontRegular, Tr("BtnPause",   lang)) + btnPad);
-    const int wOpenDir = std::max(S(88),  measureTextWidth(_fontRegular, Tr("BtnOpenDir", lang)) + btnPad);
+    const int wImport  = std::max(S(148), measureTextWidth(_fontBold,    Tr("BtnImport",  lang)) + btnPad);
+    const int wPause   = std::max(S(100), measureTextWidth(_fontRegular, Tr("BtnPause",   lang)) + btnPad);
+    const int wOpenDir = std::max(S(92),  measureTextWidth(_fontRegular, Tr("BtnOpenDir", lang)) + btnPad);
     const int wBtnRow0 = wImport + wPause + wOpenDir + btnGap * 2;
 
-    const int wFullRow2   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptFullscreen", lang)) + S(4);
-    const int wMaxBatRow2 = (chkBoxW + measureTextWidth(_fontRegular, Tr("OptMaximized", lang)) + S(4)) + S(12) +
-                            (chkBoxW + measureTextWidth(_fontRegular, Tr("OptBattery",   lang)) + S(4));
+    const int wFullRow2 = chkBoxW + measureTextWidth(_fontRegular, Tr("OptFullscreen", lang)) + S(6);
+    const int wMaxChk   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptMaximized",  lang)) + S(6);
+    const int wBatChk   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptBattery",    lang)) + S(6);
+    const int wMaxBatRow2 = wMaxChk + S(16) + wBatChk;
 
-    const int cw    = std::max({ tbNaturalW, wBtnRow0, wFullRow2, wMaxBatRow2 });
+    const int wCheck   = std::max(S(144), measureTextWidth(_fontRegular, Tr("BtnCheckCodec",   lang)) + btnPad);
+    const int wInstall = std::max(S(152), measureTextWidth(_fontBold,    Tr("BtnInstallCodec", lang)) + btnPad);
+    const int wCodecRow3 = std::max(wCheck + S(10) + wInstall,
+                                    measureTextWidth(_fontSmall, Tr("CodecAllOk", lang)) + S(8));
+
+    const int cw    = std::max({ tbNaturalW, wBtnRow0, wFullRow2, wMaxBatRow2, wCodecRow3 });
     const int cardW = cw + padX * 2;
 
     HDWP hdwp = BeginDeferWindowPos(38);
@@ -257,114 +244,110 @@ void SettingsWindow::LayoutAllControls() {
 
     // Top bar
     int y = S(10);
-    const int langGap    = S(2);
-    const int langLblW   = measureLabelTight(_fontSmall, Tr("LangLabel", lang));
+    const int langGap    = S(4);
+    const int langLblW   = measureTextWidth(_fontSmall, Tr("LangLabel", lang)) + S(4);
     const int langComboX = margin + cardW - langComboW;
     const int langLblX   = langComboX - langGap - langLblW;
     const int statusX    = margin + S(2);
     const int statusW    = std::max(S(120), langLblX - statusX - S(8));
-    place(_lblStatus, statusX,    y + S(4), statusW,    S(18));
-    place(_lblLang,   langLblX,   y + S(4), langLblW,   S(18));
+    place(_lblStatus, statusX,    y + S(3), statusW,    S(20));
+    place(_lblLang,   langLblX,   y + S(3), langLblW,   S(20));
     place(_cmbLang,   langComboX, y,        langComboW, S(120));
 
     // Card 0: Wallpaper & Local Library
-    int c0Top = S(40);
-    y = c0Top + S(11);
-    place(_lblSecWp, x, y, cw, S(20));
-    y += S(23);
-    place(_lblCurWp, x, y, cw, S(18));
-    y += S(21);
+    int c0Top = S(42);
+    y = c0Top + S(12);
+    place(_lblSecWp, x, y, cw, S(22));
+    y += S(24);
+    place(_lblCurWp, x, y, cw, S(20));
+    y += S(22);
     place(_btnImport,  x,                                 y, wImport,  S(28));
     place(_btnPause,   x + wImport + btnGap,              y, wPause,   S(28));
     place(_btnOpenDir, x + wImport + wPause + btnGap * 2, y, wOpenDir, S(28));
-    y += S(33);
-    place(_lblLib, x, y, cw, S(18));
-    y += S(19);
-    place(_listLib, x, y, cw, S(72));
-    int c0Bot = y + S(82);
+    y += S(34);
+    place(_lblLib, x, y, cw, S(20));
+    y += S(20);
+    place(_listLib, x, y, cw, S(74));
+    int c0Bot = y + S(84);
     _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
 
-    // Card 1: Taskbar & Transparency (snug per-selection combo boxes + tight 3-column grid, zero trailing gap)
-    int c1Top = c0Bot + S(9);
-    y = c1Top + S(11);
-    place(_lblSecTaskbar, x, y, cw, S(20));
-    y += S(24);
+    // Card 1: Taskbar & Transparency (aligned 3-column x 2-row grid, full unclipped labels & options)
+    int c1Top = c0Bot + S(10);
+    y = c1Top + S(12);
+    place(_lblSecTaskbar, x, y, cw, S(22));
+    y += S(25);
 
-    const int tbColGap = std::max(tbMinGap, (cw - tbCol1W - tbCol2W - tbCol3W) / 2);
-    const int col1X = x;
-    const int col2X = col1X + tbCol1W + tbColGap;
+    const int tbColGap  = std::max(tbMinGap, (cw - tbCol1W - tbCol2W - tbCol3W) / 2);
+    const int col1X     = x;
+    const int col2X     = col1X + tbCol1W + tbColGap;
     const int rightEdge = x + cw;
-    const int iconCmbX  = rightEdge - wCmbIcon;
+    const int iconCmbX  = rightEdge - iconCmbW;
     const int iconLblX  = iconCmbX - gap - wIconLbl;
-    const int startCmbX = rightEdge - wCmbStart;
+    const int startCmbX = rightEdge - styleCmbW;
     const int startChkX = startCmbX - gap - wStart;
 
     // Row 1: [x] Enable transparency | [x] Hide border line | Taskbar Icons: [Combo]
     place(_chkTbEnable,    col1X,    y + S(2), wEnable,   S(22));
     place(_chkTbHideLine,  col2X,    y + S(2), wHideLine, S(22));
     place(_lblTbIconStyle, iconLblX, y + S(4), wIconLbl,  S(20));
-    place(_cmbTbIconStyle, iconCmbX, y,        wCmbIcon,  S(120));
-    y += S(28);
+    place(_cmbTbIconStyle, iconCmbX, y,        iconCmbW,  S(120));
+    y += S(30);
 
     // Row 2: Desktop: [Combo] | [x] Maximized: [Combo] | [x] Start menu: [Combo]
     place(_lblTbDesktop,  col1X,               y + S(4), wDesk,     S(20));
-    place(_cmbTbDesktop,  col1X + wDesk + gap, y,        wCmbDesk,  S(140));
+    place(_cmbTbDesktop,  col1X + wDesk + gap, y,        styleCmbW, S(140));
     place(_chkTbDynMax,   col2X,               y + S(2), wMax,      S(22));
-    place(_cmbTbMax,      col2X + wMax + gap,  y,        wCmbMax,   S(140));
+    place(_cmbTbMax,      col2X + wMax + gap,  y,        styleCmbW, S(140));
     place(_chkTbDynStart, startChkX,           y + S(2), wStart,    S(22));
-    place(_cmbTbStart,    startCmbX,           y,        wCmbStart, S(140));
+    place(_cmbTbStart,    startCmbX,           y,        styleCmbW, S(140));
 
-    int c1Bot = y + S(29);
+    int c1Bot = y + S(32);
     _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
 
     // Card 2: Audio & Power Guard
-    int c2Top = c1Bot + S(9);
-    y = c2Top + S(11);
-    place(_lblSecAudioPerf, x, y, cw, S(20));
-    y += S(23);
-    const int wMute   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptMute",  lang)) + S(6);
-    const int wVolLbl = measureLabelTight(_fontRegular, Tr("VolLabel", lang)) + S(2);
-    const int wVolVal = S(40);
+    int c2Top = c1Bot + S(10);
+    y = c2Top + S(12);
+    place(_lblSecAudioPerf, x, y, cw, S(22));
+    y += S(24);
+    const int wMute   = chkBoxW + measureTextWidth(_fontRegular, Tr("OptMute",  lang)) + S(8);
+    const int wVolLbl = measureTextWidth(_fontRegular, Tr("VolLabel", lang)) + S(4);
+    const int wVolVal = std::max(S(42), measureTextWidth(_fontRegular, L"100%") + S(6));
     const int volLblX = x + wMute + S(12);
     const int trkX    = volLblX + wVolLbl + S(4);
     const int volValX = x + cw - wVolVal;
-    const int trkW    = std::max(S(110), volValX - trkX - S(4));
+    const int trkW    = std::max(S(110), volValX - trkX - S(6));
     place(_chkMute,   x,       y + S(2), wMute,   S(22));
     place(_lblVol,    volLblX, y + S(4), wVolLbl, S(20));
     place(_trkVol,    trkX,    y,        trkW,    S(26));
     place(_lblVolVal, volValX, y + S(4), wVolVal, S(20));
-    y += S(27);
+    y += S(28);
     place(_chkFull, x, y, cw, S(22));
-    y += S(23);
-    const int wMaxChk = chkBoxW + measureTextWidth(_fontRegular, Tr("OptMaximized", lang)) + S(6);
-    const int wBatChk = chkBoxW + measureTextWidth(_fontRegular, Tr("OptBattery",   lang)) + S(6);
-    place(_chkMax, x,                    y, wMaxChk, S(22));
-    place(_chkBat, x + wMaxChk + S(16),  y, wBatChk, S(22));
-    int c2Bot = y + S(29);
+    y += S(24);
+    place(_chkMax, x,                   y, wMaxChk, S(22));
+    place(_chkBat, x + wMaxChk + S(16), y, wBatChk, S(22));
+    int c2Bot = y + S(30);
     _cardRects[2] = { margin, c2Top, margin + cardW, c2Bot };
 
     // Card 3: Video Codecs
-    int c3Top = c2Bot + S(9);
-    y = c3Top + S(11);
-    place(_lblSecCodec, x, y, cw, S(20));
-    y += S(23);
-    const int wCheck   = std::max(S(140), measureTextWidth(_fontRegular, Tr("BtnCheckCodec",   lang)) + btnPad);
-    const int wInstall = std::max(S(148), measureTextWidth(_fontBold,    Tr("BtnInstallCodec", lang)) + btnPad);
+    int c3Top = c2Bot + S(10);
+    y = c3Top + S(12);
+    place(_lblSecCodec, x, y, cw, S(22));
+    y += S(24);
     place(_btnCheckCodec,   x,                  y, wCheck,   S(28));
     place(_btnInstallCodec, x + wCheck + S(10), y, wInstall, S(28));
-    y += S(31);
+    y += S(32);
     place(_lblCodecStatus, x, y, cw, S(20));
-    int c3Bot = y + S(26);
+    int c3Bot = y + S(28);
     _cardRects[3] = { margin, c3Top, margin + cardW, c3Bot };
 
     // Card 4: General (AutoStart)
-    int c4Top = c3Bot + S(9);
-    y = c4Top + S(11);
-    place(_lblSecGeneral, x, y, cw, S(20));
-    y += S(23);
-    const int wAutoStart = chkBoxW + measureTextWidth(_fontRegular, Tr("OptAutoStart", lang)) + S(6);
+    int c4Top = c3Bot + S(10);
+    y = c4Top + S(12);
+    place(_lblSecGeneral, x, y, cw, S(22));
+    y += S(24);
+    const int wAutoStart = chkBoxW + measureTextWidth(_fontRegular, Tr("OptAutoStart", lang)) + S(8);
     place(_chkAutoStart, x, y, wAutoStart, S(22));
-    int c4Bot = y + S(29);
+    int c4Bot = y + S(30);
     _cardRects[4] = { margin, c4Top, margin + cardW, c4Bot };
 
     if (measureDc) ReleaseDC(_hwnd, measureDc);
@@ -444,7 +427,7 @@ void SettingsWindow::ShowOrActivate() {
     }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(500), S(644) };
+    RECT rc{ 0, 0, S(576), S(658) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, _dpi);
 
     int w = std::min<int>(rc.right - rc.left, workArea.right - workArea.left - 24);
@@ -622,7 +605,6 @@ void SettingsWindow::ApplyLocalization() {
         SendMessageW(_cmbTbMax,       CB_SETCURSEL, std::clamp(s.taskbarMaximizedStyle, 0, 3), 0);
         SendMessageW(_cmbTbStart,     CB_SETCURSEL, std::clamp(s.taskbarStartStyle, 0, 3), 0);
         SendMessageW(_cmbTbIconStyle, CB_SETCURSEL, std::clamp(s.taskbarIconStyle, 0, 2), 0);
-        LayoutAllControls();
         return;
     }
     _appliedLang = lang;
@@ -989,13 +971,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     std::wstring text(static_cast<size_t>(len) + 1, L'\0');
                     if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(text.data())) != CB_ERR) {
                         RECT textRc = dis->rcItem;
-                        textRc.left  += inEdit ? S(3) : S(5);
+                        textRc.left  += S(5);
                         textRc.right -= S(2);
                         SetBkMode(hdc, TRANSPARENT);
                         SetTextColor(hdc, fg);
                         HGDIOBJ oldFont = SelectObject(hdc, dis->CtlID == ID_CMB_LANG ? _fontSmall : _fontRegular);
-                        DrawTextW(hdc, text.c_str(), static_cast<int>(len), &textRc,
-                                  (inEdit ? DT_CENTER : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        DrawTextW(hdc, text.c_str(), static_cast<int>(len), &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                         SelectObject(hdc, oldFont);
                     }
                 }
@@ -1085,7 +1066,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbDesktop, CB_GETCURSEL, 0, 0);
                 _app->Settings().taskbarDesktopStyle = std::clamp(sel, 0, 3);
-                LayoutAllControls();
                 _app->ApplySettingsChanged();
             }
             break;
@@ -1099,7 +1079,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbMax, CB_GETCURSEL, 0, 0);
                 _app->Settings().taskbarMaximizedStyle = std::clamp(sel, 0, 3);
-                LayoutAllControls();
                 _app->ApplySettingsChanged();
             }
             break;
@@ -1113,7 +1092,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbStart, CB_GETCURSEL, 0, 0);
                 _app->Settings().taskbarStartStyle = std::clamp(sel, 0, 3);
-                LayoutAllControls();
                 _app->ApplySettingsChanged();
             }
             break;
@@ -1126,7 +1104,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(_cmbTbIconStyle, CB_GETCURSEL, 0, 0);
                 _app->Settings().taskbarIconStyle = std::clamp(sel, 0, 2);
-                LayoutAllControls();
                 _app->ApplySettingsChanged();
             }
             break;

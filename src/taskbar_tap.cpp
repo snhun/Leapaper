@@ -123,8 +123,6 @@ struct UiThreadFactories {
     ComPtr<WUXS::IShapeStatics> shapeStatics;
     ComPtr<WUX::IFrameworkElementStatics2> feStatics2;
     ComPtr<WUXM::IBrush> transparentBrush;
-    ComPtr<WUXM::IBrush> darkAcrylicBaseBrush;
-    ComPtr<WUXM::IBrush> lightAcrylicBaseBrush;
 
     WUXM::IVisualTreeHelperStatics* GetVth() {
         if (!vth) {
@@ -186,21 +184,6 @@ struct UiThreadFactories {
             }
         }
         return transparentBrush.Get();
-    }
-    WUXM::IBrush* GetAcrylicBaseBrush(bool darkFrost) {
-        ComPtr<WUXM::IBrush>& slot = darkFrost ? darkAcrylicBaseBrush : lightAcrylicBaseBrush;
-        if (!slot) {
-            if (auto* factory = GetSolidBrushFactory()) {
-                const ABI::Windows::UI::Color tintCol = darkFrost
-                    ? ABI::Windows::UI::Color{ 148, 18, 22, 30 }
-                    : ABI::Windows::UI::Color{ 158, 240, 244, 250 };
-                ComPtr<WUXM::ISolidColorBrush> solid;
-                if (SUCCEEDED(factory->CreateInstanceWithColor(tintCol, &solid)) && solid) {
-                    solid.As(&slot);
-                }
-            }
-        }
-        return slot.Get();
     }
 };
 
@@ -419,9 +402,7 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     WUC::ICompositor* compositor,
     bool isAcrylic,
     bool darkFrost,
-    bool& outUsesTintParam,
     UiThreadFactories& factories) {
-    outUsesTintParam = false;
     if (!compositor) return nullptr;
     auto* pv = factories.GetPropVal();
     auto* paramFactory = factories.GetParamFactory();
@@ -434,9 +415,9 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     if (FAILED(srcParam.As(&backdropSource)) || !backdropSource) return nullptr;
 
     // Distinct visual pipelines over ICompositor2::CreateBackdropBrush():
-    // - Blur:    light 4.5px pure optical glass blur (zero tint overlay, crystal-clear color passthrough)
-    // - Acrylic: deep 32.0px diffusion composited in-shader (CLSID_D2D1Composite SOURCE_OVER) with frosted tint
-    const float blurRadius = isAcrylic ? 32.0f : 4.5f;
+    // - Blur:    5.0px pure optical glass blur (zero tint overlay, crystal-clear wallpaper color passthrough)
+    // - Acrylic: 30.0px deep diffusion composited in-shader (CLSID_D2D1Flood + CLSID_D2D1Composite SOURCE_OVER)
+    const float blurRadius = isAcrylic ? 30.0f : 5.0f;
     const UINT32 optMode   = isAcrylic ? D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED : D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED;
     ComPtr<BlurEffectNode> blurNode;
     blurNode.Attach(new BlurEffectNode(CLSID_D2D1GaussianBlur));
@@ -456,34 +437,12 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     ComPtr<WGE::IGraphicsEffectSource> blurSrc;
     blurNode.As(&blurSrc);
 
-    // Primary Acrylic graph: GaussianBlur("backdrop") + CLSID_D2D1Composite("tint" CompositionColorBrush parameter)
-    HStringRef tintParamName(L"tint");
-    ComPtr<WUC::ICompositionEffectSourceParameter> tintParam;
-    ComPtr<WGE::IGraphicsEffectSource> tintParamSrc;
-    if (SUCCEEDED(paramFactory->Create(tintParamName.Get(), &tintParam)) && tintParam &&
-        SUCCEEDED(tintParam.As(&tintParamSrc)) && tintParamSrc) {
-        ComPtr<BlurEffectNode> compNode;
-        compNode.Attach(new BlurEffectNode(CLSID_D2D1Composite));
-        compNode->AddProperty(MakeUInt32Prop(pv, D2D1_COMPOSITE_MODE_SOURCE_OVER));
-        compNode->AddSource(blurSrc);
-        compNode->AddSource(tintParamSrc);
-
-        ComPtr<WGE::IGraphicsEffect> compRoot;
-        compNode.As(&compRoot);
-        ComPtr<WUC::ICompositionEffectFactory> effectFactory;
-        if (SUCCEEDED(compositor->CreateEffectFactory(compRoot.Get(), &effectFactory)) && effectFactory) {
-            outUsesTintParam = true;
-            return effectFactory;
-        }
-    }
-
-    // Fallback Acrylic graph: GaussianBlur("backdrop") + CLSID_D2D1Flood + CLSID_D2D1Composite
     ComPtr<BlurEffectNode> floodNode;
     floodNode.Attach(new BlurEffectNode(CLSID_D2D1Flood));
     if (darkFrost) {
-        floodNode->AddProperty(MakeColor4Prop(pv, 18.0f / 255.0f, 22.0f / 255.0f, 30.0f / 255.0f, 0.58f));
+        floodNode->AddProperty(MakeColor4Prop(pv, 20.0f / 255.0f, 24.0f / 255.0f, 32.0f / 255.0f, 0.60f));
     } else {
-        floodNode->AddProperty(MakeColor4Prop(pv, 240.0f / 255.0f, 244.0f / 255.0f, 250.0f / 255.0f, 0.62f));
+        floodNode->AddProperty(MakeColor4Prop(pv, 242.0f / 255.0f, 245.0f / 255.0f, 252.0f / 255.0f, 0.64f));
     }
     ComPtr<WGE::IGraphicsEffectSource> floodSrc;
     floodNode.As(&floodSrc);
@@ -511,7 +470,6 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
 static ComPtr<WUC::ICompositionBrush> CreateFreshBlurBrush(
     WUC::ICompositor* compositor,
     WUC::ICompositionEffectFactory* factory,
-    WUC::ICompositionColorBrush* optionalTintBrush = nullptr,
     ComPtr<WUC::ICompositionBackdropBrush>* outBackdrop = nullptr) {
     if (!compositor || !factory) return nullptr;
     // CRITICAL (TranslucentTB XamlBlurBrush.cpp): Explorer's XAML taskbar island MUST use
@@ -538,56 +496,11 @@ static ComPtr<WUC::ICompositionBrush> CreateFreshBlurBrush(
         CloseAndResetComPtr(bd);
         return nullptr;
     }
-    if (optionalTintBrush) {
-        ComPtr<WUC::ICompositionBrush> tintCompBrush;
-        if (SUCCEEDED(optionalTintBrush->QueryInterface(IID_PPV_ARGS(&tintCompBrush))) && tintCompBrush) {
-            HStringRef tintName(L"tint");
-            effectBrush->SetSourceParameter(tintName.Get(), tintCompBrush.Get());
-        }
-    }
     if (outBackdrop) *outBackdrop = bd;
 
     ComPtr<WUC::ICompositionBrush> outBrush;
     effectBrush.As(&outBrush);
     return outBrush;
-}
-
-// Native Windows 11 XAML AcrylicBrush activated via IAcrylicBrushFactory::CreateInstance
-// (Gaussian blur + luminosity blend + frosted noise texture + TintColor/TintOpacity over Backdrop)
-static ComPtr<WUXM::IBrush> CreateXamlAcrylicBrush(bool darkFrost) {
-    HStringRef cls(RuntimeClass_Windows_UI_Xaml_Media_AcrylicBrush);
-    ComPtr<WUXM::IAcrylicBrush> acrylic;
-    ComPtr<WUXM::IAcrylicBrushFactory> factory;
-    if (SUCCEEDED(RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&factory))) && factory) {
-        ComPtr<IInspectable> inner;
-        factory->CreateInstance(nullptr, &inner, &acrylic);
-    }
-    if (!acrylic) {
-        ComPtr<IInspectable> insp;
-        if (SUCCEEDED(RoActivateInstance(cls.Get(), &insp)) && insp) {
-            insp.As(&acrylic);
-        }
-    }
-    if (!acrylic) return nullptr;
-
-    const ABI::Windows::UI::Color tintCol = darkFrost
-        ? ABI::Windows::UI::Color{ 255, 20, 24, 32 }
-        : ABI::Windows::UI::Color{ 255, 242, 245, 252 };
-    const ABI::Windows::UI::Color fallbackCol = darkFrost
-        ? ABI::Windows::UI::Color{ 204, 24, 28, 36 }
-        : ABI::Windows::UI::Color{ 212, 242, 245, 252 };
-    acrylic->put_BackgroundSource(WUXM::AcrylicBackgroundSource_Backdrop);
-    acrylic->put_AlwaysUseFallback(FALSE);
-    acrylic->put_TintColor(tintCol);
-    acrylic->put_TintOpacity(darkFrost ? 0.55 : 0.62);
-    ComPtr<WUXM::IXamlCompositionBrushBase> compBrushBase;
-    if (SUCCEEDED(acrylic.As(&compBrushBase)) && compBrushBase) {
-        compBrushBase->put_FallbackColor(fallbackCol);
-    }
-
-    ComPtr<WUXM::IBrush> out;
-    acrylic.As(&out);
-    return out;
 }
 
 static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
@@ -1041,15 +954,11 @@ private:
         ComPtr<WUX::IUIElement> fillUi;
         ComPtr<WUXS::IShape> fillShape;
         ComPtr<WUXM::IBrush> originalFill;
-        ComPtr<WUXM::IBrush> xamlDarkAcrylicBrush;
-        ComPtr<WUXM::IBrush> xamlLightAcrylicBrush;
         bool fillOverridden = false;
         bool spriteAttached = false;
-        bool acrylicUsesTintParam = false;
         ComPtr<WUC::ICompositor> compositor;
         ComPtr<WUC::ISpriteVisual> sprite;
         ComPtr<WUC::IVisual> spriteVisual;
-        ComPtr<WUC::ICompositionColorBrush> tintColorBrush;
         ComPtr<WUC::ICompositionBrush> activeEffectBrush;
         ComPtr<WUC::ICompositionBackdropBrush> activeBackdropBrush;
         ComPtr<WUC::ICompositionEffectFactory> cachedBlurFactory;
@@ -1531,7 +1440,6 @@ private:
             SetElementChildBackdropVisual(entry.fillUi.Get(), nullptr, factories);
             entry.spriteAttached = false;
         }
-        CloseAndResetComPtr(entry.tintColorBrush);
         CloseAndResetComPtr(entry.activeEffectBrush);
         CloseAndResetComPtr(entry.activeBackdropBrush);
         CloseAndResetComPtr(entry.spriteVisual);
@@ -1594,12 +1502,9 @@ private:
     static void ResetFillResources(FillEntry& entry, UiThreadFactories* factories = nullptr) {
         DetachAndReleaseSprite(entry, factories);
         RestoreOriginalShapeFill(entry, factories);
-        entry.xamlDarkAcrylicBrush.Reset();
-        entry.xamlLightAcrylicBrush.Reset();
         entry.cachedBlurFactory.Reset();
         entry.cachedDarkAcrylicFactory.Reset();
         entry.cachedLightAcrylicFactory.Reset();
-        entry.acrylicUsesTintParam = false;
         entry.compositor.Reset();
         entry.lastAppliedStyle = UINT32_MAX;
         entry.lastForceNonce = 0;
@@ -1692,8 +1597,7 @@ private:
         const bool iconChanged  = (entry.lastIconStyle != static_cast<int>(st.iconStyle));
         if (!forced && !themeChanged && !iconChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
             if ((effStyle != leapaper::TAP_STYLE_BLUR && effStyle != leapaper::TAP_STYLE_ACRYLIC) ||
-                (entry.sprite && entry.spriteAttached) ||
-                (effStyle == leapaper::TAP_STYLE_ACRYLIC && entry.fillOverridden)) {
+                (entry.sprite && entry.spriteAttached)) {
                 return true;
             }
         }
@@ -1736,34 +1640,9 @@ private:
             ? true
             : (st.iconStyle == leapaper::TAP_ICON_DARK ? false : isDark);
 
-        if (isAcrylic && entry.fillShape) {
-            DetachAndReleaseSprite(entry, &factories);
-            ComPtr<WUXM::IBrush>& xamlAcrylicSlot = darkFrost ? entry.xamlDarkAcrylicBrush : entry.xamlLightAcrylicBrush;
-            if (!xamlAcrylicSlot) {
-                xamlAcrylicSlot = CreateXamlAcrylicBrush(darkFrost);
-            }
-            if (xamlAcrylicSlot) {
-                HRESULT hrFill = entry.fillShape->put_Fill(xamlAcrylicSlot.Get());
-                HRESULT hrVis  = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
-                HRESULT hrOp   = entry.fillUi->put_Opacity(1.0);
-                if (SUCCEEDED(hrFill) && SUCCEEDED(hrVis) && SUCCEEDED(hrOp)) {
-                    entry.fillOverridden = true;
-                    entry.lastAppliedStyle = effStyle;
-                    entry.lastForceNonce = st.forceNonce;
-                    entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                    entry.lastIconStyle = static_cast<int>(st.iconStyle);
-                    return true;
-                }
-                if (IsDeadObjectHr(hrFill) || IsDeadObjectHr(hrVis) || IsDeadObjectHr(hrOp)) {
-                    ResetFillResources(entry, &factories);
-                    return false;
-                }
-            }
-        }
-
-        // Unified TranslucentTB-aligned CreateBackdropBrush() pipeline:
-        // - TAP_STYLE_BLUR:    4.5px pure optical glass blur over completely transparent Fill (zero tint)
-        // - TAP_STYLE_ACRYLIC: (Fallback if XAML AcrylicBrush unavailable) 32.0px deep diffusion + frosted tint
+        // Unified CreateBackdropBrush() pipeline over transparent Fill:
+        // - TAP_STYLE_BLUR:    5.0px pure optical glass blur (zero tint overlay)
+        // - TAP_STYLE_ACRYLIC: 30.0px deep diffusion + in-shader CLSID_D2D1Flood + CLSID_D2D1Composite frosted tint
         const bool styleOrTintChanged = (entry.lastAppliedStyle != effStyle || themeChanged || iconChanged);
         if (styleOrTintChanged) {
             // Re-attach a fresh SpriteVisual on style/tint transition so DWM never retains stale backdrop shader state
@@ -1782,18 +1661,6 @@ private:
                 }
             }
 
-            if (isAcrylic) {
-                if (!entry.tintColorBrush) {
-                    entry.compositor->CreateColorBrush(&entry.tintColorBrush);
-                }
-                if (entry.tintColorBrush) {
-                    const ABI::Windows::UI::Color tintCol = darkFrost
-                        ? ABI::Windows::UI::Color{ 156, 18, 22, 30 }
-                        : ABI::Windows::UI::Color{ 166, 240, 244, 250 };
-                    entry.tintColorBrush->put_Color(tintCol);
-                }
-            }
-
             ComPtr<WUC::ICompositionBrush> targetBrush;
             ComPtr<WUC::ICompositionBackdropBrush> bdBrush;
             const bool canReuseEffectBrush = (!styleOrTintChanged &&
@@ -1804,28 +1671,24 @@ private:
                 bdBrush = entry.activeBackdropBrush;
             } else {
                 ComPtr<WUC::ICompositionEffectFactory> targetFactory;
-                bool usesTintParam = false;
                 if (isAcrylic) {
                     ComPtr<WUC::ICompositionEffectFactory>& acrylicSlot =
                         darkFrost ? entry.cachedDarkAcrylicFactory : entry.cachedLightAcrylicFactory;
                     if (!acrylicSlot) {
                         acrylicSlot = CreateBackdropEffectFactory(
-                            entry.compositor.Get(), true, darkFrost, entry.acrylicUsesTintParam, factories);
+                            entry.compositor.Get(), true, darkFrost, factories);
                     }
                     targetFactory = acrylicSlot;
-                    usesTintParam = entry.acrylicUsesTintParam;
                 } else {
                     if (!entry.cachedBlurFactory) {
-                        bool dummyTint = false;
                         entry.cachedBlurFactory = CreateBackdropEffectFactory(
-                            entry.compositor.Get(), false, darkFrost, dummyTint, factories);
+                            entry.compositor.Get(), false, darkFrost, factories);
                     }
                     targetFactory = entry.cachedBlurFactory;
                 }
                 targetBrush = CreateFreshBlurBrush(
                     entry.compositor.Get(),
                     targetFactory.Get(),
-                    (isAcrylic && usesTintParam) ? entry.tintColorBrush.Get() : nullptr,
                     &bdBrush);
                 if (!targetBrush) {
                     ResetFillResources(entry, &factories);
@@ -1834,12 +1697,10 @@ private:
             }
 
             if (entry.fillShape) {
-                WUXM::IBrush* baseFillBrush = isAcrylic
-                    ? factories.GetAcrylicBaseBrush(darkFrost)
-                    : factories.GetTransparentBrush();
-                if (!baseFillBrush) baseFillBrush = factories.GetTransparentBrush();
-                if (baseFillBrush && SUCCEEDED(entry.fillShape->put_Fill(baseFillBrush))) {
-                    entry.fillOverridden = true;
+                if (auto* clearBrush = factories.GetTransparentBrush()) {
+                    if (SUCCEEDED(entry.fillShape->put_Fill(clearBrush))) {
+                        entry.fillOverridden = true;
+                    }
                 }
             }
 
