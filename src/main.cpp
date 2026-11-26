@@ -12,7 +12,10 @@
 #include <wtsapi32.h>
 #include <mfapi.h>
 #include <algorithm>
+#include <cwctype>
 #include <memory>
+#include <unordered_set>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -147,7 +150,6 @@ public:
             SetTimer(_trayHwnd, TIMER_PREWARM_PLAYER, 200, nullptr);
         }
 
-        _taskbar.SetExternalWinEventDispatch(true);
         _taskbar.Initialize(_trayHwnd, _hostHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
         SyncTaskbarKeepAliveTimer();
 
@@ -160,7 +162,35 @@ public:
 
     AppSettings& Settings() override { return _settings; }
     HWND TrayHandle() const override { return _trayHwnd; }
-    std::shared_ptr<BOOL> ImportCancelFlag() const override { return _importCancelFlag; }
+    static std::wstring NormalizePathKey(const fs::path& p) {
+        std::wstring s = p.wstring();
+        std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+        return s;
+    }
+    std::shared_ptr<BOOL> BeginNewImportCancelFlag() override {
+        if (_importCancelFlag) {
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
+        }
+        _importCancelFlag = std::make_shared<BOOL>(FALSE);
+        return _importCancelFlag;
+    }
+    bool IsImportDestPending(const fs::path& dest) const override {
+        return _pendingImportDests.count(NormalizePathKey(dest)) != 0;
+    }
+    void ReserveImportDest(const fs::path& dest) override {
+        _pendingImportDests.insert(NormalizePathKey(dest));
+    }
+    void TrackImportThread(HANDLE hThread) override {
+        for (auto it = _importThreads.begin(); it != _importThreads.end(); ) {
+            if (WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
+                CloseHandle(*it);
+                it = _importThreads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (hThread) _importThreads.push_back(hThread);
+    }
     bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked; }
     bool HasActiveWallpaper() const override { return !_settings.activeWallpaper.empty(); }
 
@@ -224,6 +254,15 @@ public:
         if (_importCancelFlag) {
             InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
         }
+        if (!_importThreads.empty()) {
+            const DWORD count = static_cast<DWORD>(std::min<size_t>(_importThreads.size(), MAXIMUM_WAIT_OBJECTS));
+            WaitForMultipleObjects(count, _importThreads.data(), TRUE, 500);
+            for (HANDLE h : _importThreads) {
+                if (h) CloseHandle(h);
+            }
+            _importThreads.clear();
+        }
+        _pendingImportDests.clear();
         UnhookUnifiedWinEvents();
         if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
         if (_trayHwnd) {
@@ -302,9 +341,10 @@ private:
             }
         };
 
-        syncHook(_fgHook,       needAutoPause || needTbMax || needTbStart, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
-        syncHook(_minHook,      needAutoPause || needTbMax,                EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
-        syncHook(_locHook,      needAutoPause || needTbMax,                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
+        syncHook(_fgHook,       needAutoPause || needTbMax || needTbStart,             EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+        syncHook(_minHook,      needAutoPause || needTbMax,                            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
+        // Suppress global LOCATIONCHANGE while auto-paused (resume is handled by FG/MINIMIZE/RESUME_POLL) (OPT-1)
+        syncHook(_locHook,      needTbMax || (needAutoPause && !_autoPaused),          EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
         syncHook(_destroyHook,  needTbMax || needTbStart,                  EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
         syncHook(_showHideHook, needTbMax || needTbStart,                  EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
         syncHook(_cloakHook,    needTbMax || needTbStart,                  EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
@@ -358,7 +398,8 @@ private:
             L"LeapaperDesktopHostClass",
             L"LeapaperHost",
             WS_POPUP,
-            0, 0, GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
             nullptr, nullptr, _hInst, this);
         return _hostHwnd != nullptr;
     }
@@ -414,9 +455,16 @@ private:
     }
 
     void UpdateTrayIconAndTip() {
+        HICON desiredIcon = IsEffectivelyPaused() ? _iconPaused : _iconActive;
+        if (_trayIconAdded && desiredIcon == _lastTrayIcon && _settings.language == _lastTrayLang) {
+            return;
+        }
         wcsncpy_s(_nid.szTip, Tr("AppName", _settings.language), _TRUNCATE);
-        _nid.hIcon = IsEffectivelyPaused() ? _iconPaused : _iconActive;
-        Shell_NotifyIconW(NIM_MODIFY, &_nid);
+        _nid.hIcon = desiredIcon;
+        if (Shell_NotifyIconW(NIM_MODIFY, &_nid)) {
+            _lastTrayIcon = desiredIcon;
+            _lastTrayLang = _settings.language;
+        }
     }
 
     void ApplyPauseState(bool immediateTrim) {
@@ -429,6 +477,7 @@ private:
             }
         }
         _player.SetPaused(paused);
+        const bool needWatchdog = HasActiveWallpaper() || _settings.taskbarEnabled;
         if (paused) {
             if (immediateTrim) {
                 KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
@@ -437,8 +486,8 @@ private:
             } else {
                 SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
             }
-            // Keep low-frequency (30s) Explorer/tray health watchdog while paused (zero wakeups on lock/battery) (BUG-06)
-            if (_sessionLocked || _pausedByBattery) {
+            // Keep low-frequency (30s) Explorer/tray health watchdog while paused (zero wakeups on lock/battery/idle) (BUG-06, OPT-2)
+            if (_sessionLocked || _pausedByBattery || !needWatchdog) {
                 KillTimer(_trayHwnd, TIMER_WATCHDOG);
             } else {
                 SetTimer(_trayHwnd, TIMER_WATCHDOG, 30000, nullptr);
@@ -453,16 +502,21 @@ private:
         } else {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
-            SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
+            if (needWatchdog) {
+                SetTimer(_trayHwnd, TIMER_WATCHDOG, 15000, nullptr);
+            } else {
+                KillTimer(_trayHwnd, TIMER_WATCHDOG);
+            }
         }
         SyncAutoPauseHooks();
         UpdateTrayIconAndTip();
     }
 
-    void ScheduleDebouncedEval() {
-        if (_trayHwnd && !_sessionLocked && !_evalPending) {
+    void ScheduleDebouncedEval(bool trailingReset = false) {
+        if (!_trayHwnd || _sessionLocked) return;
+        if (!_evalPending || trailingReset) {
             _evalPending = true;
-            SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, 150, nullptr);
+            SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, trailingReset ? 200u : 150u, nullptr);
         }
     }
 
@@ -522,23 +576,34 @@ private:
     static void CALLBACK UnifiedWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
         if (!g_instance || g_instance->_sessionLocked) return;
 
-        // Dispatch to TaskbarManager first (handles Peek, Start menu, and dynamic maximized taskbar)
-        g_instance->_taskbar.HandleWinEvent(event, hwnd, idObject, idChild);
+        constexpr DWORD kEventSystemPeekStart = 0x0021;
+        constexpr DWORD kEventSystemPeekEnd   = 0x0022;
+        const bool isSystemGlobalEvt = (event == EVENT_SYSTEM_FOREGROUND ||
+                                        event == kEventSystemPeekStart ||
+                                        event == kEventSystemPeekEnd);
+        if (!isSystemGlobalEvt && (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd)) {
+            return;
+        }
+
+        // Dispatch to TaskbarManager only when taskbar styling is enabled
+        if (g_instance->_settings.taskbarEnabled) {
+            g_instance->_taskbar.HandleWinEvent(event, hwnd, idObject, idChild);
+        }
 
         // Dispatch to AutoPause evaluator only when active and event is window-level
-        if (!g_instance->_autoPauseHooksActive || g_instance->_evalPending) return;
+        if (!g_instance->_autoPauseHooksActive) return;
         if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
 
         if (event == EVENT_SYSTEM_FOREGROUND ||
             event == EVENT_SYSTEM_MINIMIZESTART ||
             event == EVENT_SYSTEM_MINIMIZEEND) {
-            g_instance->ScheduleDebouncedEval();
+            if (!g_instance->_evalPending) g_instance->ScheduleDebouncedEval(false);
         } else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd) {
             HWND fg = GetForegroundWindow();
-            if (fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) {
-                g_instance->ScheduleDebouncedEval();
-            } else if (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE) {
-                g_instance->ScheduleDebouncedEval();
+            if ((fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) ||
+                (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE)) {
+                // Trailing-edge 200ms debounce avoids repeated EnumWindows while dragging windows (OPT-1)
+                g_instance->ScheduleDebouncedEval(true);
             }
         }
     }
@@ -597,6 +662,7 @@ private:
     static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_instance && g_instance->_wmTaskbarCreated && msg == g_instance->_wmTaskbarCreated) {
             g_instance->_trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &g_instance->_nid) != FALSE);
+            g_instance->_lastTrayIcon = nullptr;
             ResetDesktopHostCache();
             if (g_instance->HasActiveWallpaper()) {
                 g_instance->AttachWallpaperWithRetry(true);
@@ -629,6 +695,9 @@ private:
             return 0;
         case WM_IMPORT_COPY_DONE: {
             std::unique_ptr<ImportCopyDonePayload> payload(reinterpret_cast<ImportCopyDonePayload*>(lParam));
+            if (payload) {
+                g_instance->_pendingImportDests.erase(NormalizePathKey(payload->dest));
+            }
             std::error_code ec;
             if (payload && fs::exists(payload->dest, ec) && !ec) {
                 const fs::path curResolved = ResolvePortablePath(g_instance->_settings.activeWallpaper);
@@ -725,7 +794,22 @@ private:
             }
             return 0;
         case WM_POWERBROADCAST:
-            if (wParam == PBT_APMPOWERSTATUSCHANGE) g_instance->EvaluateAutoPause();
+            if (wParam == PBT_APMPOWERSTATUSCHANGE) {
+                g_instance->EvaluateAutoPause();
+            } else if (wParam == PBT_APMSUSPEND) {
+                // Release GPU/RAM cleanly before Modern Standby or sleep (P1-3)
+                g_instance->_player.SetPaused(true);
+                g_instance->_player.TrimGpuMemory();
+                TrimWorkingSet();
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                if (!g_instance->_sessionLocked) {
+                    if (g_instance->HasActiveWallpaper()) {
+                        g_instance->AttachWallpaperWithRetry(true);
+                    }
+                    g_instance->EvaluateAutoPause(false);
+                    g_instance->ApplyPauseState(false);
+                }
+            }
             return 0;
         case WM_WTSSESSION_CHANGE:
             if (wParam == WTS_SESSION_LOCK || wParam == WTS_REMOTE_DISCONNECT) {
@@ -777,6 +861,11 @@ private:
                 g_instance->SetAutoStart(!g_instance->_settings.autoStart);
                 break;
             case IDM_EXIT:
+                // Prevent UAF if user exits from tray while GetOpenFileNameW modal dialog is active (P0-5)
+                if (g_instance->_settingsWnd && g_instance->_settingsWnd->IsInModalDialog()) {
+                    g_instance->_settingsWnd->ShowOrActivate();
+                    break;
+                }
                 PostQuitMessage(0);
                 break;
             }
@@ -808,6 +897,10 @@ private:
     TaskbarManager _taskbar;
     std::unique_ptr<SettingsWindow> _settingsWnd;
     std::shared_ptr<BOOL> _importCancelFlag = std::make_shared<BOOL>(FALSE);
+    std::vector<HANDLE> _importThreads;
+    std::unordered_set<std::wstring> _pendingImportDests;
+    HICON _lastTrayIcon = nullptr;
+    std::wstring _lastTrayLang;
     bool _hostAttached = false;
     bool _suppressSizeBind = false;
     bool _pendingRecreateDComp = false;

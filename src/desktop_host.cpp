@@ -246,12 +246,15 @@ void RestoreSystemSlideshow() {
     if (!g_needRestoreSlideshow && !hadMarker) return;
     g_needRestoreSlideshow = false;
     g_slideshowSuspended = false;
+    bool restored = false;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw))) && dw) {
-        dw->Enable(TRUE);
+        restored = SUCCEEDED(dw->Enable(TRUE));
     }
-    if (hadMarker) {
+    if (hadMarker && restored) {
         fs::remove(markerPath, ec);
+    } else if (!restored) {
+        g_needRestoreSlideshow = true;
     }
 }
 
@@ -307,6 +310,10 @@ static HWND GetDesktopTopLevelWindow() {
     EnumCtx ctx{};
     EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.defView && IsWindow(ctx.defView)) {
+        g_cachedDefView = ctx.defView;
+        if (!g_cachedWorkerW && ctx.workerW && IsWindow(ctx.workerW)) {
+            g_cachedWorkerW = ctx.workerW;
+        }
         if (HWND top = GetAncestor(ctx.defView, GA_ROOT)) return top;
     }
     return GetShellWindow();
@@ -429,14 +436,6 @@ bool IsDesktopOccluded(HWND hostHwnd, HWND settingsHwnd, bool checkFullscreen, b
     CombinedOcclusionCtx ctx{ hostHwnd, settingsHwnd, desktopTop, effCheckFs, checkMaximized, false };
     EnumWindows(EnumCombinedOcclusionProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.occluded;
-}
-
-bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd) {
-    return IsDesktopOccluded(hostHwnd, settingsHwnd, true, false);
-}
-
-bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd) {
-    return IsDesktopOccluded(hostHwnd, settingsHwnd, false, true);
 }
 
 void TrimWorkingSet() {

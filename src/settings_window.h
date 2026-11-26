@@ -16,6 +16,7 @@ public:
     void SyncStatusOnly();
     HWND Handle() const { return _hwnd; }
     bool IsOpen() const { return _hwnd != nullptr && IsWindow(_hwnd); }
+    bool IsInModalDialog() const { return _inModalDialog; }
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -27,6 +28,7 @@ private:
     void LayoutAllControls();
     void CreateControls();
     void ReleaseGdiObjects();
+    void ResetChildHandles();
     void ApplyLocalization();
     void UpdateCodecStatusLabel();
     void UpdateTaskbarControlStates();
@@ -49,6 +51,7 @@ private:
     HPEN _cardBorderPen = nullptr;
     bool _isDark = false;
     bool _syncing = false;
+    bool _inModalDialog = false;
 
     RECT _cardRects[5]{};
     std::wstring _appliedLang;

@@ -76,9 +76,13 @@ fs::path GetWallpapersDir() { return GetDataRoot() / L"wallpapers"; }
 fs::path GetLogsDir() { return GetDataRoot() / L"logs"; }
 
 std::wstring ToPortablePath(const fs::path& fullPath) {
+    static const fs::path kCanonicalRoot = []() {
+        std::error_code rootEc;
+        auto r = fs::weakly_canonical(GetAppRoot(), rootEc);
+        return rootEc ? GetAppRoot() : r;
+    }();
     std::error_code ec;
-    auto root = fs::weakly_canonical(GetAppRoot(), ec);
-    if (ec) return fullPath.wstring();
+    const auto& root = kCanonicalRoot;
     auto target = fs::weakly_canonical(fullPath, ec);
     if (ec) return fullPath.wstring();
     auto rel = fs::relative(target, root, ec);
@@ -146,7 +150,17 @@ AppSettings LoadSettings() {
         }
     }
     std::string line;
+    bool firstLine = true;
     while (std::getline(in, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -206,7 +220,16 @@ void SaveSettings(const AppSettings& s) {
             return;
         }
     }
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    bool moved = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved = true;
+            break;
+        }
+        Sleep(20);
+    }
+    if (!moved) {
+        AppendLog(L"SettingsStore: MoveFileExW failed to commit settings.ini after retries.");
         std::error_code ec;
         fs::remove(tmp, ec);
     }

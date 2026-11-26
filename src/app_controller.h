@@ -18,7 +18,10 @@ public:
     virtual ~IAppController() = default;
     virtual AppSettings& Settings() = 0;
     virtual HWND TrayHandle() const = 0;
-    virtual std::shared_ptr<BOOL> ImportCancelFlag() const = 0;
+    virtual std::shared_ptr<BOOL> BeginNewImportCancelFlag() = 0;
+    virtual bool IsImportDestPending(const std::filesystem::path& dest) const = 0;
+    virtual void ReserveImportDest(const std::filesystem::path& dest) = 0;
+    virtual void TrackImportThread(HANDLE hThread) = 0;
     virtual bool IsEffectivelyPaused() const = 0;
     virtual bool HasActiveWallpaper() const = 0;
     virtual void ApplyWallpaper(const std::filesystem::path& fullPath) = 0;

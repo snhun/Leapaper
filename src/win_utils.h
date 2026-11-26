@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <dwmapi.h>
+#include <cerrno>
 #include <cstdint>
 #include <cwchar>
 
@@ -19,7 +20,7 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
         DWORD pid = 0;
         ULONGLONG expireTick = 0;
         bool valid = false;
-        wchar_t name[96]{};
+        wchar_t name[128]{};
     };
     static constexpr size_t kCacheSize = 64;
     static constexpr ULONGLONG kCacheTtlMs = 5000u;
@@ -30,25 +31,26 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
     for (size_t i = 0; i < kCacheSize; ++i) {
         if (cache[i].pid == pid && now < cache[i].expireTick) {
             if (!cache[i].valid) return false;
-            return wcsncpy_s(outName, outCap, cache[i].name, _TRUNCATE) == 0;
+            const errno_t err = wcsncpy_s(outName, outCap, cache[i].name, _TRUNCATE);
+            return err == 0 || err == STRUNCATE;
         }
     }
 
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     bool ok = false;
-    wchar_t baseBuf[96]{};
+    wchar_t baseBuf[128]{};
     if (proc) {
         wchar_t path[512]{};
         DWORD sz = 512;
         if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
             const wchar_t* base = wcsrchr(path, L'\\');
             const wchar_t* name = base ? (base + 1) : path;
-            ok = (wcsncpy_s(baseBuf, 96, name, _TRUNCATE) == 0);
+            const errno_t err = wcsncpy_s(baseBuf, 128, name, _TRUNCATE);
+            ok = (err == 0 || err == STRUNCATE);
         }
         CloseHandle(proc);
     }
 
-    // Store result (including negative hits for short TTL to avoid repeated OpenProcess on protected processes)
     size_t slot = nextEvict;
     for (size_t i = 0; i < kCacheSize; ++i) {
         if (cache[i].pid == 0 || cache[i].pid == pid || now >= cache[i].expireTick) {
@@ -63,8 +65,9 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
     cache[slot].expireTick = now + kCacheTtlMs;
     cache[slot].valid = ok;
     if (ok) {
-        wcsncpy_s(cache[slot].name, 96, baseBuf, _TRUNCATE);
-        return wcsncpy_s(outName, outCap, baseBuf, _TRUNCATE) == 0;
+        wcsncpy_s(cache[slot].name, 128, baseBuf, _TRUNCATE);
+        const errno_t err = wcsncpy_s(outName, outCap, baseBuf, _TRUNCATE);
+        return err == 0 || err == STRUNCATE;
     }
     cache[slot].name[0] = L'\0';
     return false;

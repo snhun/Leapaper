@@ -11,6 +11,8 @@
 
 struct IAppVisibility;
 
+namespace leapaper { struct TapMonitorEntry; }
+
 namespace leapaper {
 
 enum class TaskbarStyle : int {
@@ -43,7 +45,6 @@ public:
     bool Initialize(HWND ownerHwnd, HWND ignoreWallpaperHwnd, UINT startVisibilityMsg, UINT tapAttachedMsg, const TaskbarConfig& config);
     void Shutdown();
 
-    void SetExternalWinEventDispatch(bool external) { _externalWinEventDispatch = external; }
     bool NeedsDynamicMaxHooks() const { return _initialized && _config.enabled && _config.dynamicMaximized; }
     bool NeedsDynamicStartHooks() const { return _initialized && _config.enabled && _config.dynamicStart; }
     void HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG idChild);
@@ -127,8 +128,10 @@ private:
     bool InitTapIpc();
     void ShutdownTapIpc();
     void EnsureTapReadyEventForPid(DWORD explorerPid);
+    bool SyncExplorerTapState(bool throttled);
     bool EnsureXamlTapAttached(DWORD explorerPid);
-    void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false);
+    void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false,
+                      const std::vector<TapMonitorEntry>* monitorEntries = nullptr);
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
     void InsertTaskbar(HMONITOR mon, HWND hwnd);
@@ -143,9 +146,9 @@ private:
     HMONITOR QueryStartMenuMonitor() const;
 
     void SyncDynamicSubscriptions();
-    void InstallHooks(bool needMaximized, bool needStart);
-    void UninstallHooks();
     bool QueryAppVisibilityLauncherOpen(bool& outVisible) const;
+    bool IsDesktopShellWindow(HWND hwnd) const;
+    bool IsStartMenuHwndStillVisible() const;
     bool IsStartOrShellTransientWindow(HWND hwnd) const;
     bool IsStartMenuWindow(HWND hwnd, bool requireOnScreen = false);
     bool IsStartMenuVisibleNow() const;
@@ -156,7 +159,6 @@ private:
     void ShutdownAppVisibility();
 
     static void CALLBACK StartMenuGuardTimerProc(HWND hwnd, UINT msg, UINT_PTR idEvent, DWORD time);
-    static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD threadId, DWORD eventTime);
 
     static inline TaskbarManager* s_instance = nullptr;
 
@@ -168,7 +170,6 @@ private:
     TaskbarConfig _config{};
 
     bool _initialized = false;
-    bool _externalWinEventDispatch = false;
     bool _sessionLocked = false;
     bool _peekActive = false;
     bool _startMenuOpen = false;
@@ -184,7 +185,7 @@ private:
     uint32_t _tapForceNonce = 0;
     DWORD _tapReadyEvtPid = 0;
     bool _tapIpcExisted = false;
-    ULONGLONG _lastTapRetryTick = 0;
+    ULONGLONG _nextTapRetryTick = 0;
     TaskbarType _taskbarType = TaskbarType::Unknown;
 
     HANDLE _tapMap = nullptr;
@@ -197,17 +198,12 @@ private:
 
     HMONITOR _startMonitor = nullptr;
     HWND _startMenuHwnd = nullptr;
-    DWORD _startMenuPid = 0;
     uint8_t _startStaleTicks = 0;
-    bool _hooksHaveMax = false;
-    bool _hooksHaveStart = false;
     bool _startGuardTimerActive = false;
 
     std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
     std::unordered_set<HWND> _normalTaskbars;
     std::unordered_map<HWND, std::pair<ACCENT_STATE, DWORD>> _lastAccentPolicy;
-
-    std::vector<HWINEVENTHOOK> _hooks;
     IAppVisibility* _appVisibility = nullptr;
     DWORD _appVisibilityCookie = 0;
 };

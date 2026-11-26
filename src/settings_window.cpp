@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <cwchar>
 #include <sstream>
@@ -165,6 +166,16 @@ void SettingsWindow::LayoutAllControls() {
     const int chkBoxW   = S(20);
     const int rightCmbX = x + cw - comboW;
 
+    HDWP hdwp = BeginDeferWindowPos(36);
+    auto place = [&](HWND ctrl, int cx, int cy, int w, int h) {
+        if (!ctrl) return;
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, ctrl, nullptr, cx, cy, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        } else {
+            MoveWindow(ctrl, cx, cy, w, h, FALSE);
+        }
+    };
+
     // Top bar
     int y = S(10);
     const int langComboW = S(96);
@@ -174,56 +185,73 @@ void SettingsWindow::LayoutAllControls() {
     const int langLblX   = langComboX - langGap - langLblW;
     const int statusX    = margin + S(2);
     const int statusW    = std::max(S(120), langLblX - statusX - S(8));
-    MoveWindow(_lblStatus, statusX,    y + S(4), statusW,    S(18),  TRUE);
-    MoveWindow(_lblLang,   langLblX,   y + S(4), langLblW,   S(18),  TRUE);
-    MoveWindow(_cmbLang,   langComboX, y,        langComboW, S(120), TRUE);
+    place(_lblStatus, statusX,    y + S(4), statusW,    S(18));
+    place(_lblLang,   langLblX,   y + S(4), langLblW,   S(18));
+    place(_cmbLang,   langComboX, y,        langComboW, S(120));
 
     // Card 0: Wallpaper & Local Library
     int c0Top = S(42);
     y = c0Top + S(12);
-    MoveWindow(_lblSecWp, x, y, cw, S(20), TRUE);
+    place(_lblSecWp, x, y, cw, S(20));
     y += S(24);
-    MoveWindow(_lblCurWp, x, y, cw, S(18), TRUE);
+    place(_lblCurWp, x, y, cw, S(18));
     y += S(22);
     const int wImport  = std::max(S(156), MeasureTextWidth(_fontBold,    Tr("BtnImport",  lang)) + btnPad);
     const int wPause   = std::max(S(104), MeasureTextWidth(_fontRegular, Tr("BtnPause",   lang)) + btnPad);
     const int wOpenDir = std::max(S(96),  MeasureTextWidth(_fontRegular, Tr("BtnOpenDir", lang)) + btnPad);
-    MoveWindow(_btnImport,  x,                                 y, wImport,  S(28), TRUE);
-    MoveWindow(_btnPause,   x + wImport + btnGap,              y, wPause,   S(28), TRUE);
-    MoveWindow(_btnOpenDir, x + wImport + wPause + btnGap * 2, y, wOpenDir, S(28), TRUE);
+    place(_btnImport,  x,                                 y, wImport,  S(28));
+    place(_btnPause,   x + wImport + btnGap,              y, wPause,   S(28));
+    place(_btnOpenDir, x + wImport + wPause + btnGap * 2, y, wOpenDir, S(28));
     y += S(34);
-    MoveWindow(_lblLib, x, y, cw, S(18), TRUE);
+    place(_lblLib, x, y, cw, S(18));
     y += S(20);
-    MoveWindow(_listLib, x, y, cw, S(74), TRUE);
+    place(_listLib, x, y, cw, S(74));
     int c0Bot = y + S(84);
     _cardRects[0] = { margin, c0Top, margin + cardW, c0Bot };
 
-    // Card 1: Taskbar Transparency
+    // Card 1: Taskbar Transparency (with horizontal collision guard)
     int c1Top = c0Bot + S(10);
     y = c1Top + S(12);
-    MoveWindow(_lblSecTaskbar, x, y, cw, S(20), TRUE);
+    place(_lblSecTaskbar, x, y, cw, S(20));
     y += S(26);
-    const int wEnable   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbEnable",   lang)) + S(6);
-    const int wHideLine = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbHideLine", lang)) + S(6);
-    const int wMax      = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel",    lang)) + S(4);
-    MoveWindow(_chkTbEnable,   x,                   y + S(2), wEnable,   S(22),  TRUE);
-    MoveWindow(_chkTbHideLine, x + wEnable + S(12), y + S(2), wHideLine, S(22),  TRUE);
-    MoveWindow(_chkTbDynMax,   rightCmbX - gap - wMax, y + S(2), wMax,   S(22),  TRUE);
-    MoveWindow(_cmbTbMax,      rightCmbX,           y,        comboW,    S(160), TRUE);
+    int wEnable   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbEnable",   lang)) + S(6);
+    int wHideLine = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbHideLine", lang)) + S(6);
+    int wMax      = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel",    lang)) + S(4);
+    int dynMaxX   = rightCmbX - gap - wMax;
+    const int hideX = x + wEnable + S(12);
+    const int minSafeGap = S(8);
+    if (hideX + wHideLine + minSafeGap > dynMaxX) {
+        int availHide = std::max(S(60), dynMaxX - hideX - minSafeGap);
+        wHideLine = std::min(wHideLine, availHide);
+        if (hideX + wHideLine + minSafeGap > dynMaxX) {
+            wMax = std::max(S(60), rightCmbX - gap - (hideX + wHideLine + minSafeGap));
+            dynMaxX = rightCmbX - gap - wMax;
+        }
+    }
+    place(_chkTbEnable,   x,         y + S(2), wEnable,   S(22));
+    place(_chkTbHideLine, hideX,     y + S(2), wHideLine, S(22));
+    place(_chkTbDynMax,   dynMaxX,   y + S(2), wMax,      S(22));
+    place(_cmbTbMax,      rightCmbX, y,        comboW,    S(160));
     y += S(32);
-    const int wDesk  = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(4);
-    const int wStart = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(4);
-    MoveWindow(_lblTbDesktop,  x,                      y + S(4), wDesk,  S(20),  TRUE);
-    MoveWindow(_cmbTbDesktop,  x + wDesk + gap,        y,        comboW, S(160), TRUE);
-    MoveWindow(_chkTbDynStart, rightCmbX - gap - wStart, y + S(2), wStart, S(22), TRUE);
-    MoveWindow(_cmbTbStart,    rightCmbX,              y,        comboW, S(160), TRUE);
+    const int wDesk   = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(4);
+    const int deskCmbX = x + wDesk + gap;
+    int wStart        = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(4);
+    int dynStartX     = rightCmbX - gap - wStart;
+    if (deskCmbX + comboW + minSafeGap > dynStartX) {
+        wStart = std::max(S(60), rightCmbX - gap - (deskCmbX + comboW + minSafeGap));
+        dynStartX = rightCmbX - gap - wStart;
+    }
+    place(_lblTbDesktop,  x,         y + S(4), wDesk,  S(20));
+    place(_cmbTbDesktop,  deskCmbX,  y,        comboW, S(160));
+    place(_chkTbDynStart, dynStartX, y + S(2), wStart, S(22));
+    place(_cmbTbStart,    rightCmbX, y,        comboW, S(160));
     int c1Bot = y + S(36);
     _cardRects[1] = { margin, c1Top, margin + cardW, c1Bot };
 
     // Card 2: Audio & Power Guard
     int c2Top = c1Bot + S(10);
     y = c2Top + S(12);
-    MoveWindow(_lblSecAudioPerf, x, y, cw, S(20), TRUE);
+    place(_lblSecAudioPerf, x, y, cw, S(20));
     y += S(24);
     const int wMute   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptMute",  lang)) + S(10);
     const int wVolLbl = MeasureTextWidth(_fontRegular, Tr("VolLabel", lang)) + S(6);
@@ -232,48 +260,59 @@ void SettingsWindow::LayoutAllControls() {
     const int trkX    = volLblX + wVolLbl + S(4);
     const int volValX = x + cw - wVolVal;
     const int trkW    = std::max(S(120), volValX - trkX - S(6));
-    MoveWindow(_chkMute,   x,       y + S(2), wMute,   S(22), TRUE);
-    MoveWindow(_lblVol,    volLblX, y + S(4), wVolLbl, S(20), TRUE);
-    MoveWindow(_trkVol,    trkX,    y,        trkW,    S(26), TRUE);
-    MoveWindow(_lblVolVal, volValX, y + S(4), wVolVal, S(20), TRUE);
+    place(_chkMute,   x,       y + S(2), wMute,   S(22));
+    place(_lblVol,    volLblX, y + S(4), wVolLbl, S(20));
+    place(_trkVol,    trkX,    y,        trkW,    S(26));
+    place(_lblVolVal, volValX, y + S(4), wVolVal, S(20));
     y += S(28);
-    MoveWindow(_chkFull, x, y, cw, S(22), TRUE);
+    place(_chkFull, x, y, cw, S(22));
     y += S(24);
-    MoveWindow(_chkMax, x,          y, S(280), S(22), TRUE);
-    MoveWindow(_chkBat, x + S(288), y, S(280), S(22), TRUE);
+    place(_chkMax, x,          y, S(280), S(22));
+    place(_chkBat, x + S(288), y, S(280), S(22));
     int c2Bot = y + S(32);
     _cardRects[2] = { margin, c2Top, margin + cardW, c2Bot };
 
     // Card 3: Video Codecs
     int c3Top = c2Bot + S(10);
     y = c3Top + S(12);
-    MoveWindow(_lblSecCodec, x, y, cw, S(20), TRUE);
+    place(_lblSecCodec, x, y, cw, S(20));
     y += S(24);
     const int wCheck   = std::max(S(148), MeasureTextWidth(_fontRegular, Tr("BtnCheckCodec",   lang)) + btnPad);
     const int wInstall = std::max(S(156), MeasureTextWidth(_fontBold,    Tr("BtnInstallCodec", lang)) + btnPad);
-    MoveWindow(_btnCheckCodec,   x,                  y, wCheck,   S(28), TRUE);
-    MoveWindow(_btnInstallCodec, x + wCheck + S(10), y, wInstall, S(28), TRUE);
+    place(_btnCheckCodec,   x,                  y, wCheck,   S(28));
+    place(_btnInstallCodec, x + wCheck + S(10), y, wInstall, S(28));
     y += S(32);
-    MoveWindow(_lblCodecStatus, x, y, cw, S(20), TRUE);
+    place(_lblCodecStatus, x, y, cw, S(20));
     int c3Bot = y + S(28);
     _cardRects[3] = { margin, c3Top, margin + cardW, c3Bot };
 
     // Card 4: General (AutoStart)
     int c4Top = c3Bot + S(10);
     y = c4Top + S(12);
-    MoveWindow(_lblSecGeneral, x, y, cw, S(20), TRUE);
+    place(_lblSecGeneral, x, y, cw, S(20));
     y += S(24);
-    MoveWindow(_chkAutoStart, x, y, cw, S(22), TRUE);
+    place(_chkAutoStart, x, y, cw, S(22));
     int c4Bot = y + S(32);
     _cardRects[4] = { margin, c4Top, margin + cardW, c4Bot };
 
-    // Fit window size cleanly to cards
+    if (hdwp) EndDeferWindowPos(hdwp);
+
+    // Fit window size cleanly to cards while clamping to active monitor workArea for small/high-DPI screens (P1-5)
     DWORD winStyle = static_cast<DWORD>(GetWindowLongPtrW(_hwnd, GWL_STYLE));
     RECT fitRc{ 0, 0, S(616), c4Bot + S(10) };
     AdjustWindowRectExForDpi(&fitRc, winStyle, FALSE, 0, _dpi);
-    SetWindowPos(_hwnd, nullptr, 0, 0, fitRc.right - fitRc.left, fitRc.bottom - fitRc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int fitW = fitRc.right - fitRc.left;
+    int fitH = fitRc.bottom - fitRc.top;
+    if (HMONITOR mon = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST)) {
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(mon, &mi)) {
+            fitW = std::min<int>(fitW, mi.rcWork.right - mi.rcWork.left - 24);
+            fitH = std::min<int>(fitH, mi.rcWork.bottom - mi.rcWork.top - 24);
+        }
+    }
+    SetWindowPos(_hwnd, nullptr, 0, 0, fitW, fitH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-    InvalidateRect(_hwnd, nullptr, TRUE);
+    RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
 void SettingsWindow::ShowOrActivate() {
@@ -284,7 +323,31 @@ void SettingsWindow::ShowOrActivate() {
         return;
     }
 
+    POINT curPt{};
+    GetCursorPos(&curPt);
+    HMONITOR targetMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTOPRIMARY);
+    RECT workArea{};
+    MONITORINFO mi{ sizeof(mi) };
+    if (targetMon && GetMonitorInfoW(targetMon, &mi)) {
+        workArea = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    }
+
     _dpi = GetDpiForSystem();
+    if (targetMon) {
+        using PFN_GetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static const PFN_GetDpiForMonitor s_getDpiForMonitor = []() -> PFN_GetDpiForMonitor {
+            HMODULE shcore = LoadLibraryExW(L"Shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            return shcore ? reinterpret_cast<PFN_GetDpiForMonitor>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+        }();
+        if (s_getDpiForMonitor) {
+            UINT dpiX = 0, dpiY = 0;
+            if (SUCCEEDED(s_getDpiForMonitor(targetMon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX >= 96) {
+                _dpi = dpiX;
+            }
+        }
+    }
     if (_dpi < 96) _dpi = 96;
     _isDark = IsWindowsDarkTheme();
     ReleaseGdiObjects();
@@ -306,8 +369,6 @@ void SettingsWindow::ShowOrActivate() {
     RECT rc{ 0, 0, S(616), S(664) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, _dpi);
 
-    RECT workArea{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     int w = std::min<int>(rc.right - rc.left, workArea.right - workArea.left - 24);
     int h = std::min<int>(rc.bottom - rc.top, workArea.bottom - workArea.top - 24);
     int sx = workArea.left + ((workArea.right - workArea.left) - w) / 2;
@@ -316,7 +377,10 @@ void SettingsWindow::ShowOrActivate() {
     _hwnd = CreateWindowExW(
         0, kSettingsClass, Tr("SettingsTitle", _app->Settings().language),
         style, sx, sy, w, h, nullptr, nullptr, _hInst, this);
-    if (!_hwnd) return;
+    if (!_hwnd) {
+        ReleaseGdiObjects();
+        return;
+    }
 
     int dark = _isDark ? 1 : 0;
     DwmSetWindowAttribute(_hwnd, 20, &dark, sizeof(dark));
@@ -560,7 +624,7 @@ static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
 
     std::error_code ec;
     fs::path tmp = args->dest;
-    tmp += L".tmp";
+    tmp += L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
     BOOL copied = CopyFileExW(
         args->src.c_str(), tmp.c_str(), nullptr, nullptr,
         args->cancelFlag ? args->cancelFlag.get() : nullptr, 0);
@@ -576,6 +640,12 @@ static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
         }
     }
     fs::remove(tmp, ec);
+    if (args->notifyHwnd && IsWindow(args->notifyHwnd)) {
+        auto* payload = new ImportCopyDonePayload{ args->src, args->dest };
+        if (!PostMessageW(args->notifyHwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    }
     return 0;
 }
 
@@ -590,7 +660,10 @@ void SettingsWindow::OnChooseVideo() {
     ofn.lpstrTitle = Tr("OpenDialogTitle", _app->Settings().language);
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
-    if (!GetOpenFileNameW(&ofn)) return;
+    _inModalDialog = true;
+    const BOOL dialogOk = GetOpenFileNameW(&ofn);
+    _inModalDialog = false;
+    if (!dialogOk || !_hwnd || !IsWindow(_hwnd) || !_app) return;
 
     fs::path src(fileBuf);
     fs::path dest = GetWallpapersDir() / src.filename();
@@ -599,35 +672,80 @@ void SettingsWindow::OnChooseVideo() {
         _app->ApplyWallpaper(dest);
         return;
     }
-    std::error_code ecDst, ecSrcSz, ecDstSz;
-    if (fs::exists(dest, ecDst) && !ecDst) {
-        const auto srcSz = fs::file_size(src, ecSrcSz);
-        const auto dstSz = fs::file_size(dest, ecDstSz);
-        if (!ecSrcSz && !ecDstSz && srcSz == dstSz) {
-            _app->ApplyWallpaper(dest);
-            return;
+    auto filesHaveSameSampledContent = [](const fs::path& a, const fs::path& b, uintmax_t size) -> bool {
+        HANDLE ha = CreateFileW(a.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hb = CreateFileW(b.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (ha == INVALID_HANDLE_VALUE || hb == INVALID_HANDLE_VALUE) {
+            if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+            if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+            return false;
         }
-        // Generate unique filename (stem_2.ext, ...) so existing different wallpaper is never overwritten
+        constexpr DWORD kChunk = 4096;
+        uint8_t bufA[kChunk]{};
+        uint8_t bufB[kChunk]{};
+        uint64_t offsets[3] = {
+            0,
+            (size > kChunk) ? (size / 2) : 0,
+            (size > kChunk) ? (size - kChunk) : 0
+        };
+        const int numChecks = (size <= kChunk) ? 1 : 3;
+        bool same = true;
+        for (int i = 0; i < numChecks && same; ++i) {
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(offsets[i]);
+            DWORD ra = 0, rb = 0;
+            if (!SetFilePointerEx(ha, li, nullptr, FILE_BEGIN) ||
+                !SetFilePointerEx(hb, li, nullptr, FILE_BEGIN) ||
+                !ReadFile(ha, bufA, kChunk, &ra, nullptr) ||
+                !ReadFile(hb, bufB, kChunk, &rb, nullptr) ||
+                ra != rb || (ra > 0 && std::memcmp(bufA, bufB, ra) != 0)) {
+                same = false;
+            }
+        }
+        CloseHandle(ha);
+        CloseHandle(hb);
+        return same;
+    };
+
+    std::error_code ecDst, ecSrcSz, ecDstSz;
+    const bool destExists = fs::exists(dest, ecDst) && !ecDst;
+    const bool destPending = _app->IsImportDestPending(dest);
+    if (destExists || destPending) {
+        if (destExists && !destPending) {
+            const auto srcSz = fs::file_size(src, ecSrcSz);
+            const auto dstSz = fs::file_size(dest, ecDstSz);
+            if (!ecSrcSz && !ecDstSz && srcSz == dstSz && filesHaveSameSampledContent(src, dest, srcSz)) {
+                _app->ApplyWallpaper(dest);
+                return;
+            }
+        }
+        // Generate unique filename (stem_2.ext, ...) checking both disk and in-flight imports (P1-1)
         const std::wstring stem = src.stem().wstring();
         const std::wstring ext  = src.extension().wstring();
+        bool foundUnique = false;
         for (int idx = 2; idx < 1000; ++idx) {
             fs::path candidate = GetWallpapersDir() / (stem + L"_" + std::to_wstring(idx) + ext);
             std::error_code ecCand;
-            if (!fs::exists(candidate, ecCand) && !ecCand) {
+            if (!fs::exists(candidate, ecCand) && !ecCand && !_app->IsImportDestPending(candidate)) {
                 dest = std::move(candidate);
+                foundUnique = true;
                 break;
             }
+        }
+        if (!foundUnique) {
+            dest = GetWallpapersDir() / (stem + L"_" + std::to_wstring(GetTickCount64()) + ext);
         }
     }
 
     // Start playback immediately from source (zero UI freeze), then copy to portable library in background.
-    // Notify the persistent tray window so closing Settings mid-copy still updates the portable path.
+    // Cancel any prior in-flight import before launching the new copy thread.
     _app->ApplyWallpaper(src);
-    auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle(), _app->ImportCancelFlag() };
+    _app->ReserveImportDest(dest);
+    auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle(), _app->BeginNewImportCancelFlag() };
     HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
     if (hThread) {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
-        CloseHandle(hThread);
+        _app->TrackImportThread(hThread);
     } else {
         delete args;
     }
@@ -645,6 +763,19 @@ void SettingsWindow::OnInstallCodecs() {
     InstallMissingCodecs(_lastCodecResult);
 }
 
+void SettingsWindow::ResetChildHandles() {
+    _lblStatus = _lblLang = _cmbLang = nullptr;
+    _lblSecWp = _lblCurWp = _btnImport = _btnPause = _btnOpenDir = nullptr;
+    _lblLib = _listLib = nullptr;
+    _lblSecTaskbar = _chkTbEnable = _lblTbDesktop = _cmbTbDesktop = nullptr;
+    _chkTbDynMax = _cmbTbMax = _chkTbDynStart = _cmbTbStart = nullptr;
+    _chkTbHideLine = nullptr;
+    _lblSecAudioPerf = _chkMute = _lblVol = _trkVol = _lblVolVal = nullptr;
+    _chkFull = _chkMax = _chkBat = nullptr;
+    _lblSecCodec = _btnCheckCodec = _btnInstallCodec = _lblCodecStatus = nullptr;
+    _lblSecGeneral = _chkAutoStart = nullptr;
+}
+
 LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     SettingsWindow* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -659,6 +790,7 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if (self) {
             self->_hwnd = nullptr;
+            self->ResetChildHandles();
             self->ReleaseGdiObjects();
             if (self->_app && self->_app->HasActiveWallpaper() && !self->_app->IsEffectivelyPaused()) {
                 TrimWorkingSetIfAboveMb(48);
@@ -823,7 +955,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code == LBN_SELCHANGE) {
                 int idx = (int)SendMessageW(_listLib, LB_GETCURSEL, 0, 0);
                 if (idx >= 0 && idx < (int)_libraryFiles.size()) {
-                    _app->ApplyWallpaper(_libraryFiles[idx]);
+                    const fs::path curActive = ResolvePortablePath(_app->Settings().activeWallpaper);
+                    std::error_code eqEc;
+                    if (curActive.empty() || !fs::equivalent(curActive, _libraryFiles[idx], eqEc)) {
+                        _app->ApplyWallpaper(_libraryFiles[idx]);
+                    }
                 }
             }
             break;

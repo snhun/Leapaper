@@ -10,11 +10,12 @@ static constexpr CLSID CLSID_LeapaperTaskbarTAP = {
     0x9d8a2f41, 0x6b7e, 0x4c19, { 0x9a, 0x42, 0x5e, 0x1c, 0x8d, 0x3b, 0x7f, 0x10 }
 };
 
-static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v12";
-static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v12";
-static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v12_";
-static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v12";
-static constexpr uint32_t kTapIpcVersion            = 12;
+static constexpr const wchar_t* kTapIpcMapName      = L"Local\\Leapaper_TaskbarTAP_IPC_v14";
+static constexpr const wchar_t* kTapUpdateEvtName   = L"Local\\Leapaper_TaskbarTAP_Update_v14";
+static constexpr const wchar_t* kTapReadyEvtPrefix  = L"Local\\Leapaper_TaskbarTAP_Ready_v14_";
+static constexpr const wchar_t* kTapRestoredEvtName = L"Local\\Leapaper_TaskbarTAP_Restored_v14";
+static constexpr uint32_t kTapIpcVersion            = 14;
+static constexpr uint32_t kMaxTapMonitors           = 16;
 
 enum TapBrushStyle : uint32_t {
     TAP_STYLE_NORMAL  = 0,
@@ -24,18 +25,27 @@ enum TapBrushStyle : uint32_t {
     TAP_STYLE_OPAQUE  = 4
 };
 
+struct TapMonitorEntry {
+    uint64_t monitorId;   // static_cast<uint64_t>(reinterpret_cast<uintptr_t>(HMONITOR))
+    uint32_t style;       // TapBrushStyle
+    uint32_t showBorder;  // 1 = show, 0 = hide
+};
+
 struct TapSharedState {
     uint32_t version;
     uint32_t hostPid;
+    uint64_t hostHwnd;    // Cross-integrity liveness fallback (IsWindow) when OpenProcess returns ACCESS_DENIED
     uint64_t sessionId;
     uint64_t expectedTapHash; // FNV-1a 64-bit hash of the active LeapaperTaskbarTAP.dll bytes
     uint32_t generation;
     uint32_t forceNonce;
     uint32_t enabled;
-    uint32_t style;       // TapBrushStyle
-    uint32_t showBorder;  // 1 = show top border line, 0 = hide
+    uint32_t style;       // Global fallback TapBrushStyle
+    uint32_t showBorder;  // Global fallback: 1 = show top border line, 0 = hide
     uint32_t restoreAll;  // 1 = restore stock brushes immediately
     uint32_t hostExiting; // 1 = host is exiting; restore and close IPC mapping cleanly
+    uint32_t monitorCount;
+    TapMonitorEntry monitors[kMaxTapMonitors];
 };
 
 inline uint64_t ComputeFileFnv64(const wchar_t* filePath) {

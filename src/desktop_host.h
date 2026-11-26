@@ -14,8 +14,6 @@ void RefreshDesktopAfterDetach();
 void ResetDesktopHostCache();
 bool IsOnBatteryPower();
 bool IsDesktopOccluded(HWND hostHwnd, HWND settingsHwnd, bool checkFullscreen, bool checkMaximized);
-bool IsFullscreenAppRunning(HWND hostHwnd, HWND settingsHwnd);
-bool IsMaximizedWindowCoveringDesktop(HWND hostHwnd, HWND settingsHwnd);
 void TrimWorkingSet();
 void TrimWorkingSetIfAboveMb(size_t thresholdMb);
 bool IsWindowsDarkTheme();

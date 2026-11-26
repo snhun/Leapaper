@@ -3,6 +3,7 @@
 #include <dxgi1_3.h>
 #include <mfreadwrite.h>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -135,8 +136,17 @@ static void EnsureCropCacheLoadedLocked() {
         auto eq = line.rfind('=');
         if (eq == std::string::npos) continue;
         std::string key = line.substr(0, eq);
+        auto parseFloat = [](const char* p, const char* end, float& outVal) -> const char* {
+            auto res = std::from_chars(p, end, outVal);
+            return (res.ec == std::errc()) ? res.ptr : nullptr;
+        };
+        const char* cur = line.c_str() + eq + 1;
+        const char* end = line.c_str() + line.size();
         float l = 0.0f, t = 0.0f, r = 1.0f, b = 1.0f;
-        if (sscanf_s(line.c_str() + eq + 1, "%f,%f,%f,%f", &l, &t, &r, &b) == 4 &&
+        if ((cur = parseFloat(cur, end, l)) && cur < end && *cur == ',' &&
+            (cur = parseFloat(cur + 1, end, t)) && cur < end && *cur == ',' &&
+            (cur = parseFloat(cur + 1, end, r)) && cur < end && *cur == ',' &&
+            (cur = parseFloat(cur + 1, end, b)) &&
             l >= 0.0f && t >= 0.0f && r <= 1.0f && b <= 1.0f && (r - l) > 0.2f && (b - t) > 0.2f) {
             g_cropCache[key] = MFVideoNormalizedRect{ l, t, r, b };
         }
@@ -169,10 +179,21 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
     {
         std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return;
+        auto formatFloat = [](char* dst, char* end, float v) -> char* {
+            auto res = std::to_chars(dst, end, v, std::chars_format::fixed, 5);
+            return (res.ec == std::errc()) ? res.ptr : nullptr;
+        };
         char buf[96];
         for (const auto& [k, r] : g_cropCache) {
-            std::snprintf(buf, sizeof(buf), "%.5f,%.5f,%.5f,%.5f", r.left, r.top, r.right, r.bottom);
-            out << k << "=" << buf << "\n";
+            char* cur = buf;
+            char* end = buf + sizeof(buf) - 1;
+            if ((cur = formatFloat(cur, end, r.left)) && cur < end && (*cur++ = ',') &&
+                (cur = formatFloat(cur, end, r.top)) && cur < end && (*cur++ = ',') &&
+                (cur = formatFloat(cur, end, r.right)) && cur < end && (*cur++ = ',') &&
+                (cur = formatFloat(cur, end, r.bottom))) {
+                *cur = '\0';
+                out << k << "=" << buf << "\n";
+            }
         }
         out.flush();
         if (!out.good()) {
@@ -379,8 +400,13 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                     BYTE* data = nullptr;
                     DWORD maxLen = 0, curLen = 0;
                     if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
-                        LONG stride = static_cast<LONG>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(minRowBytes)));
-                        if (stride == 0) stride = static_cast<LONG>(minRowBytes);
+                        UINT32 attrStride = 0;
+                        LONG stride = 0;
+                        if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &attrStride)) && attrStride != 0) {
+                            stride = static_cast<LONG>(attrStride);
+                        } else if (FAILED(MFGetStrideForBitmapInfoHeader(subtype.Data1, w, &stride)) || stride == 0) {
+                            stride = static_cast<LONG>(minRowBytes);
+                        }
                         const size_t absStride = static_cast<size_t>(stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride));
                         if (data && absStride >= minRowBytes &&
                             static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
@@ -662,7 +688,6 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     }
 
     _currentPath = path;
-    _consecutiveErrorRecovers = 0;
     _hasVideo.store(true);
     _paused.store(startPaused);
     _engineEx->SetLoop(TRUE);
@@ -676,16 +701,21 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
 
 void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint32_t generation) {
     if (_shuttingDown.load() || !_cropState || path.empty()) return;
-    if (_cropProbeThread) {
-        CloseHandle(_cropProbeThread);
-        _cropProbeThread = nullptr;
+    // Reap already-finished probe threads while keeping active ones tracked for clean Shutdown (P1-1)
+    for (auto it = _cropProbeThreads.begin(); it != _cropProbeThreads.end(); ) {
+        if (WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
+            CloseHandle(*it);
+            it = _cropProbeThreads.erase(it);
+        } else {
+            ++it;
+        }
     }
     _cropState->activeGen.store(generation);
     auto* args = new CropProbeArgs{ path, _hostHwnd, generation, _cropState };
     HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, args, 0, nullptr);
     if (hThread) {
         SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
-        _cropProbeThread = hThread;
+        _cropProbeThreads.push_back(hThread);
     } else {
         delete args;
     }
@@ -717,6 +747,8 @@ void MediaFoundationPlayer::OnMetadataReady() {
 }
 
 void MediaFoundationPlayer::OnFirstFrameReady() {
+    // Only reset device-lost recovery throttle once a frame actually decodes and renders (P0-6)
+    _consecutiveErrorRecovers = 0;
     BindDirectCompositionSurface(false);
     const uint32_t gen = _loadGeneration.load();
     if (_probedGeneration != gen && !_currentPath.empty()) {
@@ -864,10 +896,13 @@ void MediaFoundationPlayer::Shutdown() {
     _shuttingDown.store(true);
     const uint32_t nextGen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(nextGen);
-    if (_cropProbeThread) {
-        WaitForSingleObject(_cropProbeThread, 1500);
-        CloseHandle(_cropProbeThread);
-        _cropProbeThread = nullptr;
+    if (!_cropProbeThreads.empty()) {
+        const DWORD count = static_cast<DWORD>(std::min<size_t>(_cropProbeThreads.size(), MAXIMUM_WAIT_OBJECTS));
+        WaitForMultipleObjects(count, _cropProbeThreads.data(), TRUE, 1500);
+        for (HANDLE h : _cropProbeThreads) {
+            if (h) CloseHandle(h);
+        }
+        _cropProbeThreads.clear();
     }
     _hasVideo.store(false);
     _paused.store(true);
