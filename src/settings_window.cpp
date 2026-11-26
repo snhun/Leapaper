@@ -80,36 +80,83 @@ int SettingsWindow::MeasureTextWidth(HFONT font, const wchar_t* text) const {
     return sz.cx;
 }
 
-void SettingsWindow::LayoutTaskbarStyleRows() {
+void SettingsWindow::LayoutDynamicControls() {
     if (!_hwnd || !_cmbTbDesktop || !_cmbTbMax || !_cmbTbStart) return;
     const auto& lang = _app->Settings().language;
 
-    const int margin   = S(10);
-    const int cardW    = S(596);
-    const int padX     = S(14);
-    const int x        = margin + padX;
-    const int cw       = cardW - padX * 2; // 568
-    const int comboW   = S(118);
-    const int gap      = S(6);             // Exact identical visual gap for all 3 style labels/checkboxes
-    const int chkBoxW  = S(18);            // Standard Win32 checkbox glyph + check-to-text spacing
-    const int rightCmbX = x + cw - comboW; // Flush right inside card
+    const int margin    = S(10);
+    const int cardW     = S(596);
+    const int padX      = S(14);
+    const int x         = margin + padX;
+    const int cw        = cardW - padX * 2; // 568
+    const int comboW    = S(118);
+    const int gap       = S(6);
+    const int btnPad    = S(28);
+    const int btnGap    = S(8);
+    const int chkBoxW   = S(20);            // Win32 checkbox glyph + check-to-text spacing
+    const int rightCmbX = x + cw - comboW;  // Flush right inside card
 
-    // Row 1 Right: [✓] 最大化时样式： + exact 6px gap + combobox
-    const int wMax = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel", lang)) + S(2);
-    const int maxChkX = rightCmbX - gap - wMax;
-    MoveWindow(_chkTbDynMax, maxChkX, _tbRow1Y + S(2), wMax, S(22), TRUE);
-    MoveWindow(_cmbTbMax, rightCmbX, _tbRow1Y, comboW, S(160), TRUE);
+    // Top bar: status label + language label + language combobox
+    const int langComboW = S(96);
+    const int langGap    = S(4);
+    const int langLblW   = MeasureTextWidth(_fontSmall, Tr("LangLabel", lang)) + S(4);
+    const int langComboX = margin + cardW - langComboW;
+    const int langLblX   = langComboX - langGap - langLblW;
+    const int statusX    = margin + S(2);
+    const int statusW    = std::max(S(120), langLblX - statusX - S(8));
+    MoveWindow(_lblStatus, statusX, _topBarY + S(4), statusW, S(18), TRUE);
+    MoveWindow(_lblLang,   langLblX, _topBarY + S(4), langLblW, S(18), TRUE);
+    MoveWindow(_cmbLang,   langComboX, _topBarY, langComboW, S(120), TRUE);
 
-    // Row 2 Left: 桌面样式： + exact 6px gap + combobox
-    const int wDesk = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(2);
-    MoveWindow(_lblTbDesktop, x, _tbRow2Y + S(4), wDesk, S(20), TRUE);
-    MoveWindow(_cmbTbDesktop, x + wDesk + gap, _tbRow2Y, comboW, S(160), TRUE);
+    // Card 0 buttons: measure each button text with its exact font so EN/ZH never clips
+    const int wImport  = std::max(S(156), MeasureTextWidth(_fontBold,    Tr("BtnImport",  lang)) + btnPad);
+    const int wPause   = std::max(S(104), MeasureTextWidth(_fontRegular, Tr("BtnPause",   lang)) + btnPad);
+    const int wOpenDir = std::max(S(96),  MeasureTextWidth(_fontRegular, Tr("BtnOpenDir", lang)) + btnPad);
+    MoveWindow(_btnImport,  x,                              _wpBtnY, wImport,  S(28), TRUE);
+    MoveWindow(_btnPause,   x + wImport + btnGap,           _wpBtnY, wPause,   S(28), TRUE);
+    MoveWindow(_btnOpenDir, x + wImport + wPause + btnGap * 2, _wpBtnY, wOpenDir, S(28), TRUE);
 
-    // Row 2 Right: [✓] 开始菜单时样式： + exact 6px gap + combobox (stacked directly under Maximized)
-    const int wStart = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(2);
-    const int startChkX = rightCmbX - gap - wStart;
-    MoveWindow(_chkTbDynStart, startChkX, _tbRow2Y + S(2), wStart, S(22), TRUE);
-    MoveWindow(_cmbTbStart, rightCmbX, _tbRow2Y, comboW, S(160), TRUE);
+    // Card 1 Row 1 Left: [✓] Enable transparency + [✓] Hide border line
+    const int wEnable   = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbEnable",   lang)) + S(6);
+    const int wHideLine = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbHideLine", lang)) + S(6);
+    MoveWindow(_chkTbEnable,   x,                   _tbRow1Y + S(2), wEnable,   S(22), TRUE);
+    MoveWindow(_chkTbHideLine, x + wEnable + S(12), _tbRow1Y + S(2), wHideLine, S(22), TRUE);
+
+    // Card 1 Row 1 Right: [✓] Maximized + combobox
+    const int wMax = chkBoxW + MeasureTextWidth(_fontRegular, Tr("TbMaxLabel", lang)) + S(4);
+    MoveWindow(_chkTbDynMax, rightCmbX - gap - wMax, _tbRow1Y + S(2), wMax,   S(22),  TRUE);
+    MoveWindow(_cmbTbMax,    rightCmbX,              _tbRow1Y,        comboW, S(160), TRUE);
+
+    // Card 1 Row 2 Left: Desktop + combobox
+    const int wDesk = MeasureTextWidth(_fontRegular, Tr("TbDesktopLabel", lang)) + S(4);
+    MoveWindow(_lblTbDesktop, x,               _tbRow2Y + S(4), wDesk,  S(20),  TRUE);
+    MoveWindow(_cmbTbDesktop, x + wDesk + gap, _tbRow2Y,        comboW, S(160), TRUE);
+
+    // Card 1 Row 2 Right: [✓] Start menu + combobox
+    const int wStart = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptTbStart", lang)) + S(4);
+    MoveWindow(_chkTbDynStart, rightCmbX - gap - wStart, _tbRow2Y + S(2), wStart, S(22),  TRUE);
+    MoveWindow(_cmbTbStart,    rightCmbX,                _tbRow2Y,        comboW, S(160), TRUE);
+
+    // Card 2 Audio row: [✓] Mute + Volume: + adaptive trackbar + percentage
+    const int wMute    = chkBoxW + MeasureTextWidth(_fontRegular, Tr("OptMute",  lang)) + S(10);
+    const int wVolLbl  = MeasureTextWidth(_fontRegular, Tr("VolLabel", lang)) + S(6);
+    const int wVolVal  = S(44);
+    const int volLblX  = x + wMute + S(12);
+    const int trkX     = volLblX + wVolLbl + S(4);
+    const int volValX  = x + cw - wVolVal;
+    const int trkW     = std::max(S(120), volValX - trkX - S(6));
+    MoveWindow(_chkMute,   x,       _audioRowY + S(2), wMute,   S(22), TRUE);
+    MoveWindow(_lblVol,    volLblX, _audioRowY + S(4), wVolLbl, S(20), TRUE);
+    MoveWindow(_trkVol,    trkX,    _audioRowY,        trkW,    S(26), TRUE);
+    MoveWindow(_lblVolVal, volValX, _audioRowY + S(4), wVolVal, S(20), TRUE);
+
+    // Card 3 Codec buttons: dynamic width for both EN and ZH
+    const int wCheck   = std::max(S(148), MeasureTextWidth(_fontRegular, Tr("BtnCheckCodec",   lang)) + btnPad);
+    const int wInstall = std::max(S(156), MeasureTextWidth(_fontBold,    Tr("BtnInstallCodec", lang)) + btnPad);
+    MoveWindow(_btnCheckCodec,   x,                  _codecBtnY, wCheck,   S(28), TRUE);
+    MoveWindow(_btnInstallCodec, x + wCheck + S(10), _codecBtnY, wInstall, S(28), TRUE);
+
+    InvalidateRect(_hwnd, nullptr, TRUE);
 }
 
 void SettingsWindow::ShowOrActivate() {
@@ -186,6 +233,7 @@ void SettingsWindow::CreateControls() {
 
     // Compact top status & language bar
     int y = S(10);
+    _topBarY = y;
     const int langComboW = S(92);
     const int langGap    = S(4);
     const int langLblW   = S(42);
@@ -213,6 +261,7 @@ void SettingsWindow::CreateControls() {
     setFont(_lblCurWp, _fontSmall);
 
     y += S(22);
+    _wpBtnY = y;
     _btnImport  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, x, y, S(182), S(28), _hwnd, (HMENU)ID_BTN_IMPORT, _hInst, nullptr);
     _btnPause   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x + S(190), y, S(108), S(28), _hwnd, (HMENU)ID_BTN_PAUSE, _hInst, nullptr);
     _btnOpenDir = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x + S(306), y, S(100), S(28), _hwnd, (HMENU)ID_BTN_OPENDIR, _hInst, nullptr);
@@ -278,6 +327,7 @@ void SettingsWindow::CreateControls() {
     setFont(_lblSecAudioPerf, _fontBold);
 
     y += S(24);
+    _audioRowY = y;
     _chkMute   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y + S(2), S(148), S(22), _hwnd, (HMENU)ID_CHK_MUTE, _hInst, nullptr);
     _lblVol    = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE, x + S(156), y + S(4), S(56), S(20), _hwnd, nullptr, _hInst, nullptr);
     _trkVol    = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, x + S(216), y, S(300), S(26), _hwnd, (HMENU)ID_TRK_VOL, _hInst, nullptr);
@@ -306,6 +356,7 @@ void SettingsWindow::CreateControls() {
     setFont(_lblSecCodec, _fontBold);
 
     y += S(24);
+    _codecBtnY = y;
     _btnCheckCodec   = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x, y, S(168), S(28), _hwnd, (HMENU)ID_BTN_CHECK_CODEC, _hInst, nullptr);
     _btnInstallCodec = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, x + S(178), y, S(174), S(28), _hwnd, (HMENU)ID_BTN_INSTALL_CODEC, _hInst, nullptr);
     EnableWindow(_btnInstallCodec, FALSE);
@@ -423,7 +474,7 @@ void SettingsWindow::ApplyLocalization() {
     PopulateStyleCombo(_cmbTbDesktop, lang, s.taskbarDesktopStyle);
     PopulateStyleCombo(_cmbTbMax, lang, s.taskbarMaximizedStyle);
     PopulateStyleCombo(_cmbTbStart, lang, s.taskbarStartStyle);
-    LayoutTaskbarStyleRows();
+    LayoutDynamicControls();
 
     SetWindowTextW(_lblSecAudioPerf, Tr("SecAudioPerf", lang));
     SetWindowTextW(_chkMute, Tr("OptMute", lang));

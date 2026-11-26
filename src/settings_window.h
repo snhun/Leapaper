@@ -22,7 +22,7 @@ private:
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     int S(int px) const { return MulDiv(px, _dpi, 96); }
     int MeasureTextWidth(HFONT font, const wchar_t* text) const;
-    void LayoutTaskbarStyleRows();
+    void LayoutDynamicControls();
     void CreateControls();
     void ReleaseGdiObjects();
     void ApplyLocalization();
@@ -48,8 +48,12 @@ private:
     bool _syncing = false;
 
     RECT _cardRects[5]{};
+    int _topBarY = 0;
+    int _wpBtnY = 0;
     int _tbRow1Y = 0;
     int _tbRow2Y = 0;
+    int _audioRowY = 0;
+    int _codecBtnY = 0;
 
     std::vector<std::filesystem::path> _libraryFiles;
     CodecCheckResult _lastCodecResult;
