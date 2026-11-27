@@ -43,9 +43,7 @@ enum TrayMenuId : UINT {
     IDM_TB_ACRYLIC,
     IDM_TB_BLUR,
     IDM_AUTOSTART,
-    IDM_EXIT,
-    IDM_OPEN_FOLDER,
-    IDM_CURRENT_WALLPAPER   // informational (disabled) row
+    IDM_EXIT
 };
 
 static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
@@ -736,35 +734,10 @@ private:
         }
     }
 
-    // Tray menu caption for the active wallpaper: file name only, ellipsized so a long name cannot
-    // stretch the menu off screen. Menu labels have no ellipsis style of their own.
-    std::wstring CurrentWallpaperMenuLabel() const {
-        if (_settings.activeWallpaper.empty()) {
-            return Tr("StatusIdle", _settings.language);
-        }
-        std::wstring name = fs::path(_settings.activeWallpaper).filename().wstring();
-        if (name.empty()) name = _settings.activeWallpaper;
-        constexpr size_t kMaxChars = 44;
-        if (name.size() > kMaxChars) {
-            name.resize(kMaxChars - 1);
-            name += L'…';
-        }
-        // "&" would be parsed as a mnemonic prefix by the menu; double it.
-        std::wstring escaped;
-        escaped.reserve(name.size() + 4);
-        for (wchar_t ch : name) {
-            if (ch == L'&') escaped += L"&&";
-            else escaped += ch;
-        }
-        return escaped;
-    }
-
     void ShowTrayContextMenu() {
         const auto& lang = _settings.language;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_CURRENT_WALLPAPER, CurrentWallpaperMenuLabel().c_str());
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, Tr("TrayOpenSettings", lang));
         SetMenuDefaultItem(menu, IDM_OPEN_SETTINGS, FALSE);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -786,7 +759,6 @@ private:
         }
 
         AppendMenuW(menu, MF_STRING | (_settings.autoStart ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, Tr("OptAutoStart", lang));
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_FOLDER, Tr("TrayOpenFolder", lang));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr("TrayExit", lang));
 
@@ -1097,10 +1069,6 @@ private:
             case IDM_TB_ACRYLIC: g_instance->SetQuickTaskbarMode(true, 3); break;
             case IDM_AUTOSTART:
                 g_instance->SetAutoStart(!g_instance->_settings.autoStart);
-                break;
-            case IDM_OPEN_FOLDER:
-                ShellExecuteW(g_instance->_trayHwnd, L"open", GetWallpapersDir().c_str(),
-                              nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             case IDM_EXIT:
                 g_instance->Shutdown();

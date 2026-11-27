@@ -36,7 +36,6 @@ constexpr StrEntry kStrings[] = {
     {"TrayUnmute", L"取消静音", L"Unmute"},                                           // [shared]
     {"TrayTaskbarMenu", L"任务栏样式", L"Taskbar Style"},                              // [shared]
     {"TrayTbOff", L"关闭样式", L"Turn Off"},                                          // [shared]
-    {"TrayOpenFolder", L"打开壁纸目录", L"Open Wallpaper Folder"},                     // [shared]
     {"TrayExit", L"退出跃然壁纸", L"Exit Leapaper"},                                  // [shared]
 
     // ---- status line ----
