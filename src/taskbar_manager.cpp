@@ -193,16 +193,27 @@ struct TaskbarManager::TapAttachContext {
     }
 };
 
+void TaskbarManager::ReapAttachThreads() {
+    for (auto it = _tapAttachThreads.begin(); it != _tapAttachThreads.end(); ) {
+        if (!*it || WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
+            if (*it) CloseHandle(*it);
+            it = _tapAttachThreads.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void TaskbarManager::ShutdownTapIpc() {
     if (_tapCtx) {
         _tapCtx->shuttingDown.store(true);
     }
     if (_tapStopEvt) SetEvent(_tapStopEvt);
-    if (_tapAttachThread) {
-        // The worker owns duplicated handles and never dereferences this manager.
-        CloseHandle(_tapAttachThread);
-        _tapAttachThread = nullptr;
+    // Workers own duplicated handles and never dereference this manager.
+    for (HANDLE h : _tapAttachThreads) {
+        if (h) CloseHandle(h);
     }
+    _tapAttachThreads.clear();
     if (_tapView) { UnmapViewOfFile(_tapView); _tapView = nullptr; }
     if (_tapMap) { CloseHandle(_tapMap); _tapMap = nullptr; }
     if (_tapUpdateEvt) { CloseHandle(_tapUpdateEvt); _tapUpdateEvt = nullptr; }
@@ -260,7 +271,9 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             return 0;
         }
 
+        ec.clear();
         const auto srcSize = fs::file_size(srcDll, ec);
+        const bool hasSrcSize = !ec;
         fs::path stageDll = srcDll;
 
         wchar_t tempDir[MAX_PATH]{};
@@ -286,7 +299,8 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             }
 
             ec.clear();
-            if (fs::exists(candidate, ec) && fs::file_size(candidate, ec) == srcSize && !ec &&
+            if (hasSrcSize && fs::exists(candidate, ec) && !ec &&
+                fs::file_size(candidate, ec) == srcSize && !ec &&
                 ComputeFileFnv64(candidate.c_str()) == arg->dllHash) {
                 stageDll = candidate;
             } else {
@@ -381,13 +395,10 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
     return 0;
 }
 
-bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
+bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, bool publishState) {
     if (!explorerPid || !_tapCtx || _sessionLocked) return false;
-    if (_tapAttachThread) {
-        if (WaitForSingleObject(_tapAttachThread, 0) != WAIT_OBJECT_0) return false;
-        CloseHandle(_tapAttachThread);
-        _tapAttachThread = nullptr;
-    }
+    ReapAttachThreads();
+    if (_tapCtx->IsAttachInProgress()) return false;
     if (!InitTapIpc()) {
         _tapCtx->consecutiveFailures.fetch_add(1);
         return false;
@@ -403,8 +414,10 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     const bool alreadyReady = WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0;
 
     // Publish actual monitor styles before the Explorer UI starts the TAP, including on a retry.
-    if (!_taskbars.empty()) RefreshAllAttributes();
-    else if (_tapGeneration == 0) PushTapState({ _config.desktopStyle, !_config.hideTaskbarLine }, false);
+    if (publishState || _tapGeneration == 0) {
+        if (!_taskbars.empty()) RefreshAllAttributes();
+        else if (_tapGeneration == 0) PushTapState({ _config.desktopStyle, !_config.hideTaskbarLine }, false);
+    }
 
     if (alreadyReady) {
         _tapCtx->tapExplorerPid.store(explorerPid);
@@ -418,7 +431,11 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
         return false;
     }
 
-    ResetEvent(_tapStopEvt);
+    if (!_tapStopEvt) {
+        _tapStopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(_tapStopEvt);
+    }
     _tapCtx->targetExplorerPid.store(explorerPid);
 
     auto arg = std::make_unique<TapAttachWorkerArg>();
@@ -440,8 +457,10 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
         return false;
     }
     TapAttachWorkerArg* rawArg = arg.release();
-    _tapAttachThread = CreateThread(nullptr, 0, TapAttachThreadProc, rawArg, 0, nullptr);
-    if (!_tapAttachThread) {
+    HANDLE hThread = CreateThread(nullptr, 0, TapAttachThreadProc, rawArg, 0, nullptr);
+    if (hThread) {
+        _tapAttachThreads.push_back(hThread);
+    } else {
         delete rawArg;
         _tapCtx->consecutiveFailures.fetch_add(1);
         uint64_t expected = newToken;
@@ -502,7 +521,8 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     }
 
     // Odd/even Seqlock with full MemoryBarrier() for ARM64 weak memory model (P0-3)
-    const uint32_t nextEven = (_tapGeneration + 2u) & ~1u;
+    uint32_t nextEven = (_tapGeneration + 2u) & ~1u;
+    if (nextEven == 0) nextEven = 2u;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->generation), static_cast<LONG>(nextEven - 1u));
     MemoryBarrier();
     st->version         = kTapIpcVersion;
@@ -544,7 +564,6 @@ bool TaskbarManager::Initialize(HWND ownerHwnd, UINT startVisibilityMsg, UINT ta
 
     _ownerHwnd = ownerHwnd;
     _startVisibilityMsg = startVisibilityMsg;
-    _tapAttachedMsg = tapAttachedMsg;
     _config = config;
     _tapCtx = std::make_shared<TapAttachContext>();
     _tapCtx->ownerHwnd = ownerHwnd;
@@ -626,12 +645,13 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
         }
     }
 
-    if (SyncExplorerTapState(false)) {
-        return;
-    }
     // Applying a user setting must reassert the XAML properties: Explorer can
     // rebuild the visual tree during a theme transition without changing HWNDs.
+    // Publish first when Explorer is unchanged, or let SyncExplorerTapState reset on PID swap.
     RefreshAllAttributes(true);
+    if (SyncExplorerTapState(false, false)) {
+        return;
+    }
     ScheduleTransitionReassert();
 }
 
@@ -648,9 +668,14 @@ void TaskbarManager::OnTaskbarCreated() {
         _tapCtx->consecutiveFailures.store(0, std::memory_order_release);
     }
     _nextTapRetryTick = 0;
-    // Do not wait on Explorer's previous UI thread from our UI thread. The worker
-    // owns the old event handles and will see the abort before publishing success.
-    if (_tapStopEvt) SetEvent(_tapStopEvt);
+    // Signal and replace _tapStopEvt so retiring workers keep a permanently-signaled stop handle
+    // while a freshly spawned attach worker for the new Explorer gets an unsignaled event.
+    if (_tapStopEvt) {
+        SetEvent(_tapStopEvt);
+        CloseHandle(_tapStopEvt);
+        _tapStopEvt = _tapMap ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    }
+    ReapAttachThreads();
     if (_tapReadyEvt) {
         CloseHandle(_tapReadyEvt);
         _tapReadyEvt = nullptr;
@@ -662,10 +687,7 @@ void TaskbarManager::OnTaskbarCreated() {
 
 void TaskbarManager::OnTapAttached() {
     if (!_initialized) return;
-    if (_tapAttachThread && WaitForSingleObject(_tapAttachThread, 0) == WAIT_OBJECT_0) {
-        CloseHandle(_tapAttachThread);
-        _tapAttachThread = nullptr;
-    }
+    ReapAttachThreads();
     if (_config.enabled && !_sessionLocked) RefreshAllAttributes(true);
     else if (!_config.enabled) ReturnToStock(false);
 }
@@ -687,9 +709,7 @@ void TaskbarManager::OnSettingChange(UINT uiAction, LPARAM lParam) {
             const bool nextDark = IsTaskbarDarkTheme();
             if (nextDark != _isTaskbarDark) {
                 _isTaskbarDark = nextDark;
-                if (_config.enabled) {
-                    RefreshAllAttributes(true);
-                }
+                RefreshAllAttributes(true);
             }
         }
     }
@@ -795,15 +815,14 @@ bool TaskbarManager::IsStartOrShellTransientWindow(HWND hwnd) const {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return false;
-    return IsProcessImageName(pid, L"StartMenuExperienceHost.exe") ||
-           IsProcessImageName(pid, L"SearchHost.exe") ||
-           IsProcessImageName(pid, L"ShellExperienceHost.exe") ||
-           IsProcessImageName(pid, L"ShellHost.exe") ||
-           IsProcessImageName(pid, L"TextInputHost.exe");
+    wchar_t name[128]{};
+    return QueryProcessImageBaseName(pid, name, 128) && IsShellHostProcessName(name);
 }
 
-void TaskbarManager::PruneInvalidMaximizedWindows() {
+bool TaskbarManager::PruneInvalidMaximizedWindows() {
+    bool anyBecameEmpty = false;
     for (auto& [mon, info] : _taskbars) {
+        const bool wasNonEmpty = !info.maximizedWindows.empty();
         for (auto it = info.maximizedWindows.begin(); it != info.maximizedWindows.end(); ) {
             HWND w = *it;
             if (!IsWindow(w) || IsIconic(w) != FALSE || IsZoomed(w) == FALSE || !IsTrackedUserWindow(w)) {
@@ -812,7 +831,11 @@ void TaskbarManager::PruneInvalidMaximizedWindows() {
                 ++it;
             }
         }
+        if (wasNonEmpty && info.maximizedWindows.empty()) {
+            anyBecameEmpty = true;
+        }
     }
+    return anyBecameEmpty;
 }
 
 void TaskbarManager::SetStartMenuOpenState(bool open, HMONITOR mon, HWND startHwnd, bool refresh) {
@@ -898,7 +921,7 @@ void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
     SetStartMenuOpenState(visible, visible ? QueryStartMenuMonitor() : nullptr, startHwnd, true);
 }
 
-bool TaskbarManager::SyncExplorerTapState(bool throttled) {
+bool TaskbarManager::SyncExplorerTapState(bool throttled, bool publishBeforeAttach) {
     if (!_tapCtx) return false;
     HWND liveMainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD livePid = 0;
@@ -926,7 +949,7 @@ bool TaskbarManager::SyncExplorerTapState(bool throttled) {
             static constexpr ULONGLONG kBackoffMs[5] = { 2000u, 5000u, 15000u, 60000u, 60000u };
             _nextTapRetryTick = now + kBackoffMs[std::min<uint32_t>(fails, 4u)];
         }
-        EnsureXamlTapAttached(livePid);
+        EnsureXamlTapAttached(livePid, publishBeforeAttach);
     }
     return false;
 }
@@ -1116,9 +1139,7 @@ void TaskbarManager::ResetState(bool attach) {
     HWND mainBar = nullptr;
     while ((mainBar = FindWindowExW(nullptr, mainBar, L"Shell_TrayWnd", nullptr)) != nullptr) {
         if (IsExplorerWindow(mainBar)) {
-            if (_config.enabled) {
-                GetWindowThreadProcessId(mainBar, &xamlExplorerPid);
-            }
+            GetWindowThreadProcessId(mainBar, &xamlExplorerPid);
             InsertTaskbar(GetTaskbarMonitor(mainBar), mainBar);
             break;
         }
@@ -1144,12 +1165,10 @@ void TaskbarManager::ResetState(bool attach) {
 
     _resetting = false;
 
-    if (_config.enabled) {
-        InitTapIpc();
-        RefreshAllAttributes(true);
-        if (attach && xamlExplorerPid != 0) {
-            EnsureXamlTapAttached(xamlExplorerPid);
-        }
+    InitTapIpc();
+    RefreshAllAttributes(true);
+    if (attach && xamlExplorerPid != 0) {
+        EnsureXamlTapAttached(xamlExplorerPid, false);
     }
 }
 
@@ -1160,14 +1179,30 @@ bool TaskbarManager::IsTrackedMaximized(HWND hwnd) const {
     return false;
 }
 
+namespace {
+struct MaxScanContext {
+    TaskbarManager* self = nullptr;
+    bool passedDesktop = false;
+};
+} // namespace
+
 BOOL CALLBACK TaskbarManager::EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam) {
-    auto* self = reinterpret_cast<TaskbarManager*>(lParam);
-    if (self->IsDesktopShellWindow(hwnd) && FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
-        self->_showingDesktop = true;
-        return FALSE; // Windows behind Desktop (e.g., during Win+D Show Desktop) are occluded by Desktop
+    auto* ctx = reinterpret_cast<MaxScanContext*>(lParam);
+    auto* self = ctx->self;
+    if (!ctx->passedDesktop) {
+        if (self->IsDesktopShellWindow(hwnd) && FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+            ctx->passedDesktop = true;
+            return TRUE; // Keep scanning briefly to check whether visible maximized windows lie behind Desktop (Win+D)
+        }
+        if (IsZoomed(hwnd) != FALSE && IsIconic(hwnd) == FALSE) {
+            self->InsertWindow(hwnd, false);
+        }
+        return TRUE;
     }
-    if (IsZoomed(hwnd) != FALSE && IsIconic(hwnd) == FALSE) {
-        self->InsertWindow(hwnd, false);
+    // Behind Desktop in Z-order: only set _showingDesktop if a real visible maximized user window is occluded by it.
+    if (IsZoomed(hwnd) != FALSE && IsIconic(hwnd) == FALSE && self->IsTrackedUserWindow(hwnd)) {
+        self->_showingDesktop = true;
+        return FALSE;
     }
     return TRUE;
 }
@@ -1177,7 +1212,8 @@ void TaskbarManager::ScanMaximizedWindows() {
         info.maximizedWindows.clear();
     }
     _showingDesktop = false;
-    EnumWindows(EnumMaximizedWindowsProc, reinterpret_cast<LPARAM>(this));
+    MaxScanContext ctx{ this, false };
+    EnumWindows(EnumMaximizedWindowsProc, reinterpret_cast<LPARAM>(&ctx));
 }
 
 bool TaskbarManager::IsTrackedUserWindow(HWND hwnd) const {
@@ -1206,8 +1242,8 @@ bool TaskbarManager::IsTrackedUserWindow(HWND hwnd) const {
     return !IsWindowCloakedAttr(hwnd);
 }
 
-void TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
-    if (!hwnd || _taskbars.empty()) return;
+bool TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
+    if (!hwnd || _taskbars.empty()) return false;
 
     const bool maximized = (IsZoomed(hwnd) != FALSE) && (IsIconic(hwnd) == FALSE) && IsTrackedUserWindow(hwnd);
     const HMONITOR mon = maximized ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
@@ -1223,18 +1259,19 @@ void TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
         }
 
         // Only push taskbar update when empty <-> non-empty state actually transitions
-        if (changed && refresh && _config.enabled && (wasEmpty != info.maximizedWindows.empty())) {
+        if (changed && (wasEmpty != info.maximizedWindows.empty())) {
             anyTransition = true;
         }
     }
     // Coalesce cross-monitor drag transitions into a single IPC write + event wakeup
-    if (anyTransition) {
+    if (anyTransition && refresh && _config.enabled) {
         RefreshAllAttributes(false);
     }
+    return anyTransition;
 }
 
-void TaskbarManager::RemoveWindowFromAll(HWND hwnd, bool refresh) {
-    if (!hwnd) return;
+bool TaskbarManager::RemoveWindowFromAll(HWND hwnd, bool refresh) {
+    if (!hwnd) return false;
     bool anyBecameEmpty = false;
     for (auto& [tbMon, info] : _taskbars) {
         if (info.maximizedWindows.erase(hwnd) > 0 && info.maximizedWindows.empty()) {
@@ -1244,6 +1281,7 @@ void TaskbarManager::RemoveWindowFromAll(HWND hwnd, bool refresh) {
     if (anyBecameEmpty && refresh && _config.enabled) {
         RefreshAllAttributes(false);
     }
+    return anyBecameEmpty;
 }
 
 TaskbarManager::Appearance TaskbarManager::ResolveAppearance(HMONITOR mon, const MonitorInfo& info) const {
@@ -1343,10 +1381,13 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
                 ScanMaximizedWindows();
                 RefreshAllAttributes();
             } else {
-                PruneInvalidMaximizedWindows();
-                if (rootHwnd) InsertWindow(rootHwnd, false);
-                // Total count can stay the same when an app moves between monitors.
-                RefreshAllAttributes();
+                bool changed = PruneInvalidMaximizedWindows();
+                if (rootHwnd && InsertWindow(rootHwnd, false)) {
+                    changed = true;
+                }
+                if (changed) {
+                    RefreshAllAttributes();
+                }
             }
         }
         return;
@@ -1394,8 +1435,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     case EVENT_OBJECT_DESTROY:
     case EVENT_OBJECT_CLOAKED:
     case EVENT_SYSTEM_MINIMIZESTART:
-        if (IsTrackedMaximized(rootHwnd)) {
-            RemoveWindowFromAll(rootHwnd, true);
+        if (IsTrackedMaximized(rootHwnd) && RemoveWindowFromAll(rootHwnd, true)) {
             ScheduleTransitionReassert();
         }
         break;
@@ -1403,8 +1443,8 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     case EVENT_OBJECT_UNCLOAKED:
     case EVENT_SYSTEM_MINIMIZEEND:
     case EVENT_SYSTEM_MOVESIZEEND:
-        if (IsZoomed(rootHwnd) != FALSE || IsTrackedMaximized(rootHwnd)) {
-            InsertWindow(rootHwnd, true);
+        if ((IsZoomed(rootHwnd) != FALSE || IsTrackedMaximized(rootHwnd)) &&
+            InsertWindow(rootHwnd, true)) {
             ScheduleTransitionReassert();
         }
         break;
@@ -1422,8 +1462,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
                 return; // Still maximized on the same monitor; skip DWM IPC
             }
         }
-        InsertWindow(rootHwnd, true);
-        if (wasMax != nowActiveMax) {
+        if (InsertWindow(rootHwnd, true) && wasMax != nowActiveMax) {
             ScheduleTransitionReassert();
         }
         break;

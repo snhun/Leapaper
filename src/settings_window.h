@@ -94,9 +94,11 @@ private:
     HBRUSH _cardBgBrush = nullptr;
     HBRUSH _listBgBrush = nullptr;
     HPEN _cardBorderPen = nullptr;
-    HPEN _accentPen = nullptr;  // strong accent: focus rings and check marks
-    HPEN _checkPen = nullptr;   // check-mark stroke (contrast against the accent fill)
-    HPEN _glyphPen = nullptr;   // soft glyphs: the combo chevron and other secondary marks
+    HPEN _accentPen = nullptr;         // strong accent: focus rings and check marks
+    HPEN _checkPen = nullptr;          // check-mark stroke (contrast against the accent fill)
+    HPEN _disabledCheckPen = nullptr;  // check-mark stroke inside disabled checkboxes
+    HPEN _glyphPen = nullptr;          // soft glyphs: the combo chevron and other secondary marks
+    HPEN _disabledGlyphPen = nullptr;  // dimmed combo chevron for disabled pickers
     bool _isDark = false;
     bool _syncing = false;
     bool _inModalDialog = false;

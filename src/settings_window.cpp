@@ -102,7 +102,7 @@ void SetTextIfChanged(HWND ctrl, const wchar_t* text) {
     if (!ctrl || !text) return;
     wchar_t current[512]{};
     const int len = GetWindowTextW(ctrl, current, static_cast<int>(std::size(current)));
-    if (len > 0 && wcscmp(current, text) == 0) return;
+    if (len >= 0 && static_cast<size_t>(len) < std::size(current) - 1 && wcscmp(current, text) == 0) return;
     SetWindowTextW(ctrl, text);
 }
 
@@ -160,15 +160,6 @@ COLORREF MixColor(COLORREF a, COLORREF b, int percentB) {
                (GetBValue(a) * rest + GetBValue(b) * w) / 100);
 }
 
-void FillRoundRectColor(HDC hdc, const RECT& rc, int radius, COLORREF color) {
-    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
-    SetDCBrushColor(hdc, color);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
-}
-
 RECT MonitorWorkArea(HWND hwnd) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -199,16 +190,18 @@ SettingsWindow::~SettingsWindow() {
 }
 
 void SettingsWindow::ReleaseGdiObjects() {
-    if (_fontRegular)   { DeleteObject(_fontRegular);   _fontRegular = nullptr; }
-    if (_fontBold)      { DeleteObject(_fontBold);      _fontBold = nullptr; }
-    if (_fontSmall)     { DeleteObject(_fontSmall);     _fontSmall = nullptr; }
-    if (_bgBrush)       { DeleteObject(_bgBrush);       _bgBrush = nullptr; }
-    if (_cardBgBrush)   { DeleteObject(_cardBgBrush);   _cardBgBrush = nullptr; }
-    if (_listBgBrush)   { DeleteObject(_listBgBrush);   _listBgBrush = nullptr; }
-    if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
-    if (_accentPen)     { DeleteObject(_accentPen);     _accentPen = nullptr; }
-    if (_checkPen)      { DeleteObject(_checkPen);      _checkPen = nullptr; }
-    if (_glyphPen)      { DeleteObject(_glyphPen);      _glyphPen = nullptr; }
+    if (_fontRegular)      { DeleteObject(_fontRegular);      _fontRegular = nullptr; }
+    if (_fontBold)         { DeleteObject(_fontBold);         _fontBold = nullptr; }
+    if (_fontSmall)        { DeleteObject(_fontSmall);        _fontSmall = nullptr; }
+    if (_bgBrush)          { DeleteObject(_bgBrush);          _bgBrush = nullptr; }
+    if (_cardBgBrush)      { DeleteObject(_cardBgBrush);      _cardBgBrush = nullptr; }
+    if (_listBgBrush)      { DeleteObject(_listBgBrush);      _listBgBrush = nullptr; }
+    if (_cardBorderPen)    { DeleteObject(_cardBorderPen);    _cardBorderPen = nullptr; }
+    if (_accentPen)        { DeleteObject(_accentPen);        _accentPen = nullptr; }
+    if (_checkPen)         { DeleteObject(_checkPen);         _checkPen = nullptr; }
+    if (_disabledCheckPen) { DeleteObject(_disabledCheckPen); _disabledCheckPen = nullptr; }
+    if (_glyphPen)         { DeleteObject(_glyphPen);         _glyphPen = nullptr; }
+    if (_disabledGlyphPen) { DeleteObject(_disabledGlyphPen); _disabledGlyphPen = nullptr; }
 }
 
 COLORREF SettingsWindow::BgColor() const {
@@ -255,22 +248,28 @@ COLORREF SettingsWindow::ComboSurfaceColor(HWND combo) const {
 }
 
 void SettingsWindow::RebuildThemeBrushes() {
-    if (_bgBrush)       { DeleteObject(_bgBrush);       _bgBrush = nullptr; }
-    if (_cardBgBrush)   { DeleteObject(_cardBgBrush);   _cardBgBrush = nullptr; }
-    if (_listBgBrush)   { DeleteObject(_listBgBrush);   _listBgBrush = nullptr; }
-    if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
-    if (_accentPen)     { DeleteObject(_accentPen);     _accentPen = nullptr; }
-    if (_checkPen)      { DeleteObject(_checkPen);      _checkPen = nullptr; }
-    if (_glyphPen)      { DeleteObject(_glyphPen);      _glyphPen = nullptr; }
-    _bgBrush       = CreateSolidBrush(BgColor());
-    _cardBgBrush   = CreateSolidBrush(CardBgColor());
-    _listBgBrush   = CreateSolidBrush(_isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
-    _cardBorderPen = CreatePen(PS_SOLID, 1, BorderColor());
+    if (_bgBrush)          { DeleteObject(_bgBrush);          _bgBrush = nullptr; }
+    if (_cardBgBrush)      { DeleteObject(_cardBgBrush);      _cardBgBrush = nullptr; }
+    if (_listBgBrush)      { DeleteObject(_listBgBrush);      _listBgBrush = nullptr; }
+    if (_cardBorderPen)    { DeleteObject(_cardBorderPen);    _cardBorderPen = nullptr; }
+    if (_accentPen)        { DeleteObject(_accentPen);        _accentPen = nullptr; }
+    if (_checkPen)         { DeleteObject(_checkPen);         _checkPen = nullptr; }
+    if (_disabledCheckPen) { DeleteObject(_disabledCheckPen); _disabledCheckPen = nullptr; }
+    if (_glyphPen)         { DeleteObject(_glyphPen);         _glyphPen = nullptr; }
+    if (_disabledGlyphPen) { DeleteObject(_disabledGlyphPen); _disabledGlyphPen = nullptr; }
+    _bgBrush          = CreateSolidBrush(BgColor());
+    _cardBgBrush      = CreateSolidBrush(CardBgColor());
+    _listBgBrush      = CreateSolidBrush(_isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
+    _cardBorderPen    = CreatePen(PS_SOLID, 1, BorderColor());
     // Accent is reserved for real state: keyboard focus rings and checked boxes. Nothing in the
     // static layout is framed with it, so the cue never fades into the decoration.
-    _accentPen     = CreatePen(PS_SOLID, std::max<int>(1, S(1)), AccentColor());
-    _checkPen      = CreatePen(PS_SOLID, std::max<int>(1, S(2)), _isDark ? RGB(16, 22, 32) : RGB(255, 255, 255));
-    _glyphPen      = CreatePen(PS_SOLID, std::max<int>(1, S(1)), MutedColor());
+    const int pen1    = std::max<int>(1, S(1));
+    const int pen2    = std::max<int>(1, S(2));
+    _accentPen        = CreatePen(PS_SOLID, pen1, AccentColor());
+    _checkPen         = CreatePen(PS_SOLID, pen2, _isDark ? RGB(16, 22, 32) : RGB(255, 255, 255));
+    _disabledCheckPen = CreatePen(PS_SOLID, pen2, DisabledTextColor());
+    _glyphPen         = CreatePen(PS_SOLID, pen1, MutedColor());
+    _disabledGlyphPen = CreatePen(PS_SOLID, pen1, DisabledTextColor());
 }
 
 void SettingsWindow::RecreateFonts() {
@@ -387,8 +386,10 @@ void SettingsWindow::RecreateFonts() {
 }
 
 void SettingsWindow::CreateControls() {
+    const UINT prevDpi = _dpi;
     _dpi = GetDpiForWindow(_hwnd);
     if (_dpi < 96) _dpi = 96;
+    if (_dpi != prevDpi) RebuildThemeBrushes();
     _appliedLang.clear();
 
     constexpr DWORD kComboStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
@@ -651,8 +652,6 @@ void SettingsWindow::RebuildLayout() {
     // ---- intrinsic widths -------------------------------------------------------------------
     const int wEnable    = chkW("OptTbEnable");
     const int wHideLine  = chkW("OptTbHideLine");
-    // The standalone label carries the same 4 px tail as a check box label, so the colon-to-field
-    // distance is identical on both kinds of row.
     const int wIconLbl   = textW(_fontRegular, Tr("TbIconStyleLabel", lang));
     const int wDynMax    = chkW("OptTbMaxEffect");
     const int wDynStart  = chkW("OptTbStartEffect");
@@ -707,13 +706,12 @@ void SettingsWindow::RebuildLayout() {
     const int taskbarRow4W = wDynStart + gapCheckField + styleCmbW;
     const int taskbarW = std::max({ taskbarRow1W, wHideLine, taskbarRow3W, taskbarRow4W });
 
-    // Single column: one content width fits the widest row of any card, and every card spans it. The
-    // cards stack in reading order, so the window grows downwards; its width follows the widest row
-    // (in English that is the row holding the two conditional styles side by side).
+    // Single column: one content width fits the widest row of any card, and every card spans it.
+    // The cards stack in reading order, so the window grows downwards to fit all five sections.
     const int margin = S(kMargin);
     const int pad = S(kCardPadX);
     const int sectionGap = S(kCardGap);
-    const int cardW = std::max({ S(kMinContentW), rowBtnsW, wLibLbl, wNoWp, rowVolW, wFull,
+    const int cardW = std::max({ S(kMinContentW), rowBtnsW, wLibLbl, wNoWp, rowVolW,
                                  rowGuardW, taskbarW, rowCodecW, wAutoStart, topBarW }) + 2 * pad;
     const int cardX = margin;
     const int right = cardX + cardW - pad;
@@ -960,6 +958,8 @@ void SettingsWindow::PrepareForAppExit() {
     if (_inModalDialog && _hwnd) {
         HWND popup = GetLastActivePopup(_hwnd);
         if (popup && popup != _hwnd) PostMessageW(popup, WM_CLOSE, 0, 0);
+    } else if (_hwnd && IsWindow(_hwnd)) {
+        ShowWindow(_hwnd, SW_HIDE);
     }
 }
 
@@ -1004,6 +1004,7 @@ void SettingsWindow::ShowOrActivate() {
     }
     if (_dpi < 96) _dpi = 96;
     _isDark = IsWindowsDarkTheme();
+    _scrollX = 0;
     _scrollY = 0;
     ReleaseGdiObjects();
     RebuildThemeBrushes();
@@ -1122,8 +1123,8 @@ void SettingsWindow::DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UIN
     if (checked) {
         // The disabled box is not filled, so the mark needs the muted text colour instead of the
         // white/near-black stroke used on the accent fill.
-        HPEN disabledPen = disabled ? CreatePen(PS_SOLID, std::max<int>(1, S(2)), DisabledTextColor()) : nullptr;
-        HGDIOBJ oldCheckPen = SelectObject(hdc, disabledPen ? disabledPen : _checkPen);
+        HPEN checkPen = disabled ? _disabledCheckPen : _checkPen;
+        HGDIOBJ oldCheckPen = checkPen ? SelectObject(hdc, checkPen) : nullptr;
         const int cx1 = boxRc.left + box * 24 / 100;
         const int cy1 = boxRc.top  + box * 52 / 100;
         const int cx2 = boxRc.left + box * 43 / 100;
@@ -1133,8 +1134,7 @@ void SettingsWindow::DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UIN
         MoveToEx(hdc, cx1, cy1, nullptr);
         LineTo(hdc, cx2, cy2);
         LineTo(hdc, cx3, cy3);
-        SelectObject(hdc, oldCheckPen);
-        if (disabledPen) DeleteObject(disabledPen);
+        if (oldCheckPen) SelectObject(hdc, oldCheckPen);
     }
 
     wchar_t text[256]{};
@@ -1189,15 +1189,15 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
     const int penW = std::max<int>(1, S(1));
     const int inset = penW;
     const int radius = S(6);
-    HBRUSH fillBrush = CreateSolidBrush(fill);
-    HPEN strokePen = CreatePen(PS_SOLID, penW, stroke);
-    HGDIOBJ oldBrush = SelectObject(hdc, fillBrush);
-    HGDIOBJ oldPen = SelectObject(hdc, strokePen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(hdc, fill);
+    HPEN ownedStrokePen = (penW > 1) ? CreatePen(PS_SOLID, penW, stroke) : nullptr;
+    HGDIOBJ oldPen = SelectObject(hdc, ownedStrokePen ? static_cast<HGDIOBJ>(ownedStrokePen) : GetStockObject(DC_PEN));
+    if (!ownedStrokePen) SetDCPenColor(hdc, stroke);
     RoundRect(hdc, rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset, radius, radius);
     SelectObject(hdc, oldPen);
     SelectObject(hdc, oldBrush);
-    DeleteObject(strokePen);
-    DeleteObject(fillBrush);
+    if (ownedStrokePen) DeleteObject(ownedStrokePen);
 
     const HFONT font = (combo == _cmbLang) ? _fontSmall : _fontRegular;
     HGDIOBJ oldFont = font ? SelectObject(hdc, font) : nullptr;
@@ -1222,12 +1222,12 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
 
-    if (_glyphPen) {
-        HGDIOBJ oldPen = SelectObject(hdc, _glyphPen);
+    if (HPEN chevronPen = disabled ? _disabledGlyphPen : _glyphPen) {
+        HGDIOBJ oldGlyphPen = SelectObject(hdc, chevronPen);
         MoveToEx(hdc, chevronCx - half, cy - drop, nullptr);
         LineTo(hdc, chevronCx, cy + drop);
         LineTo(hdc, chevronCx + half, cy - drop);
-        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldGlyphPen);
     }
     if (oldFont) SelectObject(hdc, oldFont);
 }
@@ -1279,7 +1279,9 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     const auto& s = _app->Settings();
 
     SetCheckState(_chkMute, s.mute);
-    SendMessageW(_trkVol, TBM_SETPOS, TRUE, s.volume);
+    if (static_cast<int>(SendMessageW(_trkVol, TBM_GETPOS, 0, 0)) != s.volume) {
+        SendMessageW(_trkVol, TBM_SETPOS, TRUE, s.volume);
+    }
     if (IsCtrlEnabled(_trkVol) == s.mute) EnableWindow(_trkVol, s.mute ? FALSE : TRUE);
     SetTextIfChanged(_lblVolVal, (std::to_wstring(s.volume) + L"%").c_str());
     UpdateMuteLabel();
@@ -1411,7 +1413,8 @@ void SettingsWindow::ApplyLocalization() {
 void SettingsWindow::RefreshLibrary() {
     if (!_hwnd || !_app || _sessionEnding) return;
     std::vector<fs::path> files = ListLocalWallpapers();
-    const std::wstring& activeRel = _app->Settings().activeWallpaper;
+    std::wstring activeRel = _app->Settings().activeWallpaper;
+    std::replace(activeRel.begin(), activeRel.end(), L'\\', L'/');
 
     bool sameSet = (files.size() == _libraryFiles.size());
     if (sameSet) {
@@ -1442,6 +1445,7 @@ void SettingsWindow::RefreshLibrary() {
     const int keepTop = static_cast<int>(SendMessageW(_listLib, LB_GETTOPINDEX, 0, 0));
 
     _libraryFiles = std::move(files);
+    SendMessageW(_listLib, WM_SETREDRAW, FALSE, 0);
     SendMessageW(_listLib, LB_RESETCONTENT, 0, 0);
     int keepIdx = -1;
     for (size_t i = 0; i < _libraryFiles.size(); ++i) {
@@ -1460,6 +1464,8 @@ void SettingsWindow::RefreshLibrary() {
         SendMessageW(_listLib, LB_SETTOPINDEX,
                      std::min<int>(keepTop, static_cast<int>(_libraryFiles.size()) - 1), 0);
     }
+    SendMessageW(_listLib, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(_listLib, nullptr, TRUE);
     _libraryActiveIdx = activeIdx;
 }
 
@@ -1555,8 +1561,13 @@ void SettingsWindow::OnChooseVideo() {
         return;
     }
 
-    // Cancel the previous copy. Its reserved name stays reserved until completion.
-    std::shared_ptr<BOOL> cancelFlag = _app->BeginNewImportCancelFlag();
+    // Start loading directly from the source first so a failed selection never cancels a valid in-flight import.
+    if (!_app->ApplyWallpaper(src)) {
+        return;
+    }
+
+    // Cancel any previous copy. Its reserved name stays reserved until completion.
+    std::shared_ptr<BOOL> cancelFlag = _app->BeginNewImportCancelFlag(src);
 
     std::error_code ecDst;
     if (fs::exists(dest, ecDst) || ecDst || _app->IsImportDestPending(dest)) {
@@ -1580,10 +1591,6 @@ void SettingsWindow::OnChooseVideo() {
         }
     }
 
-    // Start loading directly from the source, then copy into the portable library in the background.
-    if (!_app->ApplyWallpaper(src)) {
-        return;
-    }
     _app->ReserveImportDest(dest);
     auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle(), std::move(cancelFlag) };
     HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
@@ -1597,11 +1604,13 @@ void SettingsWindow::OnChooseVideo() {
 }
 
 void SettingsWindow::OnCheckCodecs() {
+    if (!_hwnd || !_app || _sessionEnding) return;
     _lastCodecResult = CheckVideoCodecs();
     UpdateCodecStatusLabel();
 }
 
 void SettingsWindow::OnInstallCodecs() {
+    if (!_hwnd || !_app || _sessionEnding) return;
     if (_lastCodecResult.codecs.empty()) _lastCodecResult = CheckVideoCodecs();
     if (_lastCodecResult.allInstalled()) return;
     SetWindowTextW(_lblCodecStatus, Tr("CodecInstalling", _app->Settings().language));
@@ -1624,7 +1633,6 @@ void SettingsWindow::ResetChildHandles() {
     _hotCombo = nullptr;
     _fontLang.clear();
     _listItemH = 0;
-    _plan.items.clear();
     _plan = LayoutPlan{};
     _layoutValid = false;
     _libraryActiveIdx = -1;
@@ -1639,8 +1647,16 @@ void SettingsWindow::ResetChildHandles() {
 }
 
 LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                                     UINT_PTR /*uIdSubclass*/, DWORD_PTR dwRefData) {
+                                                     UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     auto* self = reinterpret_cast<SettingsWindow*>(dwRefData);
+    if (msg == WM_NCDESTROY) {
+        if (self) {
+            if (self->_hotCombo == hwnd) self->_hotCombo = nullptr;
+            if (self->_lastFocus == hwnd) self->_lastFocus = nullptr;
+        }
+        RemoveWindowSubclass(hwnd, ControlSubclassProc, uIdSubclass);
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
     if (!self) return DefSubclassProc(hwnd, msg, wParam, lParam);
 
     const bool isCombo = IsOwnerDrawComboId(GetDlgCtrlID(hwnd));
@@ -1683,7 +1699,10 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
         break;
 
     case WM_ENABLE:
-        if (isCombo) InvalidateRect(hwnd, nullptr, FALSE);
+        if (isCombo) {
+            if (wParam == FALSE && self->_hotCombo == hwnd) self->_hotCombo = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         break;
 
     case WM_MOUSEMOVE:
@@ -1810,6 +1829,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DPICHANGED: {
         const UINT nextDpi = HIWORD(wParam) ? HIWORD(wParam) : LOWORD(wParam);
         if (nextDpi >= 96) _dpi = nextDpi;
+        RebuildThemeBrushes();
         RecreateFonts();
         if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, 0, 0,
@@ -1914,15 +1934,21 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (itemId != static_cast<UINT>(-1)) {
             const LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, itemId, 0);
             if (len > 0 && len < 512) {
-                std::wstring text(static_cast<size_t>(len) + 1, L'\0');
-                if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, itemId, reinterpret_cast<LPARAM>(text.data())) != CB_ERR) {
+                wchar_t stackText[256]{};
+                std::wstring heapText;
+                wchar_t* textBuf = stackText;
+                if (static_cast<size_t>(len) >= std::size(stackText)) {
+                    heapText.resize(static_cast<size_t>(len) + 1, L'\0');
+                    textBuf = heapText.data();
+                }
+                if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, itemId, reinterpret_cast<LPARAM>(textBuf)) != CB_ERR) {
                     RECT textRc = dis->rcItem;
                     textRc.left  += S(5);
                     textRc.right -= S(2);
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, fg);
                     HGDIOBJ oldFont = SelectObject(hdc, static_cast<int>(dis->CtlID) == ID_CMB_LANG ? _fontSmall : _fontRegular);
-                    DrawTextW(hdc, text.c_str(), static_cast<int>(len), &textRc,
+                    DrawTextW(hdc, textBuf, static_cast<int>(len), &textRc,
                               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     SelectObject(hdc, oldFont);
                 }
@@ -1982,7 +2008,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_VSCROLL: {
-        if (!_scrollV) return 0;
+        if (_sessionEnding || !_scrollV) return 0;
         SCROLLINFO si{ sizeof(si) };
         si.fMask = SIF_ALL;
         if (!GetScrollInfo(hwnd, SB_VERT, &si)) return 0;
@@ -2005,7 +2031,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_HSCROLL: {
-        if (!_syncing && (HWND)lParam == _trkVol) {
+        if (_sessionEnding) return 0;
+        if (!_syncing && _app && (HWND)lParam == _trkVol) {
             const int vol = (int)SendMessageW(_trkVol, TBM_GETPOS, 0, 0);
             SetTextIfChanged(_lblVolVal, (std::to_wstring(vol) + L"%").c_str());
             // Keyboard/click moves end with TB_LINEUP/TB_PAGEDOWN/TB_TOP/... and never send
@@ -2043,7 +2070,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_MOUSEWHEEL: {
-        if (!_scrollV && !_scrollH) break;
+        if (_sessionEnding || (!_scrollV && !_scrollH)) break;
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         if (lines == 0) return 0;
@@ -2062,14 +2089,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_MOUSEHWHEEL: {
-        if (!_scrollH) break;
+        if (_sessionEnding || !_scrollH) break;
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         ScrollToX(_scrollX + delta * S(30) / WHEEL_DELTA);
         return 0;
     }
 
     case WM_COMMAND: {
-        if (_syncing) return 0;
+        if (_syncing || _sessionEnding || !_app) return 0;
         const int id = LOWORD(wParam);
         const int code = HIWORD(wParam);
         switch (id) {
@@ -2078,18 +2105,20 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_BTN_OPENDIR:
             ShellExecuteW(_hwnd, L"open", GetWallpapersDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
-        case ID_LIST_LIB:
-            if (code == LBN_SELCHANGE) {
+        case ID_LIST_LIB: {
+            const bool retryNeeded = !_app->HasActiveWallpaper() || _app->HasWallpaperError();
+            if (code == LBN_SELCHANGE || (code == LBN_DBLCLK && retryNeeded)) {
                 int idx = (int)SendMessageW(_listLib, LB_GETCURSEL, 0, 0);
                 if (idx >= 0 && idx < (int)_libraryFiles.size()) {
                     const fs::path curActive = ResolvePortablePath(_app->Settings().activeWallpaper);
                     std::error_code eqEc;
-                    if (curActive.empty() || !fs::equivalent(curActive, _libraryFiles[idx], eqEc)) {
+                    if (retryNeeded || curActive.empty() || !fs::equivalent(curActive, _libraryFiles[idx], eqEc)) {
                         _app->ApplyWallpaper(_libraryFiles[idx]);
                     }
                 }
             }
             break;
+        }
         case ID_CHK_MUTE:
             if (code != BN_CLICKED) break;
             _app->Settings().mute = (SendMessageW(_chkMute, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2205,7 +2234,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         _lastCodecResult.codecs.clear();
         _lastCodecResult.codecs.shrink_to_fit();
         _appliedLang.clear();
-        _plan.items.clear();
         _plan = LayoutPlan{};
         _layoutValid = false;
         return 0;

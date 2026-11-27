@@ -28,11 +28,20 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
     thread_local size_t nextEvict = 0;
 
     const ULONGLONG now = GetTickCount64();
+    size_t slot = kCacheSize;
+    size_t freeOrExpiredSlot = kCacheSize;
     for (size_t i = 0; i < kCacheSize; ++i) {
-        if (cache[i].pid == pid && now < cache[i].expireTick) {
-            if (!cache[i].valid) return false;
-            const errno_t err = wcsncpy_s(outName, outCap, cache[i].name, _TRUNCATE);
-            return err == 0 || err == STRUNCATE;
+        if (cache[i].pid == pid) {
+            if (now < cache[i].expireTick) {
+                if (!cache[i].valid) return false;
+                const errno_t err = wcsncpy_s(outName, outCap, cache[i].name, _TRUNCATE);
+                return err == 0 || err == STRUNCATE;
+            }
+            slot = i;
+            break;
+        }
+        if (freeOrExpiredSlot == kCacheSize && (cache[i].pid == 0 || now >= cache[i].expireTick)) {
+            freeOrExpiredSlot = i;
         }
     }
 
@@ -51,17 +60,6 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
         CloseHandle(proc);
     }
 
-    size_t slot = kCacheSize;
-    size_t freeOrExpiredSlot = kCacheSize;
-    for (size_t i = 0; i < kCacheSize; ++i) {
-        if (cache[i].pid == pid) {
-            slot = i;
-            break;
-        }
-        if (freeOrExpiredSlot == kCacheSize && (cache[i].pid == 0 || now >= cache[i].expireTick)) {
-            freeOrExpiredSlot = i;
-        }
-    }
     if (slot == kCacheSize) {
         if (freeOrExpiredSlot != kCacheSize) {
             slot = freeOrExpiredSlot;
@@ -113,6 +111,15 @@ inline bool IsShellOrOverlayClassName(const wchar_t* cls) {
            wcscmp(cls, L"CEF-OSC-WIDGET") == 0;
 }
 
+inline bool IsShellHostProcessName(const wchar_t* name) {
+    if (!name || !*name) return false;
+    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"SearchHost.exe") == 0 ||
+           _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"ShellHost.exe") == 0 ||
+           _wcsicmp(name, L"TextInputHost.exe") == 0;
+}
+
 inline bool IsIgnoredOverlayProcess(HWND hwnd, const wchar_t* cls) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -122,11 +129,7 @@ inline bool IsIgnoredOverlayProcess(HWND hwnd, const wchar_t* cls) {
     if (_wcsicmp(name, L"explorer.exe") == 0) {
         return (!cls || wcscmp(cls, L"CabinetWClass") != 0);
     }
-    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
-           _wcsicmp(name, L"SearchHost.exe") == 0 ||
-           _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
-           _wcsicmp(name, L"ShellHost.exe") == 0 ||
-           _wcsicmp(name, L"TextInputHost.exe") == 0 ||
+    return IsShellHostProcessName(name) ||
            _wcsicmp(name, L"NVIDIA Overlay.exe") == 0 ||
            _wcsicmp(name, L"NVIDIA Share.exe") == 0;
 }

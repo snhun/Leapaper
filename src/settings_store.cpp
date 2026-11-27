@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cwctype>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -127,7 +128,7 @@ std::wstring ToPortablePath(const fs::path& fullPath) {
 fs::path ResolvePortablePath(const std::wstring& storedPath) {
     if (storedPath.empty()) return {};
     fs::path p(storedPath);
-    return p.is_absolute() ? p : (GetAppRoot() / p);
+    return (p.is_absolute() ? p : (GetAppRoot() / p)).lexically_normal();
 }
 
 std::vector<fs::path> ListLocalWallpapers() {
@@ -229,15 +230,15 @@ void SaveSettings(const AppSettings& s) {
         out << "language=" << WideToUtf8(s.language) << "\n";
         out << "autoStart=" << (s.autoStart ? "1" : "0") << "\n";
         out << "mute=" << (s.mute ? "1" : "0") << "\n";
-        out << "volume=" << s.volume << "\n";
+        out << "volume=" << std::clamp(s.volume, 0, 100) << "\n";
         out << "pauseOnFullscreen=" << (s.pauseOnFullscreen ? "1" : "0") << "\n";
         out << "pauseOnMaximized=" << (s.pauseOnMaximized ? "1" : "0") << "\n";
         out << "pauseOnBattery=" << (s.pauseOnBattery ? "1" : "0") << "\n";
         out << "activeWallpaper=" << WideToUtf8(s.activeWallpaper) << "\n";
         out << "taskbarEnabled=" << (s.taskbarEnabled ? "1" : "0") << "\n";
-        out << "taskbarDesktopStyle=" << s.taskbarDesktopStyle << "\n";
-        out << "taskbarMaximizedStyle=" << s.taskbarMaximizedStyle << "\n";
-        out << "taskbarStartStyle=" << s.taskbarStartStyle << "\n";
+        out << "taskbarDesktopStyle=" << std::clamp(s.taskbarDesktopStyle, 0, 3) << "\n";
+        out << "taskbarMaximizedStyle=" << std::clamp(s.taskbarMaximizedStyle, 0, 3) << "\n";
+        out << "taskbarStartStyle=" << std::clamp(s.taskbarStartStyle, 0, 3) << "\n";
         out << "taskbarIconStyle=" << std::clamp(s.taskbarIconStyle, 0, 2) << "\n";
         out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
         out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
@@ -245,6 +246,11 @@ void SaveSettings(const AppSettings& s) {
     }
     const auto bytes = std::move(out).str();
     HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        std::error_code dirEc;
+        fs::create_directories(dst.parent_path(), dirEc);
+        file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (file == INVALID_HANDLE_VALUE) {
         AppendLog(L"SettingsStore: could not create temporary settings file.");
         return;
@@ -331,8 +337,9 @@ void SyncAutoStartRegistry(bool enabled) {
 void AppendLog(const std::wstring& msg) {
     std::lock_guard<std::mutex> lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
-    std::error_code ecExists, ecSize;
-    if (fs::exists(logPath, ecExists) && !ecExists && fs::file_size(logPath, ecSize) > 262144 && !ecSize) {
+    std::error_code ecSize;
+    const auto logSize = fs::file_size(logPath, ecSize);
+    if (!ecSize && logSize > 262144) {
         auto oldLog = GetLogsDir() / L"leapaper.log.old";
         MoveFileExW(logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
     }

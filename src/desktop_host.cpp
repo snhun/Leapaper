@@ -266,7 +266,8 @@ static HWND GetDesktopTopLevelWindow() {
         if (HWND top = GetAncestor(g_cachedDefView, GA_ROOT)) return top;
     }
     if (g_cachedProgman && IsWindow(g_cachedProgman)) {
-        if (FindWindowExW(g_cachedProgman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        if (HWND defView = FindWindowExW(g_cachedProgman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            g_cachedDefView = defView;
             return g_cachedProgman;
         }
     }

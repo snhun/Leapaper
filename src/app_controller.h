@@ -19,7 +19,7 @@ public:
     virtual ~IAppController() = default;
     virtual AppSettings& Settings() = 0;
     virtual HWND TrayHandle() const = 0;
-    virtual std::shared_ptr<BOOL> BeginNewImportCancelFlag() = 0;
+    virtual std::shared_ptr<BOOL> BeginNewImportCancelFlag(const std::filesystem::path& src) = 0;
     virtual bool IsImportDestPending(const std::filesystem::path& dest) const = 0;
     virtual void ReserveImportDest(const std::filesystem::path& dest) = 0;
     virtual void ReleaseImportDest(const std::filesystem::path& dest) = 0;

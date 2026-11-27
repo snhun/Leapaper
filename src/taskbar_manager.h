@@ -89,19 +89,20 @@ private:
     // Windows 11 XAML TAP IPC & async attachment
     bool InitTapIpc();
     void ShutdownTapIpc();
+    void ReapAttachThreads();
     void EnsureTapReadyEventForPid(DWORD explorerPid);
-    bool SyncExplorerTapState(bool throttled);
-    bool EnsureXamlTapAttached(DWORD explorerPid);
+    bool SyncExplorerTapState(bool throttled, bool publishBeforeAttach = true);
+    bool EnsureXamlTapAttached(DWORD explorerPid, bool publishState = true);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false,
                       std::span<const TapMonitorEntry> monitorEntries = {});
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
     void InsertTaskbar(HMONITOR mon, HWND hwnd);
-    void InsertWindow(HWND hwnd, bool refresh);
-    void RemoveWindowFromAll(HWND hwnd, bool refresh);
+    bool InsertWindow(HWND hwnd, bool refresh);
+    bool RemoveWindowFromAll(HWND hwnd, bool refresh);
     static BOOL CALLBACK EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam);
     void ScanMaximizedWindows();
-    void PruneInvalidMaximizedWindows();
+    bool PruneInvalidMaximizedWindows();
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
     HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
@@ -129,7 +130,6 @@ private:
 
     HWND _ownerHwnd = nullptr;
     UINT _startVisibilityMsg = 0;
-    UINT _tapAttachedMsg = 0;
     TaskbarConfig _config{};
 
     bool _initialized = false;
@@ -159,7 +159,7 @@ private:
     HANDLE _tapRestoredEvt = nullptr;
     HANDLE _tapSessionRestoredEvt = nullptr;
     HANDLE _tapStopEvt = nullptr;
-    HANDLE _tapAttachThread = nullptr;
+    std::vector<HANDLE> _tapAttachThreads;
 
     HMONITOR _startMonitor = nullptr;
     HWND _startMenuHwnd = nullptr;

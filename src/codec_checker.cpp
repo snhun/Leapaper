@@ -82,7 +82,7 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
                 cmd << L"winget install --id " << id
                     << L" --source msstore --accept-package-agreements --accept-source-agreements; ";
             }
-            cmd << L"Write-Host 'Done! Please click Check Video Codecs again.'\"";
+            cmd << L"Write-Host 'Done! Please click Check Codecs again.'\"";
             ShellExecuteW(nullptr, L"open", L"powershell.exe", cmd.str().c_str(), nullptr, SW_SHOWNORMAL);
         } else {
             // Fallback for LTSC or minimal Windows editions without winget

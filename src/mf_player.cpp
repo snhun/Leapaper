@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cwctype>
 #include <fstream>
 #include <mutex>
 #include <unordered_map>
@@ -165,10 +166,13 @@ static std::string BuildCropCacheKey(const std::wstring& path) {
     const long long mtimeTicks = ecTime ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
     std::string utf8 = WideToUtf8(p.filename().wstring());
     if (utf8.empty()) return {};
-    // FNV-1a over the full path: two clips that share a name/size/timestamp in different folders
-    // must not share one cached letterbox rect. The filename stays in the key for readability.
+    // FNV-1a over the normalized, case-folded full path so cold-start portable paths and
+    // library paths share one cache entry while identical filenames in different folders stay distinct.
+    const std::wstring normPath = p.lexically_normal().wstring();
     uint64_t pathHash = 14695981039346656037ull;
-    for (const wchar_t ch : p.wstring()) {
+    for (wchar_t ch : normPath) {
+        if (ch == L'/') ch = L'\\';
+        ch = static_cast<wchar_t>(::towlower(ch));
         pathHash ^= static_cast<uint64_t>(static_cast<uint32_t>(ch));
         pathHash *= 1099511628211ull;
     }
@@ -267,7 +271,7 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
             moved = true;
             break;
         }
-        Sleep(20);
+        if (attempt < 2) Sleep(20);
     }
     if (!moved) {
         std::error_code ec;
@@ -393,7 +397,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
         if (!WaitProbeStartWindow(state->activeGen, jobGen)) continue;
 
         ComPtr<IMFAttributes> attrs;
-        if (SUCCEEDED(MFCreateAttributes(&attrs, 2)) && attrs) {
+        if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
             attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
         }
 
@@ -507,7 +511,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                         static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
                         const BYTE* topRow = (stride > 0)
                             ? data
-                            : (data + static_cast<ptrdiff_t>(h - 1u) * static_cast<ptrdiff_t>(-stride));
+                            : (data + static_cast<ptrdiff_t>(h - 1u) * (-static_cast<ptrdiff_t>(stride)));
                         MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
                         measured = true;
                     }
@@ -838,7 +842,12 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
         return false;
     }
     BSTR bstr = SysAllocString(path.c_str());
-    if (!bstr) return false;
+    if (!bstr) {
+        _hasVideo.store(false);
+        _presentedFrame.store(false);
+        _sourceFailed.store(true);
+        return false;
+    }
     _lastBoundHandle = nullptr;
     _lastWidth = 0;
     _lastHeight = 0;
@@ -942,6 +951,12 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
 void MediaFoundationPlayer::CancelLoopMarker() {
     if (_loopMarkerTime > 0.0 && _engineEx) _engineEx->CancelTimelineMarkerTimer();
     _loopMarkerTime = 0.0;
+    if (_hostHwnd) {
+        MSG pending{};
+        for (int i = 0; i < 16; ++i) {
+            if (!PeekMessageW(&pending, _hostHwnd, WM_MF_LOOP_MARKER, WM_MF_LOOP_MARKER, PM_REMOVE)) break;
+        }
+    }
 }
 
 void MediaFoundationPlayer::ArmLoopMarker() {
@@ -961,11 +976,23 @@ void MediaFoundationPlayer::OnLoopMarker() {
     if (!_engineEx || _paused.load() || !_hasVideo.load() || _loopMarkerTime <= 0.0 || _engineEx->IsSeeking()) return;
     const double at = _engineEx->GetCurrentTime();
     const double duration = _engineEx->GetDuration();
-    // A queued marker from before pause or from an old source must not seek a new clip.
-    if (!std::isfinite(at) || at + 0.035 < _loopMarkerTime || at >= duration) return;
+    const double expectedMarker = _loopMarkerTime;
+    // The engine's timeline marker is one-shot; clear our record before seeking or re-arming.
     _loopMarkerTime = 0.0;
-    if (SUCCEEDED(_engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE)) && LoopTraceEnabled()) {
-        AppendLog(L"Early loop: position=" + std::to_wstring(at) + L" duration=" + std::to_wstring(duration));
+    if (!std::isfinite(at) || !std::isfinite(duration)) return;
+    if (at + 0.035 < expectedMarker) {
+        // Native looping already wrapped the clip while this message was queued (or a stale marker
+        // arrived after resume); re-arm so the next cycle still loops early cleanly.
+        ArmLoopMarker();
+        return;
+    }
+    if (at >= duration) return;
+    if (SUCCEEDED(_engineEx->SetCurrentTimeEx(0.0, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE))) {
+        if (LoopTraceEnabled()) {
+            AppendLog(L"Early loop: position=" + std::to_wstring(at) + L" duration=" + std::to_wstring(duration));
+        }
+    } else {
+        ArmLoopMarker();
     }
 }
 

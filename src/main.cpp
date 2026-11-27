@@ -69,8 +69,14 @@ public:
         _settings = LoadSettings();
         _confirmedWallpaper = _settings.activeWallpaper;
 
-        _iconActive = LoadIconW(_hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
-        _iconPaused = LoadIconW(_hInst, MAKEINTRESOURCEW(IDI_PAUSED_ICON));
+        auto loadTrayIcon = [this](WORD resId) -> HICON {
+            HICON ico = static_cast<HICON>(LoadImageW(
+                _hInst, MAKEINTRESOURCEW(resId), IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+            return ico ? ico : LoadIconW(_hInst, MAKEINTRESOURCEW(resId));
+        };
+        _iconActive = loadTrayIcon(IDI_APP_ICON);
+        _iconPaused = loadTrayIcon(IDI_PAUSED_ICON);
         _wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
         WNDCLASSEXW wc{};
@@ -96,6 +102,12 @@ public:
             return false;
         }
 
+        // Allow Explorer's TaskbarCreated broadcast and standard-user single-instance wake even if elevated.
+        ChangeWindowMessageFilterEx(_trayHwnd, WM_WAKE_SETTINGS, MSGFLT_ALLOW, nullptr);
+        if (_wmTaskbarCreated) {
+            ChangeWindowMessageFilterEx(_trayHwnd, _wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
+        }
+
         EnsureSessionNotification();
 
         _nid.cbSize = sizeof(_nid);
@@ -106,6 +118,10 @@ public:
         _nid.hIcon = _iconActive;
         wcsncpy_s(_nid.szTip, Tr("AppName", _settings.language), _TRUNCATE);
         _trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &_nid) != FALSE);
+        if (_trayIconAdded) {
+            _lastTrayIcon = _iconActive;
+            _lastTrayLang = _settings.language;
+        }
 
         _settingsWnd = std::make_unique<SettingsWindow>(_hInst, this);
 
@@ -122,11 +138,12 @@ public:
         std::transform(s.begin(), s.end(), s.begin(), ::towlower);
         return s;
     }
-    std::shared_ptr<BOOL> BeginNewImportCancelFlag() override {
+    std::shared_ptr<BOOL> BeginNewImportCancelFlag(const fs::path& src) override {
         if (_importCancelFlag) {
             InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
         }
         TrackImportThread(nullptr);
+        _activeImportSrc = src;
         _importCancelFlag = std::make_shared<BOOL>(FALSE);
         return _importCancelFlag;
     }
@@ -170,18 +187,26 @@ public:
         }
         _wallpaperError = false;
         const bool prevManualPaused = _manualPaused;
+        const std::wstring targetPortable = ToPortablePath(fullPath);
         _manualPaused = false;
         EvaluateAutoPause(false);
         if (!_player.LoadFile(fullPath.wstring(), IsEffectivelyPaused())) {
             _manualPaused = prevManualPaused;
-            CheckSourceStatus();
-            ShowWallpaperError();
-            ApplyPauseState();
             AppendLog(L"ApplyWallpaper: LoadFile failed to start.");
+            if (!_lastPlayableWallpaper.empty() && targetPortable != _lastPlayableWallpaper) {
+                const auto fallback = ResolvePortablePath(_lastPlayableWallpaper);
+                _lastPlayableWallpaper.clear();
+                if (ApplyWallpaper(fallback)) {
+                    return false;
+                }
+            }
+            _wallpaperLoaded = true;
+            _settings.activeWallpaper = targetPortable;
+            CheckSourceStatus();
             return false;
         }
         _wallpaperLoaded = true;
-        _settings.activeWallpaper = ToPortablePath(fullPath);
+        _settings.activeWallpaper = targetPortable;
         // Keep the existing host and composition tree for ordinary source switches.
         if (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd)) AttachWallpaperWithRetry(false);
         ApplyPauseState();
@@ -190,7 +215,7 @@ public:
     }
 
     void ToggleManualPause() override {
-        if (!HasActiveWallpaper()) return;
+        if (_shutdownDone || !HasActiveWallpaper()) return;
         _manualPaused = !_manualPaused;
         if (!_manualPaused) EvaluateAutoPause(false);
         ApplyPauseState();
@@ -198,6 +223,7 @@ public:
     }
 
     void SetAutoStart(bool enabled) override {
+        if (_shutdownDone) return;
         _settings.autoStart = enabled;
         SavePreferences();
         SyncAutoStartRegistry(enabled);
@@ -205,12 +231,14 @@ public:
     }
 
     void SetVolumeLive(int volume, bool persist) override {
+        if (_shutdownDone) return;
         _settings.volume = volume;
         _player.SetVolume(volume);
         if (persist) QueuePreferenceSave();
     }
 
     void ApplySettingsChanged(bool languageChanged) override {
+        if (_shutdownDone) return;
         _taskbar.ApplyConfig(BuildTaskbarConfig(_settings));
         SyncTaskbarKeepAliveTimer();
         _player.SetMuted(_settings.mute);
@@ -252,6 +280,7 @@ public:
         }
         _importThreads.clear();
         _pendingImportDests.clear();
+        _activeImportSrc.clear();
         UnhookUnifiedWinEvents();
         if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
         if (_trayHwnd) {
@@ -261,7 +290,10 @@ public:
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
             KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
-            if (_sessionRegistered) WTSUnRegisterSessionNotification(_trayHwnd);
+            if (_sessionRegistered) {
+                WTSUnRegisterSessionNotification(_trayHwnd);
+                _sessionRegistered = false;
+            }
             if (_trayIconAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &_nid);
                 _trayIconAdded = false;
@@ -397,7 +429,8 @@ private:
         syncHook(_destroyHook,  needTbMax || needTbStart,                  EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY);
         syncHook(_showHideHook, needTbMax || needTbStart,                  EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
         syncHook(_cloakHook,    needTbMax || needTbStart,                  EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
-        syncHook(_peekHook,     interactive && _settings.taskbarEnabled, kEventSystemPeekStart, kEventSystemPeekEnd);
+        // Peek only alters taskbar appearance when a dynamic maximized/Start style is enabled.
+        syncHook(_peekHook,     needTbMax || needTbStart,                  kEventSystemPeekStart, kEventSystemPeekEnd);
 
         if (!needAutoPause && _trayHwnd && _evalPending) {
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
@@ -504,6 +537,16 @@ private:
     void CheckSourceStatus() {
         if (!_player.IsSourceFailed() || !HasActiveWallpaper()) return;
         AppendLog(L"Media Engine could not open the selected wallpaper or it contains no video track.");
+        if (_importCancelFlag && !_activeImportSrc.empty()) {
+            const fs::path failedPath = ResolvePortablePath(_settings.activeWallpaper);
+            std::error_code eqEc;
+            if (!failedPath.empty() &&
+                ((fs::equivalent(failedPath, _activeImportSrc, eqEc) && !eqEc) ||
+                 _wcsicmp(failedPath.c_str(), _activeImportSrc.c_str()) == 0)) {
+                InterlockedExchange(reinterpret_cast<volatile LONG*>(_importCancelFlag.get()), TRUE);
+                _activeImportSrc.clear();
+            }
+        }
         if (!_lastPlayableWallpaper.empty() && _settings.activeWallpaper != _lastPlayableWallpaper) {
             const auto fallback = ResolvePortablePath(_lastPlayableWallpaper);
             _lastPlayableWallpaper.clear(); // do not loop if the previously playable source also fails
@@ -692,6 +735,11 @@ private:
         if (!isSystemGlobalEvt && (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd)) {
             return;
         }
+        // Drop child-control object events immediately; only top-level windows affect taskbar or occlusion.
+        if (!isSystemGlobalEvt && event != EVENT_OBJECT_DESTROY &&
+            (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) != 0) {
+            return;
+        }
 
         // Dispatch to TaskbarManager only when taskbar styling is enabled
         if (g_instance->_settings.taskbarEnabled) {
@@ -708,10 +756,18 @@ private:
             event == EVENT_SYSTEM_MOVESIZEEND) {
             g_instance->ScheduleDebouncedEval();
         } else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd) {
-            HWND fg = GetForegroundWindow();
-            if ((fg && (hwnd == fg || GetAncestor(hwnd, GA_ROOT) == fg)) ||
-                (g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE)) {
+            const bool isMax = g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE;
+            if (isMax) {
                 g_instance->ScheduleDebouncedEval();
+            } else if (hwnd == GetForegroundWindow()) {
+                if (g_instance->_autoPaused) {
+                    g_instance->ScheduleDebouncedEval();
+                } else {
+                    RECT rc{};
+                    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 400 && (rc.bottom - rc.top) >= 300) {
+                        g_instance->ScheduleDebouncedEval();
+                    }
+                }
             }
         }
     }
@@ -822,6 +878,10 @@ private:
             std::unique_ptr<ImportCopyDonePayload> payload(reinterpret_cast<ImportCopyDonePayload*>(lParam));
             if (payload) {
                 g_instance->ReleaseImportDest(payload->dest);
+                if (!g_instance->_activeImportSrc.empty() &&
+                    _wcsicmp(g_instance->_activeImportSrc.c_str(), payload->src.c_str()) == 0) {
+                    g_instance->_activeImportSrc.clear();
+                }
             }
             g_instance->TrackImportThread(nullptr); // Reap finished background import thread handles promptly
             std::error_code ec;
@@ -913,7 +973,10 @@ private:
             return 0;
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMPOWERSTATUSCHANGE) {
-                g_instance->EvaluateAutoPause();
+                if (g_instance->_settings.pauseOnBattery &&
+                    IsOnBatteryPower() != g_instance->_pausedByBattery) {
+                    g_instance->EvaluateAutoPause();
+                }
             } else if (wParam == PBT_APMSUSPEND) {
                 g_instance->_systemSuspended = true;
                 g_instance->EnterQuietState();
@@ -991,6 +1054,7 @@ private:
     TaskbarManager _taskbar;
     std::unique_ptr<SettingsWindow> _settingsWnd;
     std::shared_ptr<BOOL> _importCancelFlag;
+    fs::path _activeImportSrc;
     std::vector<HANDLE> _importThreads;
     std::unordered_map<std::wstring, uint32_t> _pendingImportDests;
     HICON _lastTrayIcon = nullptr;
@@ -1024,7 +1088,8 @@ private:
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\Leapaper.Native.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    const DWORD mutexErr = GetLastError();
+    if (mutexErr == ERROR_ALREADY_EXISTS || (!hMutex && mutexErr == ERROR_ACCESS_DENIED)) {
         if (HWND existing = FindWindowW(L"LeapaperTrayOwnerClass", L"LeapaperTray")) {
             PostMessageW(existing, leapaper::WM_WAKE_SETTINGS, 0, 0);
         }
