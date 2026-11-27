@@ -1595,15 +1595,15 @@ void SettingsWindow::OnChooseVideo() {
     wchar_t hwndHex[24]{};
     swprintf_s(hwndHex, L"%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(_hwnd)));
     const std::wstring& lang = _app->Settings().language;
-    std::wstring args;
-    args.reserve(48);
-    args += L"--pick-video ";
-    args += hwndHex;
-    args += L" ";
-    args += lang.empty() ? L"system" : lang;
+    std::wstring pickerArgs;
+    pickerArgs.reserve(48);
+    pickerArgs += L"--pick-video ";
+    pickerArgs += hwndHex;
+    pickerArgs += L" ";
+    pickerArgs += lang.empty() ? L"system" : lang;
 
     HelperProcessPipe child{};
-    if (SpawnSelfWithStdoutPipe(args, 0, 16384, child)) {
+    if (SpawnSelfWithStdoutPipe(pickerArgs, 0, 16384, child)) {
         launchedHelper = true;
         AllowSetForegroundWindow(child.processId);
 
