@@ -1,6 +1,7 @@
 #pragma once
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace leapaper {
@@ -26,8 +27,10 @@ struct AppSettings {
     bool taskbarHideLine = true;
 };
 
-std::string WideToUtf8(const std::wstring& w);
-std::wstring Utf8ToWide(const std::string& s);
+std::string WideToUtf8(std::wstring_view w);
+std::wstring Utf8ToWide(std::string_view s);
+bool ReadSmallTextFile(const std::filesystem::path& path, std::string& out, int retries = 0, bool* outMissing = nullptr);
+bool WriteAtomicTextFile(const std::filesystem::path& dst, std::string_view bytes, bool flushToDisk = false);
 
 const std::filesystem::path& GetAppRoot();
 const std::filesystem::path& GetDataRoot();

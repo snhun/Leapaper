@@ -1,13 +1,10 @@
 #include "settings_store.h"
 #include <windows.h>
 #include <algorithm>
-#include <cerrno>
+#include <charconv>
 #include <cstdio>
-#include <cstdlib>
 #include <cwctype>
-#include <fstream>
 #include <mutex>
-#include <sstream>
 #include <string_view>
 
 namespace fs = std::filesystem;
@@ -16,25 +13,24 @@ namespace leapaper {
 
 static std::mutex g_logMtx;
 
-static std::string TrimAsciiWhitespace(const std::string& s) {
-    size_t start = 0;
-    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
-        ++start;
+static std::string_view TrimAsciiWhitespace(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1);
     }
-    size_t end = s.size();
-    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
-        --end;
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
     }
-    return s.substr(start, end - start);
+    return s;
 }
 
-static int ParseIntOrDefault(const std::string& s, int fallback, int minVal, int maxVal) {
+static int ParseIntOrDefault(std::string_view s, int fallback, int minVal, int maxVal) {
     if (s.empty()) return fallback;
-    char* end = nullptr;
-    errno = 0;
-    long v = std::strtol(s.c_str(), &end, 10);
-    if (errno == ERANGE || end == s.c_str() || *end != '\0') return fallback;
-    return static_cast<int>(std::clamp(v, static_cast<long>(minVal), static_cast<long>(maxVal)));
+    int v = 0;
+    const char* begin = s.data();
+    const char* end = begin + s.size();
+    const auto res = std::from_chars(begin, end, v);
+    if (res.ec != std::errc() || res.ptr != end) return fallback;
+    return std::clamp(v, minVal, maxVal);
 }
 
 static std::wstring GetCurrentExePath() {
@@ -52,22 +48,105 @@ static std::wstring GetCurrentExePath() {
     return {};
 }
 
-std::string WideToUtf8(const std::wstring& w) {
+std::string WideToUtf8(std::wstring_view w) {
     if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
     if (len <= 0) return {};
     std::string s(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
     return s;
 }
 
-std::wstring Utf8ToWide(const std::string& s) {
+std::wstring Utf8ToWide(std::string_view s) {
     if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (len <= 0) return {};
     std::wstring w(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), len);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
     return w;
+}
+
+bool ReadSmallTextFile(const fs::path& path, std::string& out, int retries, bool* outMissing) {
+    out.clear();
+    if (outMissing) *outMissing = false;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; ; ++attempt) {
+        file = CreateFileW(
+            path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            if (outMissing) *outMissing = true;
+            return false;
+        }
+        if (attempt >= retries) return false;
+        Sleep(30);
+    }
+
+    LARGE_INTEGER fileSize{};
+    constexpr LONGLONG kMaxTextBytes = 2LL * 1024LL * 1024LL;
+    if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < 0 || fileSize.QuadPart > kMaxTextBytes) {
+        CloseHandle(file);
+        return false;
+    }
+
+    const auto total = static_cast<size_t>(fileSize.QuadPart);
+    out.resize(total);
+    size_t offset = 0;
+    while (offset < total) {
+        DWORD chunk = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(total - offset, 65536u));
+        if (!ReadFile(file, out.data() + offset, want, &chunk, nullptr)) {
+            CloseHandle(file);
+            out.clear();
+            return false;
+        }
+        if (chunk == 0) break;
+        offset += chunk;
+    }
+    CloseHandle(file);
+    out.resize(offset);
+    return true;
+}
+
+bool WriteAtomicTextFile(const fs::path& dst, std::string_view bytes, bool flushToDisk) {
+    fs::path tmp = dst;
+    tmp += L".tmp";
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        std::error_code dirEc;
+        fs::create_directories(dst.parent_path(), dirEc);
+        file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < bytes.size()) {
+        DWORD written = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - offset, 65536u));
+        if (!WriteFile(file, bytes.data() + offset, chunk, &written, nullptr) || written != chunk) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok && flushToDisk && !FlushFileBuffers(file)) ok = false;
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+
+    const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | (flushToDisk ? MOVEFILE_WRITE_THROUGH : 0u);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), moveFlags)) return true;
+        if (attempt < 2) Sleep(20);
+    }
+    DeleteFileW(tmp.c_str());
+    return false;
 }
 
 const fs::path& GetAppRoot() {
@@ -162,45 +241,40 @@ std::vector<fs::path> ListLocalWallpapers() {
 AppSettings LoadSettings() {
     AppSettings s;
     const fs::path cfgPath = GetConfigFile();
-    std::ifstream in(cfgPath, std::ios::binary);
-    if (!in.is_open()) {
-        std::error_code ec;
-        const bool exists = fs::exists(cfgPath, ec);
-        if (!exists && !ec) return s;
-        // File exists (or status uncertain, e.g. transiently locked by AV/sync tool): retry briefly without overwriting
-        for (int attempt = 0; attempt < 3 && !in.is_open(); ++attempt) {
-            Sleep(30);
-            in.clear();
-            in.open(cfgPath, std::ios::binary);
-        }
-        if (!in.is_open()) {
+    std::string content;
+    bool missing = false;
+    if (!ReadSmallTextFile(cfgPath, content, 3, &missing)) {
+        if (!missing) {
             AppendLog(L"SettingsStore: settings.ini exists but could not be opened; using in-memory defaults without overwriting.");
-            return s;
         }
+        return s;
     }
-    std::string line;
-    bool firstLine = true;
-    while (std::getline(in, line)) {
-        if (firstLine) {
-            firstLine = false;
-            if (line.size() >= 3 &&
-                static_cast<unsigned char>(line[0]) == 0xEF &&
-                static_cast<unsigned char>(line[1]) == 0xBB &&
-                static_cast<unsigned char>(line[2]) == 0xBF) {
-                line.erase(0, 3);
-            }
-        }
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = TrimAsciiWhitespace(line.substr(0, eq));
-        std::string v = TrimAsciiWhitespace(line.substr(eq + 1));
+
+    std::string_view rest(content);
+    if (rest.size() >= 3 &&
+        static_cast<unsigned char>(rest[0]) == 0xEF &&
+        static_cast<unsigned char>(rest[1]) == 0xBB &&
+        static_cast<unsigned char>(rest[2]) == 0xBF) {
+        rest.remove_prefix(3);
+    }
+
+    while (!rest.empty()) {
+        const size_t nl = rest.find('\n');
+        std::string_view line = (nl == std::string_view::npos) ? rest : rest.substr(0, nl);
+        if (nl == std::string_view::npos) rest = {};
+        else rest.remove_prefix(nl + 1);
+
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        const size_t eq = line.find('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string_view k = TrimAsciiWhitespace(line.substr(0, eq));
+        const std::string_view v = TrimAsciiWhitespace(line.substr(eq + 1));
         if (k.empty()) continue;
+
         if (k == "language") {
-            std::wstring lang = Utf8ToWide(v);
-            if (lang == L"zh-CN" || lang == L"en-US" || lang == L"system") {
-                s.language = std::move(lang);
-            }
+            if (v == "zh-CN") s.language = L"zh-CN";
+            else if (v == "en-US") s.language = L"en-US";
+            else if (v == "system") s.language = L"system";
         }
         else if (k == "autoStart") s.autoStart = (v == "1" || v == "true");
         else if (k == "mute") s.mute = (v == "1" || v == "true");
@@ -222,60 +296,44 @@ AppSettings LoadSettings() {
 }
 
 void SaveSettings(const AppSettings& s) {
-    const fs::path dst = GetConfigFile();
-    fs::path tmp = dst;
-    tmp += L".tmp";
-    std::ostringstream out;
-    {
-        out << "language=" << WideToUtf8(s.language) << "\n";
-        out << "autoStart=" << (s.autoStart ? "1" : "0") << "\n";
-        out << "mute=" << (s.mute ? "1" : "0") << "\n";
-        out << "volume=" << std::clamp(s.volume, 0, 100) << "\n";
-        out << "pauseOnFullscreen=" << (s.pauseOnFullscreen ? "1" : "0") << "\n";
-        out << "pauseOnMaximized=" << (s.pauseOnMaximized ? "1" : "0") << "\n";
-        out << "pauseOnBattery=" << (s.pauseOnBattery ? "1" : "0") << "\n";
-        out << "activeWallpaper=" << WideToUtf8(s.activeWallpaper) << "\n";
-        out << "taskbarEnabled=" << (s.taskbarEnabled ? "1" : "0") << "\n";
-        out << "taskbarDesktopStyle=" << std::clamp(s.taskbarDesktopStyle, 0, 3) << "\n";
-        out << "taskbarMaximizedStyle=" << std::clamp(s.taskbarMaximizedStyle, 0, 3) << "\n";
-        out << "taskbarStartStyle=" << std::clamp(s.taskbarStartStyle, 0, 3) << "\n";
-        out << "taskbarIconStyle=" << std::clamp(s.taskbarIconStyle, 0, 2) << "\n";
-        out << "taskbarDynamicMaximized=" << (s.taskbarDynamicMaximized ? "1" : "0") << "\n";
-        out << "taskbarDynamicStart=" << (s.taskbarDynamicStart ? "1" : "0") << "\n";
-        out << "taskbarHideLine=" << (s.taskbarHideLine ? "1" : "0") << "\n";
-    }
-    const auto bytes = std::move(out).str();
-    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
-        std::error_code dirEc;
-        fs::create_directories(dst.parent_path(), dirEc);
-        file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    }
-    if (file == INVALID_HANDLE_VALUE) {
-        AppendLog(L"SettingsStore: could not create temporary settings file.");
-        return;
-    }
-    DWORD written = 0;
-    const auto length = static_cast<DWORD>(bytes.size());
-    const bool flushed = WriteFile(file, bytes.data(), length, &written, nullptr) && written == length && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (!flushed) {
-        DeleteFileW(tmp.c_str());
-        AppendLog(L"SettingsStore: could not flush settings; kept the previous file.");
-        return;
-    }
-    bool moved = false;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            moved = true;
-            break;
+    std::string out;
+    out.reserve(512);
+    auto appendStr = [&](std::string_view k, std::string_view v) {
+        out.append(k);
+        out.push_back('=');
+        out.append(v);
+        out.push_back('\n');
+    };
+    auto appendBool = [&](std::string_view k, bool v) {
+        appendStr(k, v ? "1" : "0");
+    };
+    auto appendInt = [&](std::string_view k, int v) {
+        char num[16];
+        const auto res = std::to_chars(num, num + sizeof(num), v);
+        if (res.ec == std::errc()) {
+            appendStr(k, std::string_view(num, static_cast<size_t>(res.ptr - num)));
         }
-        if (attempt < 2) Sleep(20);
-    }
-    if (!moved) {
-        AppendLog(L"SettingsStore: MoveFileExW failed to commit settings.ini after retries.");
-        std::error_code ec;
-        fs::remove(tmp, ec);
+    };
+
+    appendStr("language", WideToUtf8(s.language));
+    appendBool("autoStart", s.autoStart);
+    appendBool("mute", s.mute);
+    appendInt("volume", std::clamp(s.volume, 0, 100));
+    appendBool("pauseOnFullscreen", s.pauseOnFullscreen);
+    appendBool("pauseOnMaximized", s.pauseOnMaximized);
+    appendBool("pauseOnBattery", s.pauseOnBattery);
+    appendStr("activeWallpaper", WideToUtf8(s.activeWallpaper));
+    appendBool("taskbarEnabled", s.taskbarEnabled);
+    appendInt("taskbarDesktopStyle", std::clamp(s.taskbarDesktopStyle, 0, 3));
+    appendInt("taskbarMaximizedStyle", std::clamp(s.taskbarMaximizedStyle, 0, 3));
+    appendInt("taskbarStartStyle", std::clamp(s.taskbarStartStyle, 0, 3));
+    appendInt("taskbarIconStyle", std::clamp(s.taskbarIconStyle, 0, 2));
+    appendBool("taskbarDynamicMaximized", s.taskbarDynamicMaximized);
+    appendBool("taskbarDynamicStart", s.taskbarDynamicStart);
+    appendBool("taskbarHideLine", s.taskbarHideLine);
+
+    if (!WriteAtomicTextFile(GetConfigFile(), out, true)) {
+        AppendLog(L"SettingsStore: failed to commit settings.ini; kept the previous file.");
     }
 }
 
@@ -343,13 +401,26 @@ void AppendLog(const std::wstring& msg) {
         auto oldLog = GetLogsDir() / L"leapaper.log.old";
         MoveFileExW(logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
-    std::ofstream out(logPath, std::ios::binary | std::ios::app);
-    if (!out.is_open()) return;
+    HANDLE file = CreateFileW(
+        logPath.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);
     char ts[32];
-    std::snprintf(ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    out << ts << WideToUtf8(msg) << "\n";
+    const int tsLen = std::snprintf(
+        ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string line;
+    const std::string body = WideToUtf8(msg);
+    line.reserve(static_cast<size_t>(tsLen > 0 ? tsLen : 0) + body.size() + 1);
+    if (tsLen > 0) line.append(ts, static_cast<size_t>(tsLen));
+    line.append(body);
+    line.push_back('\n');
+    DWORD written = 0;
+    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    CloseHandle(file);
 }
 
 } // namespace leapaper

@@ -3,7 +3,6 @@
 #include <shellapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
-#include <sstream>
 
 namespace leapaper {
 
@@ -76,14 +75,16 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
             wingetIds.push_back(L"9N5TDP8VCMHS");
         }
         if (IsWingetAvailable()) {
-            std::wstringstream cmd;
-            cmd << L"-NoExit -Command \"";
+            std::wstring cmd;
+            cmd.reserve(256);
+            cmd += L"-NoExit -Command \"";
             for (const auto& id : wingetIds) {
-                cmd << L"winget install --id " << id
-                    << L" --source msstore --accept-package-agreements --accept-source-agreements; ";
+                cmd += L"winget install --id ";
+                cmd += id;
+                cmd += L" --source msstore --accept-package-agreements --accept-source-agreements; ";
             }
-            cmd << L"Write-Host 'Done! Please click Check Codecs again.'\"";
-            ShellExecuteW(nullptr, L"open", L"powershell.exe", cmd.str().c_str(), nullptr, SW_SHOWNORMAL);
+            cmd += L"Write-Host 'Done! Please click Check Codecs again.'\"";
+            ShellExecuteW(nullptr, L"open", L"powershell.exe", cmd.c_str(), nullptr, SW_SHOWNORMAL);
         } else {
             // Fallback for LTSC or minimal Windows editions without winget
             for (const auto& id : wingetIds) {

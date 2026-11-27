@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <memory>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -148,17 +148,30 @@ public:
         return _importCancelFlag;
     }
     bool IsImportDestPending(const fs::path& dest) const override {
-        auto it = _pendingImportDests.find(NormalizePathKey(dest));
-        return it != _pendingImportDests.end() && it->second > 0;
+        const std::wstring key = NormalizePathKey(dest);
+        for (const auto& [k, count] : _pendingImportDests) {
+            if (k == key) return count > 0;
+        }
+        return false;
     }
     void ReserveImportDest(const fs::path& dest) override {
-        ++_pendingImportDests[NormalizePathKey(dest)];
+        const std::wstring key = NormalizePathKey(dest);
+        for (auto& [k, count] : _pendingImportDests) {
+            if (k == key) {
+                ++count;
+                return;
+            }
+        }
+        _pendingImportDests.emplace_back(key, 1u);
     }
     void ReleaseImportDest(const fs::path& dest) override {
-        auto it = _pendingImportDests.find(NormalizePathKey(dest));
-        if (it != _pendingImportDests.end()) {
-            if (it->second <= 1) _pendingImportDests.erase(it);
-            else --it->second;
+        const std::wstring key = NormalizePathKey(dest);
+        for (auto it = _pendingImportDests.begin(); it != _pendingImportDests.end(); ++it) {
+            if (it->first == key) {
+                if (it->second <= 1u) _pendingImportDests.erase(it);
+                else --it->second;
+                return;
+            }
         }
     }
     void TrackImportThread(HANDLE hThread) override {
@@ -288,6 +301,7 @@ public:
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
+            _resumePollActive = false;
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
             KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
             if (_sessionRegistered) {
@@ -613,7 +627,7 @@ private:
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
             _player.TrimGpuMemory();
         } else if (paused && HasActiveWallpaper() && !_pauseApplied) {
-            SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 10000, nullptr);
+            SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr);
         } else if (!paused) {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
         }
@@ -623,11 +637,15 @@ private:
         UpdateTrayIconAndTip();
         SyncHealthWatchdog();
         const bool needWindowPoll = _settings.pauseOnFullscreen || _settings.pauseOnMaximized;
-        if (HasActiveWallpaper() && _autoPaused && !_pausedByBattery && !_manualPaused &&
-            !_sessionLocked && !_systemSuspended && needWindowPoll) {
-            SetTimer(_trayHwnd, TIMER_RESUME_POLL, 3000, nullptr);
-        } else {
-            KillTimer(_trayHwnd, TIMER_RESUME_POLL);
+        const bool wantResumePoll = HasActiveWallpaper() && _autoPaused && !_pausedByBattery && !_manualPaused &&
+                                    !_sessionLocked && !_systemSuspended && needWindowPoll;
+        if (wantResumePoll != _resumePollActive) {
+            if (wantResumePoll) {
+                _resumePollActive = (SetTimer(_trayHwnd, TIMER_RESUME_POLL, 3000, nullptr) != 0);
+            } else {
+                KillTimer(_trayHwnd, TIMER_RESUME_POLL);
+                _resumePollActive = false;
+            }
         }
         SyncAutoPauseHooks();
     }
@@ -1056,7 +1074,7 @@ private:
     std::shared_ptr<BOOL> _importCancelFlag;
     fs::path _activeImportSrc;
     std::vector<HANDLE> _importThreads;
-    std::unordered_map<std::wstring, uint32_t> _pendingImportDests;
+    std::vector<std::pair<std::wstring, uint32_t>> _pendingImportDests;
     HICON _lastTrayIcon = nullptr;
     std::wstring _lastTrayLang;
     std::wstring _lastPlayableWallpaper;
@@ -1077,6 +1095,7 @@ private:
     bool _preferencesDirty = false;
     bool _pauseApplied = false;
     bool _evalPending = false;
+    bool _resumePollActive = false;
     bool _autoPauseHooksActive = false;
     bool _trayIconAdded = false;
     bool _shutdownDone = false;

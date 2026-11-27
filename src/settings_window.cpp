@@ -10,7 +10,6 @@
 #include <iterator>
 #include <memory>
 #include <cwchar>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -1327,17 +1326,15 @@ void SettingsWindow::UpdateCodecStatusLabel() {
         setInstallEnabled(_btnInstallCodec, false);
         return;
     }
-    std::wstringstream ss;
-    ss << Tr("CodecMissingPrefix", lang);
+    std::wstring text = Tr("CodecMissingPrefix", lang);
     bool first = true;
     for (const auto& c : _lastCodecResult.codecs) {
         if (!c.installed) {
-            if (!first) ss << L", ";
-            ss << c.name;
+            if (!first) text += L", ";
+            text += c.name;
             first = false;
         }
     }
-    const std::wstring text = ss.str();
     SetTextIfChanged(_lblCodecStatus, text.c_str());
     setInstallEnabled(_btnInstallCodec, true);
 }
@@ -1629,6 +1626,7 @@ void SettingsWindow::ResetChildHandles() {
     _lblSecCodec = _btnCheckCodec = _btnInstallCodec = _lblCodecStatus = nullptr;
     _lblSecGeneral = _chkAutoStart = nullptr;
     _tabStops.clear();
+    _tabStops.shrink_to_fit();
     _lastFocus = nullptr;
     _hotCombo = nullptr;
     _fontLang.clear();

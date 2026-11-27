@@ -5,8 +5,6 @@
 #include <filesystem>
 #include <memory>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 struct IAppVisibility;
@@ -68,8 +66,9 @@ public:
 
 private:
     struct MonitorInfo {
+        HMONITOR monitor = nullptr;
         HWND taskbarWindow = nullptr;
-        std::unordered_set<HWND> maximizedWindows;
+        std::vector<HWND> maximizedWindows;
     };
 
     struct Appearance {
@@ -97,6 +96,8 @@ private:
                       std::span<const TapMonitorEntry> monitorEntries = {});
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
 
+    MonitorInfo* FindTaskbar(HMONITOR mon);
+    const MonitorInfo* FindTaskbar(HMONITOR mon) const;
     void InsertTaskbar(HMONITOR mon, HWND hwnd);
     bool InsertWindow(HWND hwnd, bool refresh);
     bool RemoveWindowFromAll(HWND hwnd, bool refresh);
@@ -168,7 +169,7 @@ private:
     bool _startGuardTimerActive = false;
     bool _reassertTimerActive = false;
 
-    std::unordered_map<HMONITOR, MonitorInfo> _taskbars;
+    std::vector<MonitorInfo> _taskbars;
     IAppVisibility* _appVisibility = nullptr;
     DWORD _appVisibilityCookie = 0;
 };

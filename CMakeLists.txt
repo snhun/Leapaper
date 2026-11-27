@@ -35,6 +35,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+if (MSVC)
+    # Strip CMake's default /GR and Release /O2 so /GR- and /O1 apply cleanly without D9025 warnings.
+    string(REGEX REPLACE "(^| )/GR( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    string(REGEX REPLACE "(^| )/O2( |$)" " " CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+endif()
+
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/resources/leapaper.manifest.in"
     "${CMAKE_CURRENT_BINARY_DIR}/leapaper.manifest"
@@ -69,7 +75,7 @@ target_compile_definitions(Leapaper PRIVATE
 )
 
 if (MSVC)
-    target_compile_options(Leapaper PRIVATE /utf-8 /W3 /permissive- $<$<CONFIG:Release>:/Os /GL /Gy /Gw>)
+    target_compile_options(Leapaper PRIVATE /utf-8 /W3 /permissive- /GR- /Zc:inline $<$<CONFIG:Release>:/O1 /GL /Gy /Gw>)
     target_link_options(Leapaper PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
 endif()
 
@@ -109,7 +115,7 @@ target_compile_definitions(LeapaperTaskbarTAP PRIVATE
 )
 
 if (MSVC)
-    target_compile_options(LeapaperTaskbarTAP PRIVATE /utf-8 /W3 /permissive- $<$<CONFIG:Release>:/Os /GL /Gy /Gw>)
+    target_compile_options(LeapaperTaskbarTAP PRIVATE /utf-8 /W3 /permissive- /GR- /Zc:inline $<$<CONFIG:Release>:/O1 /GL /Gy /Gw>)
     target_link_options(LeapaperTaskbarTAP PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
 endif()
 

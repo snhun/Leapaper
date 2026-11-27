@@ -7,11 +7,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cwctype>
-#include <fstream>
 #include <mutex>
-#include <unordered_map>
+#include <string_view>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 
@@ -154,7 +153,14 @@ namespace {
 
 static std::mutex g_cropCacheMtx;
 static bool g_cropCacheLoaded = false;
-static std::unordered_map<std::string, MFVideoNormalizedRect> g_cropCache;
+static std::vector<std::pair<std::string, MFVideoNormalizedRect>> g_cropCache;
+
+static auto FindCropCacheEntryLocked(std::string_view key) {
+    for (auto it = g_cropCache.begin(); it != g_cropCache.end(); ++it) {
+        if (it->first == key) return it;
+    }
+    return g_cropCache.end();
+}
 
 static std::string BuildCropCacheKey(const std::wstring& path) {
     namespace fs = std::filesystem;
@@ -183,27 +189,39 @@ static void EnsureCropCacheLoadedLocked() {
     if (g_cropCacheLoaded) return;
     g_cropCacheLoaded = true;
     auto cacheFile = GetDataRoot() / L"config" / L"crop_cache.ini";
-    std::ifstream in(cacheFile, std::ios::binary);
-    if (!in.is_open()) return;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        auto eq = line.rfind('=');
-        if (eq == std::string::npos) continue;
-        std::string key = line.substr(0, eq);
-        auto parseFloat = [](const char* p, const char* end, float& outVal) -> const char* {
-            auto res = std::from_chars(p, end, outVal);
-            return (res.ec == std::errc()) ? res.ptr : nullptr;
-        };
-        const char* cur = line.c_str() + eq + 1;
-        const char* end = line.c_str() + line.size();
+    std::string content;
+    if (!ReadSmallTextFile(cacheFile, content)) return;
+
+    auto parseFloat = [](const char* p, const char* end, float& outVal) -> const char* {
+        auto res = std::from_chars(p, end, outVal);
+        return (res.ec == std::errc()) ? res.ptr : nullptr;
+    };
+
+    std::string_view rest(content);
+    while (!rest.empty()) {
+        const size_t nl = rest.find('\n');
+        std::string_view line = (nl == std::string_view::npos) ? rest : rest.substr(0, nl);
+        if (nl == std::string_view::npos) rest = {};
+        else rest.remove_prefix(nl + 1);
+
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        const size_t eq = line.rfind('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string_view key = line.substr(0, eq);
+        const char* cur = line.data() + eq + 1;
+        const char* end = line.data() + line.size();
         float l = 0.0f, t = 0.0f, r = 1.0f, b = 1.0f;
         if ((cur = parseFloat(cur, end, l)) && cur < end && *cur == ',' &&
             (cur = parseFloat(cur + 1, end, t)) && cur < end && *cur == ',' &&
             (cur = parseFloat(cur + 1, end, r)) && cur < end && *cur == ',' &&
             (cur = parseFloat(cur + 1, end, b)) &&
             l >= 0.0f && t >= 0.0f && r <= 1.0f && b <= 1.0f && (r - l) > 0.2f && (b - t) > 0.2f) {
-            g_cropCache[key] = MFVideoNormalizedRect{ l, t, r, b };
+            const MFVideoNormalizedRect rect{ l, t, r, b };
+            if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
+                it->second = rect;
+            } else if (g_cropCache.size() < 256) {
+                g_cropCache.emplace_back(std::string(key), rect);
+            }
         }
     }
 }
@@ -213,7 +231,7 @@ static bool LookupCropCache(const std::wstring& path, MFVideoNormalizedRect& out
     if (key.empty()) return false;
     std::lock_guard<std::mutex> lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
-    auto it = g_cropCache.find(key);
+    auto it = FindCropCacheEntryLocked(key);
     if (it == g_cropCache.end()) return false;
     outRect = it->second;
     return true;
@@ -224,59 +242,42 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
     if (key.empty()) return;
     std::lock_guard<std::mutex> lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
-    if (auto it = g_cropCache.find(key); it != g_cropCache.end()) {
+    if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
         if (std::fabs(it->second.left - rect.left) < 1e-5f &&
             std::fabs(it->second.top - rect.top) < 1e-5f &&
             std::fabs(it->second.right - rect.right) < 1e-5f &&
             std::fabs(it->second.bottom - rect.bottom) < 1e-5f) {
             return;
         }
-    } else if (g_cropCache.size() >= 256) {
-        g_cropCache.erase(g_cropCache.begin());
-    }
-    g_cropCache[key] = rect;
-    auto cacheFile = GetDataRoot() / L"config" / L"crop_cache.ini";
-    auto tmpFile = cacheFile;
-    tmpFile += L".tmp";
-    {
-        std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) return;
-        auto formatFloat = [](char* dst, char* end, float v) -> char* {
-            auto res = std::to_chars(dst, end, v, std::chars_format::fixed, 5);
-            return (res.ec == std::errc()) ? res.ptr : nullptr;
-        };
-        char buf[96];
-        for (const auto& [k, r] : g_cropCache) {
-            char* cur = buf;
-            char* end = buf + sizeof(buf) - 1;
-            if ((cur = formatFloat(cur, end, r.left)) && cur < end && (*cur++ = ',') &&
-                (cur = formatFloat(cur, end, r.top)) && cur < end && (*cur++ = ',') &&
-                (cur = formatFloat(cur, end, r.right)) && cur < end && (*cur++ = ',') &&
-                (cur = formatFloat(cur, end, r.bottom))) {
-                *cur = '\0';
-                out << k << "=" << buf << "\n";
-            }
+        it->second = rect;
+    } else {
+        if (g_cropCache.size() >= 256) {
+            g_cropCache.erase(g_cropCache.begin());
         }
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            std::error_code ec;
-            std::filesystem::remove(tmpFile, ec);
-            return;
+        g_cropCache.emplace_back(std::move(key), rect);
+    }
+
+    auto formatFloat = [](char* dst, char* end, float v) -> char* {
+        auto res = std::to_chars(dst, end, v, std::chars_format::fixed, 5);
+        return (res.ec == std::errc()) ? res.ptr : nullptr;
+    };
+    std::string out;
+    out.reserve(g_cropCache.size() * 72);
+    char buf[96];
+    for (const auto& [k, r] : g_cropCache) {
+        char* cur = buf;
+        char* end = buf + sizeof(buf);
+        if ((cur = formatFloat(cur, end, r.left)) && cur < end && (*cur++ = ',') &&
+            (cur = formatFloat(cur, end, r.top)) && cur < end && (*cur++ = ',') &&
+            (cur = formatFloat(cur, end, r.right)) && cur < end && (*cur++ = ',') &&
+            (cur = formatFloat(cur, end, r.bottom))) {
+            out.append(k);
+            out.push_back('=');
+            out.append(buf, static_cast<size_t>(cur - buf));
+            out.push_back('\n');
         }
     }
-    bool moved = false;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (MoveFileExW(tmpFile.c_str(), cacheFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            moved = true;
-            break;
-        }
-        if (attempt < 2) Sleep(20);
-    }
-    if (!moved) {
-        std::error_code ec;
-        std::filesystem::remove(tmpFile, ec);
-    }
+    WriteAtomicTextFile(GetDataRoot() / L"config" / L"crop_cache.ini", out, false);
 }
 
 // Classify a BGRA32 or NV12 luma pixel as solid black or solid white letterbox/pillarbox bar

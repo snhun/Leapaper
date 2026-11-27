@@ -66,7 +66,7 @@ constexpr StrEntry kStrings[] = {
     {"TbIconLight", L"浅色", L"Light"},
     {"TbIconDark", L"深色", L"Dark"},
     {"OptTbMaxEffect", L"最大化时样式：", L"Style when maximized:"},
-    {"OptTbStartEffect", L"打开菜单时切换：", L"Switch when menu opens:"},
+    {"OptTbStartEffect", L"打开菜单时样式：", L"Style when menu opens:"},
     // Style names are shared with the tray submenu; keep them short enough for a menu item.
     {"TbStyleNormal", L"系统默认", L"System default"},                                // [shared]
     {"TbStyleClear", L"完全透明", L"Transparent"},                                    // [shared]

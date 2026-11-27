@@ -15,14 +15,14 @@ inline bool IsWindowCloakedAttr(HWND hwnd) {
 inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap) {
     if (!pid || !outName || outCap == 0) return false;
 
-    // Lock-free per-thread 64-entry PID -> base name cache (5s TTL to avoid stale PID reuse)
+    // Lock-free per-thread 32-entry PID -> base name cache (5s TTL to avoid stale PID reuse)
     struct PidCacheEntry {
         DWORD pid = 0;
         ULONGLONG expireTick = 0;
         bool valid = false;
-        wchar_t name[128]{};
+        wchar_t name[64]{};
     };
-    static constexpr size_t kCacheSize = 64;
+    static constexpr size_t kCacheSize = 32;
     static constexpr ULONGLONG kCacheTtlMs = 5000u;
     thread_local PidCacheEntry cache[kCacheSize]{};
     thread_local size_t nextEvict = 0;
@@ -47,14 +47,14 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
 
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     bool ok = false;
-    wchar_t baseBuf[128]{};
+    wchar_t baseBuf[64]{};
     if (proc) {
         wchar_t path[512]{};
         DWORD sz = 512;
         if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
             const wchar_t* base = wcsrchr(path, L'\\');
             const wchar_t* name = base ? (base + 1) : path;
-            const errno_t err = wcsncpy_s(baseBuf, 128, name, _TRUNCATE);
+            const errno_t err = wcsncpy_s(baseBuf, 64, name, _TRUNCATE);
             ok = (err == 0 || err == STRUNCATE);
         }
         CloseHandle(proc);
@@ -72,7 +72,7 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
     cache[slot].expireTick = now + kCacheTtlMs;
     cache[slot].valid = ok;
     if (ok) {
-        wcsncpy_s(cache[slot].name, 128, baseBuf, _TRUNCATE);
+        wcsncpy_s(cache[slot].name, 64, baseBuf, _TRUNCATE);
         const errno_t err = wcsncpy_s(outName, outCap, baseBuf, _TRUNCATE);
         return err == 0 || err == STRUNCATE;
     }
@@ -82,8 +82,8 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
 
 inline bool IsProcessImageName(DWORD pid, const wchar_t* targetExe) {
     if (!pid || !targetExe) return false;
-    wchar_t name[128]{};
-    return QueryProcessImageBaseName(pid, name, 128) && (_wcsicmp(name, targetExe) == 0);
+    wchar_t name[64]{};
+    return QueryProcessImageBaseName(pid, name, 64) && (_wcsicmp(name, targetExe) == 0);
 }
 
 inline bool IsZeroAlphaLayeredWindow(HWND hwnd, LONG_PTR exStyle) {
@@ -124,8 +124,8 @@ inline bool IsIgnoredOverlayProcess(HWND hwnd, const wchar_t* cls) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return false;
-    wchar_t name[128]{};
-    if (!QueryProcessImageBaseName(pid, name, 128)) return false;
+    wchar_t name[64]{};
+    if (!QueryProcessImageBaseName(pid, name, 64)) return false;
     if (_wcsicmp(name, L"explorer.exe") == 0) {
         return (!cls || wcscmp(cls, L"CabinetWClass") != 0);
     }

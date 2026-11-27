@@ -21,12 +21,12 @@
 #include <windows.ui.xaml.media.h>
 #include <windows.ui.xaml.shapes.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <atomic>
 #include <cwchar>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -103,6 +103,45 @@ static bool IsDeadObjectHr(HRESULT hr) {
            hr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) ||
            hr == E_HANDLE;
 }
+
+// Compact contiguous map for tiny Explorer collections (1-8 monitors/threads): avoids hash-table
+// heap buckets inside explorer.exe and eliminates std::_Hash template bloat from the TAP DLL.
+template <typename K, typename V>
+class SmallMap {
+public:
+    using Storage = std::vector<std::pair<K, V>>;
+    using iterator = typename Storage::iterator;
+    using const_iterator = typename Storage::const_iterator;
+
+    iterator begin() { return _items.begin(); }
+    iterator end() { return _items.end(); }
+    const_iterator begin() const { return _items.begin(); }
+    const_iterator end() const { return _items.end(); }
+    size_t size() const { return _items.size(); }
+    void clear() { _items.clear(); }
+
+    iterator find(const K& key) {
+        for (auto it = _items.begin(); it != _items.end(); ++it) {
+            if (it->first == key) return it;
+        }
+        return _items.end();
+    }
+    const_iterator find(const K& key) const {
+        for (auto it = _items.begin(); it != _items.end(); ++it) {
+            if (it->first == key) return it;
+        }
+        return _items.end();
+    }
+    V& operator[](const K& key) {
+        if (auto it = find(key); it != _items.end()) return it->second;
+        _items.emplace_back(key, V{});
+        return _items.back().second;
+    }
+    iterator erase(iterator it) { return _items.erase(it); }
+
+private:
+    Storage _items;
+};
 
 template <typename T>
 static void CloseAndResetComPtr(ComPtr<T>& ptr) {
@@ -455,10 +494,13 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
 
     ComPtr<BlurEffectNode> floodNode;
     floodNode.Attach(new BlurEffectNode(CLSID_D2D1Flood));
+    // CLSID_D2D1Flood forwards raw channels into D2D1_COMPOSITE_MODE_SOURCE_OVER, which expects premultiplied RGBA.
     if (darkFrost) {
-        floodNode->AddProperty(MakeColor4Prop(pv, 20.0f / 255.0f, 24.0f / 255.0f, 32.0f / 255.0f, 0.60f));
+        constexpr float a = 0.40f;
+        floodNode->AddProperty(MakeColor4Prop(pv, (20.0f / 255.0f) * a, (24.0f / 255.0f) * a, (32.0f / 255.0f) * a, a));
     } else {
-        floodNode->AddProperty(MakeColor4Prop(pv, 242.0f / 255.0f, 245.0f / 255.0f, 252.0f / 255.0f, 0.64f));
+        constexpr float a = 0.44f;
+        floodNode->AddProperty(MakeColor4Prop(pv, (242.0f / 255.0f) * a, (245.0f / 255.0f) * a, (252.0f / 255.0f) * a, a));
     }
     ComPtr<WGE::IGraphicsEffectSource> floodSrc;
     floodNode.As(&floodSrc);
@@ -830,8 +872,8 @@ public:
         auto factories = GetUiFactoriesForCurrentThread();
         if (!factories) return;
 
-        std::unordered_map<InstanceHandle, uint64_t> rootMonitorMap;
-        std::unordered_map<InstanceHandle, uint64_t> rootTaskbarMap;
+        SmallMap<InstanceHandle, uint64_t> rootMonitorMap;
+        SmallMap<InstanceHandle, uint64_t> rootTaskbarMap;
         for (const auto& entry : rootsRef) {
             if (entry->islandHwnd && (st.forceNonce != entry->lastForceNonce || entry->monitorId == 0 || entry->taskbarHwnd == 0)) {
                 uint64_t refreshedTb = 0;
@@ -854,7 +896,10 @@ public:
             }
         };
 
-        std::unordered_set<InstanceHandle> themeChangedRoots;
+        std::vector<InstanceHandle> themeChangedRoots;
+        auto hasThemeChangedRoot = [&](InstanceHandle key) {
+            return key != 0 && std::find(themeChangedRoots.begin(), themeChangedRoots.end(), key) != themeChangedRoots.end();
+        };
         std::vector<InstanceHandle> deadRoots;
         std::vector<InstanceHandle> deadFills;
         std::vector<InstanceHandle> deadStrokes;
@@ -870,7 +915,7 @@ public:
             }
             for (const auto& entry : strokesRef) {
                 syncTargetIds(entry);
-                if (!ApplyStrokeOnUiThread(*entry, st, *factories)) {
+                if (!ApplyStrokeOnUiThread(*entry, st, *factories, true)) {
                     deadStrokes.push_back(entry->key);
                 }
             }
@@ -885,20 +930,21 @@ public:
                 bool themeChanged = false;
                 if (!ApplyThemeRootOnUiThread(*entry, st, *factories, themeChanged)) {
                     deadRoots.push_back(entry->key);
-                } else if (themeChanged) {
-                    themeChangedRoots.insert(entry->key);
+                } else if (themeChanged && !hasThemeChangedRoot(entry->key)) {
+                    themeChangedRoots.push_back(entry->key);
                 }
             }
             for (const auto& entry : fillsRef) {
                 syncTargetIds(entry);
-                const bool rootThemeChanged = (entry->themeRootKey != 0 && themeChangedRoots.count(entry->themeRootKey) != 0);
+                const bool rootThemeChanged = hasThemeChangedRoot(entry->themeRootKey);
                 if (!ApplyFillOnUiThread(*entry, st, *factories, rootThemeChanged)) {
                     deadFills.push_back(entry->key);
                 }
             }
             for (const auto& entry : strokesRef) {
                 syncTargetIds(entry);
-                if (!ApplyStrokeOnUiThread(*entry, st, *factories)) {
+                const bool rootThemeChanged = hasThemeChangedRoot(entry->themeRootKey);
+                if (!ApplyStrokeOnUiThread(*entry, st, *factories, rootThemeChanged)) {
                     deadStrokes.push_back(entry->key);
                 }
             }
@@ -1838,13 +1884,17 @@ private:
         return true;
     }
 
-    static bool ApplyStrokeOnUiThread(StrokeEntry& entry, const leapaper::TapSharedState& st, UiThreadFactories& factories) {
+    static bool ApplyStrokeOnUiThread(
+        StrokeEntry& entry,
+        const leapaper::TapSharedState& st,
+        UiThreadFactories& factories,
+        bool forceRefresh) {
         if (!entry.ui) return false;
         uint32_t effStyle = leapaper::TAP_STYLE_NORMAL;
         uint32_t effBorder = 1;
         ResolveMonitorAppearance(st, entry.taskbarHwnd, entry.monitorId, effStyle, effBorder);
         const int wantShow = (effBorder != 0) ? 1 : 0;
-        const bool forced = (st.forceNonce != entry.lastForceNonce);
+        const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
         if (!forced && !st.hostExiting && !st.restoreAll && entry.lastWantShow == wantShow) return true;
         const HRESULT hr = wantShow ? entry.originalOpacity.Restore()
             : ApplyOpacity(entry.ui.Get(), entry.originalOpacity, factories, 0.0);
@@ -2087,13 +2137,13 @@ private:
     ComPtr<IVisualTreeService3> _vts;
 
     std::mutex _mtx;
-    std::unordered_map<DWORD, HWND> _uiWindows;
-    std::unordered_map<InstanceHandle, InstanceHandle> _handleToKey;
-    std::unordered_map<InstanceHandle, std::shared_ptr<FillEntry>> _fills;
-    std::unordered_map<InstanceHandle, std::shared_ptr<StrokeEntry>> _strokes;
-    std::unordered_map<InstanceHandle, std::shared_ptr<ThemeRootEntry>> _themeRoots;
-    std::unordered_map<DWORD, PendingDrops> _pendingDrops;
-    std::unordered_map<DWORD, std::shared_ptr<UiThreadFactories>> _uiFactories;
+    SmallMap<DWORD, HWND> _uiWindows;
+    SmallMap<InstanceHandle, InstanceHandle> _handleToKey;
+    SmallMap<InstanceHandle, std::shared_ptr<FillEntry>> _fills;
+    SmallMap<InstanceHandle, std::shared_ptr<StrokeEntry>> _strokes;
+    SmallMap<InstanceHandle, std::shared_ptr<ThemeRootEntry>> _themeRoots;
+    SmallMap<DWORD, PendingDrops> _pendingDrops;
+    SmallMap<DWORD, std::shared_ptr<UiThreadFactories>> _uiFactories;
 
     std::mutex _ipcMtx;
     HANDLE _ipcMap = nullptr;

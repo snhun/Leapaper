@@ -39,6 +39,23 @@ static bool IsExplorerWindow(HWND hwnd) {
     return IsProcessImageName(pid, L"explorer.exe");
 }
 
+static bool ContainsHwnd(const std::vector<HWND>& vec, HWND hwnd) {
+    return std::find(vec.begin(), vec.end(), hwnd) != vec.end();
+}
+
+static bool InsertHwnd(std::vector<HWND>& vec, HWND hwnd) {
+    if (ContainsHwnd(vec, hwnd)) return false;
+    vec.push_back(hwnd);
+    return true;
+}
+
+static bool EraseHwnd(std::vector<HWND>& vec, HWND hwnd) {
+    auto it = std::find(vec.begin(), vec.end(), hwnd);
+    if (it == vec.end()) return false;
+    vec.erase(it);
+    return true;
+}
+
 struct AutoHideMonitorCtx {
     HWND target = nullptr;
     HMONITOR found = nullptr;
@@ -498,9 +515,10 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         }
     }
 
+    const DWORD selfPid = GetCurrentProcessId();
     if (!force &&
         st->version == kTapIpcVersion &&
-        st->hostPid == GetCurrentProcessId() &&
+        st->hostPid == selfPid &&
         st->sessionId == _tapSessionId &&
         st->expectedTapHash == _tapDllHash &&
         st->enabled == nextEnabled &&
@@ -526,7 +544,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->generation), static_cast<LONG>(nextEven - 1u));
     MemoryBarrier();
     st->version         = kTapIpcVersion;
-    st->hostPid         = GetCurrentProcessId();
+    st->hostPid         = selfPid;
     st->hostHwnd        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(_ownerHwnd));
     st->sessionId       = _tapSessionId;
     st->expectedTapHash = _tapDllHash;
@@ -815,13 +833,13 @@ bool TaskbarManager::IsStartOrShellTransientWindow(HWND hwnd) const {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return false;
-    wchar_t name[128]{};
-    return QueryProcessImageBaseName(pid, name, 128) && IsShellHostProcessName(name);
+    wchar_t name[64]{};
+    return QueryProcessImageBaseName(pid, name, 64) && IsShellHostProcessName(name);
 }
 
 bool TaskbarManager::PruneInvalidMaximizedWindows() {
     bool anyBecameEmpty = false;
-    for (auto& [mon, info] : _taskbars) {
+    for (auto& info : _taskbars) {
         const bool wasNonEmpty = !info.maximizedWindows.empty();
         for (auto it = info.maximizedWindows.begin(); it != info.maximizedWindows.end(); ) {
             HWND w = *it;
@@ -959,7 +977,7 @@ void TaskbarManager::TickKeepAlive() {
     if (SyncExplorerTapState(true)) return;
 
     bool missingTaskbar = _taskbars.empty();
-    for (const auto& [mon, info] : _taskbars) {
+    for (const auto& info : _taskbars) {
         if (!IsWindow(info.taskbarWindow)) {
             missingTaskbar = true;
             break;
@@ -976,7 +994,7 @@ void TaskbarManager::SyncDynamicSubscriptions() {
     const bool needStart = _config.enabled && _config.dynamicStart && !_sessionLocked;
 
     if (!needMaxHooks) {
-        for (auto& [mon, info] : _taskbars) {
+        for (auto& info : _taskbars) {
             info.maximizedWindows.clear();
         }
     }
@@ -1116,8 +1134,27 @@ HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd) const {
     return MonitorFromWindow(taskbarHwnd, MONITOR_DEFAULTTONEAREST);
 }
 
+TaskbarManager::MonitorInfo* TaskbarManager::FindTaskbar(HMONITOR mon) {
+    for (auto& info : _taskbars) {
+        if (info.monitor == mon) return &info;
+    }
+    return nullptr;
+}
+
+const TaskbarManager::MonitorInfo* TaskbarManager::FindTaskbar(HMONITOR mon) const {
+    for (const auto& info : _taskbars) {
+        if (info.monitor == mon) return &info;
+    }
+    return nullptr;
+}
+
 void TaskbarManager::InsertTaskbar(HMONITOR mon, HWND hwnd) {
-    _taskbars[mon] = MonitorInfo{ hwnd, {} };
+    if (auto* existing = FindTaskbar(mon)) {
+        existing->taskbarWindow = hwnd;
+        existing->maximizedWindows.clear();
+        return;
+    }
+    _taskbars.push_back(MonitorInfo{ mon, hwnd, {} });
 }
 
 void TaskbarManager::ResetState(bool attach) {
@@ -1173,8 +1210,8 @@ void TaskbarManager::ResetState(bool attach) {
 }
 
 bool TaskbarManager::IsTrackedMaximized(HWND hwnd) const {
-    for (const auto& [mon, info] : _taskbars) {
-        if (info.maximizedWindows.count(hwnd) != 0) return true;
+    for (const auto& info : _taskbars) {
+        if (ContainsHwnd(info.maximizedWindows, hwnd)) return true;
     }
     return false;
 }
@@ -1208,7 +1245,7 @@ BOOL CALLBACK TaskbarManager::EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam)
 }
 
 void TaskbarManager::ScanMaximizedWindows() {
-    for (auto& [mon, info] : _taskbars) {
+    for (auto& info : _taskbars) {
         info.maximizedWindows.clear();
     }
     _showingDesktop = false;
@@ -1249,13 +1286,13 @@ bool TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
     const HMONITOR mon = maximized ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
 
     bool anyTransition = false;
-    for (auto& [tbMon, info] : _taskbars) {
+    for (auto& info : _taskbars) {
         const bool wasEmpty = info.maximizedWindows.empty();
         bool changed = false;
-        if (maximized && tbMon == mon) {
-            changed = info.maximizedWindows.insert(hwnd).second;
+        if (maximized && info.monitor == mon) {
+            changed = InsertHwnd(info.maximizedWindows, hwnd);
         } else {
-            changed = (info.maximizedWindows.erase(hwnd) > 0);
+            changed = EraseHwnd(info.maximizedWindows, hwnd);
         }
 
         // Only push taskbar update when empty <-> non-empty state actually transitions
@@ -1273,8 +1310,8 @@ bool TaskbarManager::InsertWindow(HWND hwnd, bool refresh) {
 bool TaskbarManager::RemoveWindowFromAll(HWND hwnd, bool refresh) {
     if (!hwnd) return false;
     bool anyBecameEmpty = false;
-    for (auto& [tbMon, info] : _taskbars) {
-        if (info.maximizedWindows.erase(hwnd) > 0 && info.maximizedWindows.empty()) {
+    for (auto& info : _taskbars) {
+        if (EraseHwnd(info.maximizedWindows, hwnd) && info.maximizedWindows.empty()) {
             anyBecameEmpty = true;
         }
     }
@@ -1295,31 +1332,31 @@ TaskbarManager::Appearance TaskbarManager::ResolveAppearance(HMONITOR mon, const
     }
     if (_config.dynamicStart && _startMenuOpen) {
         if (!_startMonitor || _startMonitor == mon) {
-            return { _config.startStyle, _config.startStyle == TaskbarStyle::Normal ? true : showLine };
+            return { _config.startStyle, showLine };
         }
     }
     if (_config.dynamicMaximized && !info.maximizedWindows.empty()) {
-        return { _config.maximizedStyle, _config.maximizedStyle == TaskbarStyle::Normal ? true : showLine };
+        return { _config.maximizedStyle, showLine };
     }
-    return { _config.desktopStyle, _config.desktopStyle == TaskbarStyle::Normal ? true : showLine };
+    return { _config.desktopStyle, showLine };
 }
 
 void TaskbarManager::RefreshAllAttributes(bool force) {
     if (_taskbars.empty() || !_tapView) return;
 
     HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    auto fallbackIt = _taskbars.find(primary);
-    if (fallbackIt == _taskbars.end()) fallbackIt = _taskbars.begin();
-    const Appearance fallbackApp = ResolveAppearance(fallbackIt->first, fallbackIt->second);
+    const MonitorInfo* fallbackInfo = FindTaskbar(primary);
+    if (!fallbackInfo) fallbackInfo = &_taskbars.front();
+    const Appearance fallbackApp = ResolveAppearance(fallbackInfo->monitor, *fallbackInfo);
 
     std::array<TapMonitorEntry, kMaxTapMonitors> monEntries{};
     size_t count = 0;
-    for (const auto& [mon, info] : _taskbars) {
-        const Appearance app = ResolveAppearance(mon, info);
+    for (const auto& info : _taskbars) {
+        const Appearance app = ResolveAppearance(info.monitor, info);
         if (count < monEntries.size()) {
             TapMonitorEntry entry{};
             entry.taskbarHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.taskbarWindow));
-            entry.monitorId   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
+            entry.monitorId   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.monitor));
             entry.style       = static_cast<uint32_t>(app.style);
             entry.showBorder  = app.showLine ? 1u : 0u;
             monEntries[count++] = entry;
@@ -1457,8 +1494,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
         if (wasMax && nowActiveMax) {
             if (_taskbars.size() <= 1) return;
             HMONITOR curMon = MonitorFromWindow(rootHwnd, MONITOR_DEFAULTTONEAREST);
-            auto itMon = _taskbars.find(curMon);
-            if (itMon != _taskbars.end() && itMon->second.maximizedWindows.count(rootHwnd) != 0) {
+            if (const auto* info = FindTaskbar(curMon); info && ContainsHwnd(info->maximizedWindows, rootHwnd)) {
                 return; // Still maximized on the same monitor; skip DWM IPC
             }
         }
