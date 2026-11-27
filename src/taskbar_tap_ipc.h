@@ -89,6 +89,11 @@ inline void FormatTapUpdateEventName(uint64_t dllHash, wchar_t* outBuf, size_t o
                static_cast<unsigned long long>(dllHash));
 }
 
+inline void FormatTapSessionRestoredEventName(uint64_t session, wchar_t* outBuf, size_t outCap) {
+    swprintf_s(outBuf, outCap, L"Local\\Leapaper_TaskbarTAP_Restore_%016llx",
+               static_cast<unsigned long long>(session));
+}
+
 inline void FormatTapReadyEventName(uint64_t dllHash, DWORD explorerPid, wchar_t* outBuf, size_t outCap) {
     if (!outBuf || outCap == 0) return;
     swprintf_s(

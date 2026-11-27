@@ -48,6 +48,10 @@ private:
     COLORREF DisabledTextColor() const;
     COLORREF AccentColor() const;
     COLORREF BorderColor() const;
+    COLORREF FieldBorderColor() const;   // outline of a drop-down field; darker than a card edge
+    // Surface behind a drop-down field: the status strip sits on the page, everything else on a card.
+    // The field itself is always card-coloured, so its rounded corners fall on the right surface.
+    COLORREF ComboSurfaceColor(HWND combo) const;
 
     void CreateControls();
     void RecreateFonts();
@@ -69,9 +73,11 @@ private:
     void ApplyTitleBarDarkMode();
     void ApplyLocalization();
     void UpdateCodecStatusLabel();
+    void UpdateMuteLabel();     // the audio switch names its own state (静音 / 音量)
     void UpdateTaskbarControlStates();
     void PaintCards(HDC hdc);
     void DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UINT itemState);
+    void PaintComboField(HWND combo, HDC hdc) const;
     void RefreshLibrary();
     void OnChooseVideo();
     void OnCheckCodecs();
@@ -90,6 +96,7 @@ private:
     HPEN _cardBorderPen = nullptr;
     HPEN _accentPen = nullptr;  // strong accent: focus rings and check marks
     HPEN _checkPen = nullptr;   // check-mark stroke (contrast against the accent fill)
+    HPEN _glyphPen = nullptr;   // soft glyphs: the combo chevron and other secondary marks
     bool _isDark = false;
     bool _syncing = false;
     bool _inModalDialog = false;
@@ -108,11 +115,13 @@ private:
 
     LayoutPlan _plan;
     HWND _lastFocus = nullptr;
+    HWND _hotCombo = nullptr;       // combo under the pointer, for its hover tint
     std::vector<HWND> _tabStops;    // keyboard order, refreshed on every control creation
     std::wstring _appliedLang;
     std::wstring _fontLang;       // language the current font set was created for
     std::vector<std::filesystem::path> _libraryFiles;
     int _libraryActiveIdx = -1;
+    int _listItemH = 0;           // measured height of one library row at the current font/DPI
     CodecCheckResult _lastCodecResult;
 
     HWND _lblStatus = nullptr, _lblLang = nullptr, _cmbLang = nullptr;
@@ -121,7 +130,7 @@ private:
     HWND _lblSecTaskbar = nullptr, _chkTbEnable = nullptr, _cmbTbDesktop = nullptr;
     HWND _chkTbDynMax = nullptr, _cmbTbMax = nullptr, _chkTbDynStart = nullptr, _cmbTbStart = nullptr;
     HWND _chkTbHideLine = nullptr, _lblTbIconStyle = nullptr, _cmbTbIconStyle = nullptr;
-    HWND _lblSecAudioPerf = nullptr, _chkMute = nullptr, _lblVol = nullptr, _trkVol = nullptr, _lblVolVal = nullptr;
+    HWND _lblSecAudioPerf = nullptr, _chkMute = nullptr, _trkVol = nullptr, _lblVolVal = nullptr;
     HWND _chkFull = nullptr, _chkMax = nullptr, _chkBat = nullptr;
     HWND _lblSecCodec = nullptr, _btnCheckCodec = nullptr, _btnInstallCodec = nullptr, _lblCodecStatus = nullptr;
     HWND _lblSecGeneral = nullptr, _chkAutoStart = nullptr;

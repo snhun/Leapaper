@@ -157,6 +157,7 @@ private:
     bool _tapPreviousNotified = false;
     HANDLE _tapReadyEvt = nullptr;
     HANDLE _tapRestoredEvt = nullptr;
+    HANDLE _tapSessionRestoredEvt = nullptr;
     HANDLE _tapStopEvt = nullptr;
     HANDLE _tapAttachThread = nullptr;
 

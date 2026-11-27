@@ -45,23 +45,30 @@ enum ControlIds : int {
 constexpr wchar_t kSettingsClass[] = L"LeapaperSettingsWindowClass";
 
 // Design metrics at 96 DPI; every value below goes through SettingsWindow::S() before use.
-// A combo's selection field is drawn with a 6 px frame around the height passed to
-// CB_SETITEMHEIGHT(-1), so a 20 px field is exactly 26 px tall on screen. The row height matches
-// that total: a checkbox, its label and the combo field then share one baseline.
+//
+// The window is a single portrait column: the cards stack in reading order and every card spans
+// the same width, so the layout only has to pick one content width and one vertical rhythm.
+// A combo's selection field is drawn by PaintComboField() and keeps the height the combo class
+// gives the closed field (kComboFieldH + the class frame), so kRowH is also the row height a
+// checkbox, its label and a picker share.
 constexpr int kMargin         = 12;   // window edge -> card edge
 constexpr int kCardPadX       = 16;   // card edge -> card content
 constexpr int kCardPadTop     = 10;
 constexpr int kCardPadBottom  = 8;
 constexpr int kCardGap        = 8;    // card -> card
 constexpr int kRowH           = 26;   // one label/checkbox/combo row (matches the field + frame)
-constexpr int kComboFieldH    = 20;   // combo selection field content (CB_SETITEMHEIGHT -1)
+constexpr int kRowGap         = 3;    // row -> row inside a card
+constexpr int kComboFieldH    = 20;   // probe height for a combo field; the real one fills kRowH
 constexpr int kComboItemH     = 24;   // combo list item
-constexpr int kComboDropH     = 120;  // combo window height: field + drop-down list
+constexpr int kComboDropH     = 148;  // combo window height: closed field + room for four options
 constexpr int kButtonH        = 28;
-constexpr int kListH          = 56;
+constexpr int kListItemH      = 22;   // library row; raised when the font needs more
+constexpr int kLibraryRows    = 5;    // the library box always shows exactly this many rows
 constexpr int kTopInset       = 10;   // window top -> status strip
 constexpr int kTopBarH        = 24;   // status strip height
 constexpr int kMinContentW    = 360;  // keeps the layout from collapsing into a narrow column
+constexpr int kSectionTitleH  = 20;   // card title line
+constexpr int kSectionGap     = 4;    // card title -> first row
 
 const wchar_t* UiFontFamily(const std::wstring& langPref) {
     // Chinese UI needs YaHei's CJK metrics; English reads better with the native Segoe UI.
@@ -144,6 +151,24 @@ void FillRectColor(HDC hdc, const RECT& rc, COLORREF color) {
     FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 
+// Percent of `b` mixed into `a`; used for the soft hover tint so it follows both themes.
+COLORREF MixColor(COLORREF a, COLORREF b, int percentB) {
+    const int w = std::clamp(percentB, 0, 100);
+    const int rest = 100 - w;
+    return RGB((GetRValue(a) * rest + GetRValue(b) * w) / 100,
+               (GetGValue(a) * rest + GetGValue(b) * w) / 100,
+               (GetBValue(a) * rest + GetBValue(b) * w) / 100);
+}
+
+void FillRoundRectColor(HDC hdc, const RECT& rc, int radius, COLORREF color) {
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(hdc, color);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+}
+
 RECT MonitorWorkArea(HWND hwnd) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -183,6 +208,7 @@ void SettingsWindow::ReleaseGdiObjects() {
     if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
     if (_accentPen)     { DeleteObject(_accentPen);     _accentPen = nullptr; }
     if (_checkPen)      { DeleteObject(_checkPen);      _checkPen = nullptr; }
+    if (_glyphPen)      { DeleteObject(_glyphPen);      _glyphPen = nullptr; }
 }
 
 COLORREF SettingsWindow::BgColor() const {
@@ -216,6 +242,18 @@ COLORREF SettingsWindow::BorderColor() const {
     return _isDark ? RGB(50, 56, 68) : RGB(222, 227, 236);
 }
 
+COLORREF SettingsWindow::FieldBorderColor() const {
+    // A field edge has to be visible on the card it sits on, so it is a step darker than the card
+    // outline; the accent replaces it only while the field owns the keyboard focus.
+    return _isDark ? RGB(74, 84, 100) : RGB(198, 205, 216);
+}
+
+COLORREF SettingsWindow::ComboSurfaceColor(HWND combo) const {
+    // Only the language picker lives on the window background (the status strip); every other field
+    // sits on a card. The fill behind its rounded corners has to match, or they show as square.
+    return (combo && combo == _cmbLang) ? BgColor() : CardBgColor();
+}
+
 void SettingsWindow::RebuildThemeBrushes() {
     if (_bgBrush)       { DeleteObject(_bgBrush);       _bgBrush = nullptr; }
     if (_cardBgBrush)   { DeleteObject(_cardBgBrush);   _cardBgBrush = nullptr; }
@@ -223,14 +261,16 @@ void SettingsWindow::RebuildThemeBrushes() {
     if (_cardBorderPen) { DeleteObject(_cardBorderPen); _cardBorderPen = nullptr; }
     if (_accentPen)     { DeleteObject(_accentPen);     _accentPen = nullptr; }
     if (_checkPen)      { DeleteObject(_checkPen);      _checkPen = nullptr; }
+    if (_glyphPen)      { DeleteObject(_glyphPen);      _glyphPen = nullptr; }
     _bgBrush       = CreateSolidBrush(BgColor());
     _cardBgBrush   = CreateSolidBrush(CardBgColor());
     _listBgBrush   = CreateSolidBrush(_isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
     _cardBorderPen = CreatePen(PS_SOLID, 1, BorderColor());
-    // The frame around the merged taskbar group is a hint, not a focus cue: keep it soft so the
-    // stronger accent stays meaningful for keyboard focus and checked boxes.
+    // Accent is reserved for real state: keyboard focus rings and checked boxes. Nothing in the
+    // static layout is framed with it, so the cue never fades into the decoration.
     _accentPen     = CreatePen(PS_SOLID, std::max<int>(1, S(1)), AccentColor());
     _checkPen      = CreatePen(PS_SOLID, std::max<int>(1, S(2)), _isDark ? RGB(16, 22, 32) : RGB(255, 255, 255));
+    _glyphPen      = CreatePen(PS_SOLID, std::max<int>(1, S(1)), MutedColor());
 }
 
 void SettingsWindow::RecreateFonts() {
@@ -276,7 +316,6 @@ void SettingsWindow::RecreateFonts() {
     setFont(_cmbTbStart, newReg);
     setFont(_lblSecAudioPerf, newBold);
     setFont(_chkMute, newReg);
-    setFont(_lblVol, newReg);
     setFont(_lblVolVal, newSmall);
     setFont(_chkFull, newReg);
     setFont(_chkMax, newReg);
@@ -288,12 +327,27 @@ void SettingsWindow::RecreateFonts() {
     setFont(_lblSecGeneral, newBold);
     setFont(_chkAutoStart, newReg);
 
-    // One field height and one list item height for every combo: the layout assumes a 22 px
-    // closed field on a 24 px row, and mixed heights made the rows look misaligned at high DPI.
+    // One field height and one list item height for every combo. The combo class draws a fixed frame
+    // around the item height; measure that frame once and ask for a field that makes the closed
+    // field exactly kRowH tall, so a picker lines up with the label of its row at every DPI instead
+    // of sitting a few pixels high on scaled screens.
+    HWND probe = nullptr;
+    for (HWND c : { _cmbLang, _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
+        if (c) { probe = c; break; }
+    }
+    int fieldH = S(kComboFieldH);
+    if (probe) {
+        SendMessageW(probe, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), static_cast<LPARAM>(fieldH));
+        RECT probeRc{};
+        if (GetWindowRect(probe, &probeRc)) {
+            const int frame = static_cast<int>(probeRc.bottom - probeRc.top) - fieldH;
+            if (frame > 0) fieldH = std::max<int>(S(12), S(kRowH) - frame);
+        }
+    }
     for (HWND c : { _cmbLang, _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
         if (!c) continue;
-        SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(kComboFieldH));
-        SendMessageW(c, CB_SETITEMHEIGHT, 0, S(kComboItemH));
+        SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), static_cast<LPARAM>(fieldH));
+        SendMessageW(c, CB_SETITEMHEIGHT, 0, static_cast<LPARAM>(S(kComboItemH)));
     }
 
     if (_fontRegular) DeleteObject(_fontRegular);
@@ -303,6 +357,31 @@ void SettingsWindow::RecreateFonts() {
     _fontBold    = newBold;
     _fontSmall   = newSmall;
     _fontLang    = _app ? _app->Settings().language : std::wstring();
+
+    // The library box is sized by rows, not by a fixed pixel height: measure the list font at the
+    // current DPI and store the item height the list box really uses. The layout then adds the
+    // box's own frame to place exactly kLibraryRows rows.
+    int rowH = S(kListItemH);
+    {
+        HWND owner = _listLib ? _listLib : _hwnd;
+        HDC measureDc = owner ? GetDC(owner) : GetDC(nullptr);
+        if (measureDc) {
+            HGDIOBJ oldFont = _fontRegular ? SelectObject(measureDc, _fontRegular) : nullptr;
+            TEXTMETRICW tm{};
+            if (GetTextMetricsW(measureDc, &tm)) {
+                rowH = std::max<int>(rowH, static_cast<int>(tm.tmHeight) + S(2));
+            }
+            if (oldFont) SelectObject(measureDc, oldFont);
+            ReleaseDC(owner, measureDc);
+        }
+    }
+    if (_listLib) {
+        SendMessageW(_listLib, LB_SETITEMHEIGHT, 0, static_cast<LPARAM>(rowH));
+        const LRESULT applied = SendMessageW(_listLib, LB_GETITEMHEIGHT, 0, 0);
+        if (applied > 0) rowH = static_cast<int>(applied);
+    }
+    _listItemH = rowH;
+
     // Text metrics changed: the cached layout must be measured again before the next paint.
     InvalidateLayout();
 }
@@ -316,7 +395,7 @@ void SettingsWindow::CreateControls() {
                                   CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS;
     constexpr DWORD kCheckStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX;
     constexpr DWORD kButtonStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON;
-    // SS_CENTERIMAGE keeps every single-line label on the same baseline as the 24 px controls
+    // SS_CENTERIMAGE keeps every single-line label on the same baseline as the kRowH-high controls
     // next to it, independent of the font's ascent/descent at a given DPI.
     constexpr DWORD kLabelStyle = WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE;
     constexpr DWORD kRightLabelStyle = kLabelStyle | SS_RIGHT;
@@ -347,11 +426,10 @@ void SettingsWindow::CreateControls() {
 
     _lblSecAudioPerf = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _chkMute   = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MUTE, _hInst, nullptr);
-    _lblVol    = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _trkVol    = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
                                0, 0, 10, 10, _hwnd, (HMENU)ID_TRK_VOL, _hInst, nullptr);
     SendMessageW(_trkVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    _lblVolVal = CreateWindowW(L"STATIC", L"35%", kRightLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
+    _lblVolVal = CreateWindowW(L"STATIC", L"35%", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _chkFull   = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_FULL, _hInst, nullptr);
     _chkMax    = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MAX, _hInst, nullptr);
     _chkBat    = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_BAT, _hInst, nullptr);
@@ -376,7 +454,7 @@ void SettingsWindow::RegisterTabStops() {
     // Reading order. main.cpp's message loop does not call IsDialogMessage(), so the window owns
     // Tab/Shift+Tab navigation itself through ControlSubclassProc().
     _tabStops = { _cmbLang, _btnImport, _btnPause, _btnOpenDir, _listLib,
-                  _chkTbEnable, _cmbTbDesktop, _chkTbHideLine, _cmbTbIconStyle,
+                  _chkTbEnable, _cmbTbDesktop, _cmbTbIconStyle, _chkTbHideLine,
                   _chkTbDynMax, _cmbTbMax, _chkTbDynStart, _cmbTbStart,
                   _chkMute, _trkVol, _chkFull, _chkMax, _chkBat,
                   _btnCheckCodec, _btnInstallCodec, _chkAutoStart };
@@ -516,22 +594,46 @@ void SettingsWindow::RebuildLayout() {
     };
 
     const int rowH   = S(kRowH);
+    const int rowGap = S(kRowGap);
     const int btnH   = S(kButtonH);
     const int gap    = S(8);
     const int boxW   = S(16);   // checkbox glyph
     const int boxGap = S(8);    // glyph -> label
 
-    const int arrowW  = std::max<int>(S(17), GetSystemMetricsForDpi(SM_CXVSCROLL, _dpi));
+    // Library box: exactly kLibraryRows rows. The item height comes from the list box itself (it is
+    // set from the measured font in RecreateFonts), and the box height adds the frame the list
+    // draws around its client area, which is what grows with the DPI.
+    int listRowH = (_listItemH > 0) ? _listItemH : S(kListItemH);
+    if (_listLib) {
+        const LRESULT applied = SendMessageW(_listLib, LB_GETITEMHEIGHT, 0, 0);
+        if (applied > 0) listRowH = static_cast<int>(applied);
+    }
+    int listFrameH = 0;
+    if (_listLib) {
+        RECT wr{}, cr{};
+        if (GetWindowRect(_listLib, &wr) && GetClientRect(_listLib, &cr)) {
+            listFrameH = std::max<int>(0, static_cast<int>((wr.bottom - wr.top) - cr.bottom));
+        }
+    }
+    if (listFrameH <= 0) {
+        listFrameH = 2 * std::max<int>(1, GetSystemMetricsForDpi(SM_CYEDGE, _dpi));
+    }
+    const int listH = kLibraryRows * listRowH + listFrameH;
+
+    // A frameless picker needs no room for a button: its width is the widest value plus the value
+    // inset, the gap and the chevron. The drop-down list is widened separately so every option
+    // stays readable without stretching the row that holds the picker.
     auto fitCombo = [&](HWND combo, HFONT font, std::initializer_list<const char*> keys, int minW) -> int {
         int maxTxt = 0;
         for (const char* k : keys) maxTxt = std::max(maxTxt, textW(font, Tr(k, lang)));
-        const int box = std::max(minW, maxTxt + arrowW + S(16));
-        if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, box + S(6), 0);
-        return box;
+        const int field = std::max(minW, maxTxt + S(8) + S(6) + S(8) + S(8));
+        if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, std::max(field, maxTxt + S(24)), 0);
+        return field;
     };
     // Every check row shares one metric: left inset + glyph + gap + text + right padding. The
     // custom draw puts the glyph at x+2 and the text after it, so the padding must match exactly
-    // or the last character would be ellipsized by the control's own width.
+    // or the last character would be ellipsized by the control's own width. The trailing padding is
+    // also what keeps the colon-to-field distance equal to a plain label's (see gapField below).
     auto chkW = [&](const char* key) {
         return S(2) + boxW + boxGap + textW(_fontRegular, Tr(key, lang)) + S(4);
     };
@@ -540,16 +642,18 @@ void SettingsWindow::RebuildLayout() {
     const std::initializer_list<const char*> iconKeys  = { "TbIconAuto", "TbIconLight", "TbIconDark" };
     const std::initializer_list<const char*> langKeys  = { "LangSystem", "LangZh", "LangEn" };
 
-    const int styleCmbW  = fitCombo(_cmbTbDesktop, _fontRegular, styleKeys, S(96));
-    fitCombo(_cmbTbMax, _fontRegular, styleKeys, S(96));
-    fitCombo(_cmbTbStart, _fontRegular, styleKeys, S(96));
-    const int iconCmbW   = fitCombo(_cmbTbIconStyle, _fontRegular, iconKeys, S(96));
-    const int langComboW = fitCombo(_cmbLang, _fontSmall, langKeys, S(88));
+    const int styleCmbW  = fitCombo(_cmbTbDesktop, _fontRegular, styleKeys, S(80));
+    fitCombo(_cmbTbMax, _fontRegular, styleKeys, S(80));
+    fitCombo(_cmbTbStart, _fontRegular, styleKeys, S(80));
+    const int iconCmbW   = fitCombo(_cmbTbIconStyle, _fontRegular, iconKeys, S(64));
+    const int langComboW = fitCombo(_cmbLang, _fontSmall, langKeys, S(64));
 
     // ---- intrinsic widths -------------------------------------------------------------------
     const int wEnable    = chkW("OptTbEnable");
     const int wHideLine  = chkW("OptTbHideLine");
-    const int wIconLbl   = textW(_fontRegular, Tr("TbIconStyleLabel", lang)) + S(2);
+    // The standalone label carries the same 4 px tail as a check box label, so the colon-to-field
+    // distance is identical on both kinds of row.
+    const int wIconLbl   = textW(_fontRegular, Tr("TbIconStyleLabel", lang));
     const int wDynMax    = chkW("OptTbMaxEffect");
     const int wDynStart  = chkW("OptTbStartEffect");
 
@@ -558,8 +662,8 @@ void SettingsWindow::RebuildLayout() {
     const int wOpenDir = std::max<int>(S(96), textW(_fontRegular, Tr("BtnOpenDir", lang)) + S(26));
     const int wLibLbl  = textW(_fontSmall, Tr("LibraryLabel", lang)) + S(4);
 
-    const int wMute   = chkW("OptMute");
-    const int wVolLbl = textW(_fontRegular, Tr("VolLabel", lang)) + S(4);
+    // The audio switch swaps between two labels, so its box has to fit the wider one.
+    const int wMute   = std::max(chkW("OptMute"), chkW("OptVolume"));
     const int wVolVal = std::max<int>(S(44), textW(_fontSmall, L"100%") + S(8));
 
     const int wFull   = chkW("OptFullscreen");
@@ -581,123 +685,141 @@ void SettingsWindow::RebuildLayout() {
     const int langLblW = textW(_fontSmall, Tr("LangLabel", lang)) + S(4);
     const int topBarW  = std::max<int>(S(160), wStatusTs) + S(12) + langLblW + S(8) + langComboW;
 
-    const int gapLbl = S(8);
+    const int gapLbl = S(6);    // label -> control that follows it
+    // Every row keeps the same visible distance from the label's colon to the field edge (gapField).
+    // A check-box label ends checkTail pixels before its control edge, a plain right-aligned label
+    // ends exactly on it, so the two need different offsets to land on the same visual gap.
+    const int gapField = S(6);
+    const int checkTail = S(4);
+    const int gapCheckField = std::max<int>(0, gapField - checkTail);
     const int gapCtrl = S(12);
+    const int gapValue = S(8);  // track -> value; the value belongs to the control, not to the row edge
+    const int groupGap = S(16); // between two switch+picker groups on one row
     const int rowBtnsW = wImport + gap + wPause + gap + wOpenDir;
-    const int rowVolW = wMute + S(12) + wVolLbl + S(8) + S(120) + S(8) + wVolVal;
-    const int rowGuardW = wMaxChk + S(20) + wBatChk;
+    const int rowVolW = wMute + S(24) + S(40) + gapValue + wVolVal;
+    const int rowGuardW = wFull + groupGap + wMaxChk + groupGap + wBatChk;
     const int rowCodecW = wCheck + S(12) + wInstall;
-    const int taskbarW = std::max({wEnable + gapCtrl + styleCmbW,
-        wHideLine + gapCtrl + wIconLbl + gapLbl + iconCmbW,
-        std::max(wDynMax, wDynStart) + gapCtrl + styleCmbW});
-    const int leftMin = std::max({ S(kMinContentW), rowBtnsW, wLibLbl, wNoWp, rowVolW, wFull, rowGuardW });
-    const int rightMin = std::max({ S(300), taskbarW, rowCodecW, wAutoStart });
+    // Row 1 pairs the two pickers that are always active; the divider switch keeps its own row, and
+    // each conditional style gets a full row of its own below it.
+    const int taskbarRow1W = wEnable + gapCheckField + styleCmbW + groupGap +
+                             wIconLbl + gapField + iconCmbW;
+    const int taskbarRow3W = wDynMax + gapCheckField + styleCmbW;
+    const int taskbarRow4W = wDynStart + gapCheckField + styleCmbW;
+    const int taskbarW = std::max({ taskbarRow1W, wHideLine, taskbarRow3W, taskbarRow4W });
+
+    // Single column: one content width fits the widest row of any card, and every card spans it. The
+    // cards stack in reading order, so the window grows downwards; its width follows the widest row
+    // (in English that is the row holding the two conditional styles side by side).
     const int margin = S(kMargin);
     const int pad = S(kCardPadX);
-    const int gutter = S(12);
     const int sectionGap = S(kCardGap);
-    const int wideWidth = leftMin + rightMin + 4 * pad + 2 * margin + gutter;
-    const RECT work = MonitorWorkArea(_hwnd);
-    const bool wide = work.right - work.left >= wideWidth + S(36);
-    const int singleWidth = std::max({ leftMin, rightMin, topBarW }) + 2 * pad;
-    const int leftWidth = wide ? leftMin + 2 * pad : singleWidth;
-    const int rightWidth = wide ? rightMin + 2 * pad : singleWidth;
-    const int width = leftWidth + (wide ? gutter + rightWidth : 0);
-    const int leftX = margin;
-    const int rightX = wide ? margin + leftWidth + gutter : margin;
+    const int cardW = std::max({ S(kMinContentW), rowBtnsW, wLibLbl, wNoWp, rowVolW, wFull,
+                                 rowGuardW, taskbarW, rowCodecW, wAutoStart, topBarW }) + 2 * pad;
+    const int cardX = margin;
+    const int right = cardX + cardW - pad;
     const int topY = S(kTopInset);
-    const int langCmbX = margin + width - pad - langComboW;
+    const int langCmbX = right - langComboW;
     const int langLblX = langCmbX - gapLbl - langLblW;
-    place(_lblStatus, leftX + pad, topY + S(1), langLblX - leftX - pad - gapCtrl, S(kTopBarH));
+    place(_lblStatus, cardX + pad, topY + S(1), langLblX - cardX - pad - gapCtrl, S(kTopBarH));
     place(_lblLang, langLblX, topY + S(1), langLblW, S(kTopBarH));
     place(_cmbLang, langCmbX, topY, langComboW, S(kComboDropH));
 
-    auto section = [&](HWND title, int x, int w, int top) {
+    auto section = [&](HWND title, int top) {
         const int headerY = top + S(kCardPadTop);
-        place(title, x + pad, headerY, w - 2 * pad, S(20));
-        return headerY + S(24);
+        place(title, cardX + pad, headerY, cardW - 2 * pad, S(kSectionTitleH));
+        return headerY + S(kSectionTitleH) + S(kSectionGap);
     };
     auto wallpaper = [&](int top) {
-        const int x = leftX + pad, cw = leftWidth - 2 * pad;
-        int y = section(_lblSecWp, leftX, leftWidth, top);
+        const int x = cardX + pad, cw = cardW - 2 * pad;
+        int y = section(_lblSecWp, top);
         place(_lblCurWp, x, y, cw, S(20));
-        y += S(24);
+        y += S(20) + S(4);
         place(_btnImport, x, y, wImport, btnH);
         place(_btnPause, x + wImport + gap, y, wPause, btnH);
         place(_btnOpenDir, x + wImport + wPause + gap * 2, y, wOpenDir, btnH);
         y += btnH + S(6);
-        place(_lblLib, x, y, cw, S(20));
-        y += S(22);
-        const int listH = S(wide ? 100 : kListH);
+        place(_lblLib, x, y, cw, S(18));
+        y += S(18) + S(2);
         place(_listLib, x, y, cw, listH);
         return y + listH + S(kCardPadBottom);
     };
     auto taskbar = [&](int top) {
-        const int x = rightX + pad, right = rightX + rightWidth - pad;
-        int y = section(_lblSecTaskbar, rightX, rightWidth, top);
-        place(_chkTbEnable, x, y, wEnable, rowH);
-        place(_cmbTbDesktop, x + wEnable + gapLbl, y, styleCmbW, S(kComboDropH));
-        y += rowH + S(4);
-        const int iconCmbX = right - iconCmbW;
+        const int x = cardX + pad;
+        int y = section(_lblSecTaskbar, top);
+        // Row 1: the switch for the active style, then the icon style beside it.
+        int cx = x;
+        place(_chkTbEnable, cx, y, wEnable, rowH);
+        cx += wEnable + gapCheckField;
+        place(_cmbTbDesktop, cx, y, styleCmbW, S(kComboDropH));
+        cx += styleCmbW + groupGap;
+        place(_lblTbIconStyle, cx, y, wIconLbl, rowH);
+        cx += wIconLbl + gapField;
+        place(_cmbTbIconStyle, cx, y, iconCmbW, S(kComboDropH));
+        // Row 2: the divider switch on its own.
+        y += rowH + rowGap;
         place(_chkTbHideLine, x, y, wHideLine, rowH);
-        place(_lblTbIconStyle, iconCmbX - gapLbl - wIconLbl, y, wIconLbl, rowH);
-        place(_cmbTbIconStyle, iconCmbX, y, iconCmbW, S(kComboDropH));
-        y += rowH + S(4);
+        // Row 3 and row 4: one conditional style each.
+        y += rowH + rowGap;
         place(_chkTbDynMax, x, y, wDynMax, rowH);
-        place(_cmbTbMax, right - styleCmbW, y, styleCmbW, S(kComboDropH));
-        y += rowH + S(4);
+        place(_cmbTbMax, x + wDynMax + gapCheckField, y, styleCmbW, S(kComboDropH));
+        y += rowH + rowGap;
         place(_chkTbDynStart, x, y, wDynStart, rowH);
-        place(_cmbTbStart, right - styleCmbW, y, styleCmbW, S(kComboDropH));
+        place(_cmbTbStart, x + wDynStart + gapCheckField, y, styleCmbW, S(kComboDropH));
         return y + rowH + S(kCardPadBottom);
     };
     auto audio = [&](int top) {
-        const int x = leftX + pad, right = leftX + leftWidth - pad;
-        int y = section(_lblSecAudioPerf, leftX, leftWidth, top);
-        const int volLblX = x + wMute + gapCtrl;
-        const int trkX = volLblX + wVolLbl + gapLbl;
-        const int volValX = right - wVolVal;
+        const int x = cardX + pad;
+        int y = section(_lblSecAudioPerf, top);
+        // One row: the audio switch (its label names the state), then the short track with its value.
+        // Track and value are one group: the value sits right behind the track and the group is
+        // centred in the row, so the white space on both sides of it is the same.
+        const int switchEnd = x + wMute;
+        const int trkH = std::min(rowH, S(20));
+        const int freeSpace = std::max<int>(0, right - switchEnd);
+        const int barW = std::max<int>(S(40), std::min(freeSpace - 2 * S(24) - gapValue - wVolVal, S(260)));
+        const int groupW = barW + gapValue + wVolVal;
+        const int groupX = switchEnd + std::max<int>(0, (freeSpace - groupW) / 2);
         place(_chkMute, x, y, wMute, rowH);
-        place(_lblVol, volLblX, y, wVolLbl, rowH);
-        place(_trkVol, trkX, y, volValX - gapLbl - trkX, rowH);
-        place(_lblVolVal, volValX, y, wVolVal, rowH);
-        y += rowH + S(2);
+        place(_trkVol, groupX, y + (rowH - trkH) / 2, barW, trkH);
+        place(_lblVolVal, groupX + barW + gapValue, y, wVolVal, rowH);
+        y += rowH + rowGap;
+        // The three pause guards share one row, in the order they apply to the user.
         place(_chkFull, x, y, wFull, rowH);
-        y += rowH + S(2);
-        place(_chkMax, x, y, wMaxChk, rowH);
-        place(_chkBat, x + wMaxChk + S(20), y, wBatChk, rowH);
+        place(_chkMax, x + wFull + groupGap, y, wMaxChk, rowH);
+        place(_chkBat, x + wFull + groupGap + wMaxChk + groupGap, y, wBatChk, rowH);
         return y + rowH + S(kCardPadBottom);
     };
     auto codecs = [&](int top) {
-        const int x = rightX + pad;
-        int y = section(_lblSecCodec, rightX, rightWidth, top);
+        const int x = cardX + pad;
+        int y = section(_lblSecCodec, top);
         place(_btnCheckCodec, x, y, wCheck, btnH);
         place(_btnInstallCodec, x + wCheck + gapCtrl, y, wInstall, btnH);
-        y += btnH + S(4);
-        place(_lblCodecStatus, x, y, rightWidth - 2 * pad, S(20));
-        return y + S(20) + S(kCardPadBottom);
+        y += btnH + S(6);
+        place(_lblCodecStatus, x, y, cardW - 2 * pad, S(18));
+        return y + S(18) + S(kCardPadBottom);
     };
     auto general = [&](int top) {
-        const int y = section(_lblSecGeneral, rightX, rightWidth, top);
-        place(_chkAutoStart, rightX + pad, y, wAutoStart, rowH);
+        const int y = section(_lblSecGeneral, top);
+        place(_chkAutoStart, cardX + pad, y, wAutoStart, rowH);
         return y + rowH + S(kCardPadBottom);
     };
-    const int bodyTop = topY + S(kTopBarH) + S(10);
+    const int bodyTop = topY + S(kTopBarH) + S(8);
     const int wpBottom = wallpaper(bodyTop);
-    const int tbTop = wide ? bodyTop : wpBottom + sectionGap;
+    const int tbTop = wpBottom + sectionGap;
     const int tbBottom = taskbar(tbTop);
-    const int audioTop = (wide ? wpBottom : tbBottom) + sectionGap;
+    const int audioTop = tbBottom + sectionGap;
     const int audioBottom = audio(audioTop);
-    const int codecTop = (wide ? tbBottom : audioBottom) + sectionGap;
+    const int codecTop = audioBottom + sectionGap;
     const int codecBottom = codecs(codecTop);
     const int generalTop = codecBottom + sectionGap;
     const int generalBottom = general(generalTop);
-    _plan.cards[0] = { leftX, bodyTop, leftX + leftWidth, wpBottom };
-    _plan.cards[1] = { rightX, tbTop, rightX + rightWidth, tbBottom };
-    _plan.cards[2] = { leftX, audioTop, leftX + leftWidth, audioBottom };
-    _plan.cards[3] = { rightX, codecTop, rightX + rightWidth, codecBottom };
-    _plan.cards[4] = { rightX, generalTop, rightX + rightWidth, generalBottom };
-    _plan.contentW = width + 2 * margin;
-    _plan.contentH = std::max(audioBottom, generalBottom) + margin;
+    _plan.cards[0] = { cardX, bodyTop, cardX + cardW, wpBottom };
+    _plan.cards[1] = { cardX, tbTop, cardX + cardW, tbBottom };
+    _plan.cards[2] = { cardX, audioTop, cardX + cardW, audioBottom };
+    _plan.cards[3] = { cardX, codecTop, cardX + cardW, codecBottom };
+    _plan.cards[4] = { cardX, generalTop, cardX + cardW, generalBottom };
+    _plan.contentW = cardW + 2 * margin;
+    _plan.contentH = generalBottom + margin;
 
     if (measureDc) ReleaseDC(_hwnd, measureDc);
     _layoutValid = true;
@@ -1040,6 +1162,76 @@ void SettingsWindow::DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UIN
     SelectObject(hdc, oldPen);
 }
 
+void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
+    if (!combo || !hdc) return;
+    RECT rc{};
+    if (!GetClientRect(combo, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return;
+
+    const bool disabled = !IsCtrlEnabled(combo);
+    const bool focused = !disabled && GetFocus() == combo;
+    const bool hot = !disabled && !focused && _hotCombo == combo;
+    const COLORREF surface = ComboSurfaceColor(combo);
+    const COLORREF fill = hot ? MixColor(CardBgColor(), TextColor(), 5) : CardBgColor();
+
+    // The field is one framed box. Its text keeps a fixed inset from the left edge and the chevron a
+    // fixed inset from the right one, so every row starts its value at the same distance inside the
+    // box and no value ever touches an edge. Focus recolours the outline only.
+    COLORREF stroke = FieldBorderColor();
+    if (disabled) {
+        stroke = MixColor(stroke, CardBgColor(), 55);
+    } else if (focused) {
+        stroke = AccentColor();
+    } else if (hot) {
+        stroke = MixColor(stroke, TextColor(), 30);
+    }
+
+    FillRectColor(hdc, rc, surface);  // rounded corners must fall back on the surface behind the field
+    const int penW = std::max<int>(1, S(1));
+    const int inset = penW;
+    const int radius = S(6);
+    HBRUSH fillBrush = CreateSolidBrush(fill);
+    HPEN strokePen = CreatePen(PS_SOLID, penW, stroke);
+    HGDIOBJ oldBrush = SelectObject(hdc, fillBrush);
+    HGDIOBJ oldPen = SelectObject(hdc, strokePen);
+    RoundRect(hdc, rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset, radius, radius);
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(strokePen);
+    DeleteObject(fillBrush);
+
+    const HFONT font = (combo == _cmbLang) ? _fontSmall : _fontRegular;
+    HGDIOBJ oldFont = font ? SelectObject(hdc, font) : nullptr;
+    const int sel = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
+    wchar_t text[256]{};
+    if (sel >= 0) {
+        SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(text));
+    }
+
+    const int half = std::max<int>(2, S(4));
+    const int drop = std::max<int>(2, S(2));
+    const int textLeft = static_cast<int>(rc.left) + S(8);
+    const int chevronCx = static_cast<int>(rc.right) - S(8) - half;
+    const int textEnd = std::max<int>(textLeft, chevronCx - half - S(6));
+    const int cy = (rc.top + rc.bottom) / 2;
+
+    if (text[0] && textEnd > textLeft) {
+        RECT textRc{ textLeft, rc.top, textEnd, rc.bottom };
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, disabled ? DisabledTextColor() : TextColor());
+        DrawTextW(hdc, text, -1, &textRc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    if (_glyphPen) {
+        HGDIOBJ oldPen = SelectObject(hdc, _glyphPen);
+        MoveToEx(hdc, chevronCx - half, cy - drop, nullptr);
+        LineTo(hdc, chevronCx, cy + drop);
+        LineTo(hdc, chevronCx + half, cy - drop);
+        SelectObject(hdc, oldPen);
+    }
+    if (oldFont) SelectObject(hdc, oldFont);
+}
+
 void SettingsWindow::UpdateTaskbarControlStates() {
     if (!_hwnd || !_app) return;
     const auto& s = _app->Settings();
@@ -1086,12 +1278,11 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     _syncing = true;
     const auto& s = _app->Settings();
 
-    const bool muteWas = SendMessageW(_chkMute, BM_GETCHECK, 0, 0) == BST_CHECKED;
     SetCheckState(_chkMute, s.mute);
     SendMessageW(_trkVol, TBM_SETPOS, TRUE, s.volume);
     if (IsCtrlEnabled(_trkVol) == s.mute) EnableWindow(_trkVol, s.mute ? FALSE : TRUE);
     SetTextIfChanged(_lblVolVal, (std::to_wstring(s.volume) + L"%").c_str());
-    if (muteWas != s.mute) InvalidateRect(_lblVol, nullptr, FALSE);
+    UpdateMuteLabel();
 
     SetCheckState(_chkTbEnable, s.taskbarEnabled);
     SetCheckState(_chkTbDynMax, s.taskbarDynamicMaximized);
@@ -1107,6 +1298,15 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     UpdateTaskbarControlStates();
     if (refreshLibrary) RefreshLibrary();
     _syncing = false;
+}
+
+void SettingsWindow::UpdateMuteLabel() {
+    if (!_hwnd || !_app || !_chkMute) return;
+    // The audio switch names the state it holds rather than the action it performs: 静音 while the
+    // sound is off, 音量 while it plays. The control is laid out for the wider of the two labels, so
+    // swapping the text never moves the row.
+    const auto& s = _app->Settings();
+    SetTextIfChanged(_chkMute, Tr(s.mute ? "OptMute" : "OptVolume", s.language));
 }
 
 void SettingsWindow::UpdateCodecStatusLabel() {
@@ -1180,8 +1380,7 @@ void SettingsWindow::ApplyLocalization() {
     PopulateIconStyleCombo(_cmbTbIconStyle, lang, s.taskbarIconStyle);
 
     SetWindowTextW(_lblSecAudioPerf, Tr("SecAudioPerf", lang));
-    SetWindowTextW(_chkMute, Tr("OptMute", lang));
-    SetWindowTextW(_lblVol, Tr("VolLabel", lang));
+    UpdateMuteLabel();  // 静音 / 音量 depends on the stored state, not just on the language
     SetWindowTextW(_chkFull, Tr("OptFullscreen", lang));
     SetWindowTextW(_chkMax, Tr("OptMaximized", lang));
     SetWindowTextW(_chkBat, Tr("OptBattery", lang));
@@ -1416,13 +1615,15 @@ void SettingsWindow::ResetChildHandles() {
     _lblSecTaskbar = _chkTbEnable = _cmbTbDesktop = nullptr;
     _chkTbDynMax = _cmbTbMax = _chkTbDynStart = _cmbTbStart = nullptr;
     _chkTbHideLine = _lblTbIconStyle = _cmbTbIconStyle = nullptr;
-    _lblSecAudioPerf = _chkMute = _lblVol = _trkVol = _lblVolVal = nullptr;
+    _lblSecAudioPerf = _chkMute = _trkVol = _lblVolVal = nullptr;
     _chkFull = _chkMax = _chkBat = nullptr;
     _lblSecCodec = _btnCheckCodec = _btnInstallCodec = _lblCodecStatus = nullptr;
     _lblSecGeneral = _chkAutoStart = nullptr;
     _tabStops.clear();
     _lastFocus = nullptr;
+    _hotCombo = nullptr;
     _fontLang.clear();
+    _listItemH = 0;
     _plan.items.clear();
     _plan = LayoutPlan{};
     _layoutValid = false;
@@ -1442,10 +1643,66 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
     auto* self = reinterpret_cast<SettingsWindow*>(dwRefData);
     if (!self) return DefSubclassProc(hwnd, msg, wParam, lParam);
 
+    const bool isCombo = IsOwnerDrawComboId(GetDlgCtrlID(hwnd));
+
     switch (msg) {
     case WM_SETFOCUS:
         self->_lastFocus = hwnd;
         self->EnsureControlVisible(hwnd);
+        // The accent ring around an open picker is drawn by our own paint code.
+        if (isCombo) InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+
+    case WM_KILLFOCUS:
+        if (isCombo) InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+
+    case WM_PAINT:
+        // Owner-drawn pickers paint their whole field: the frame the combo class would draw is the
+        // "inner box" the merged switch row must not have. The drop-down list is a separate window
+        // and still gets its items through WM_DRAWITEM.
+        if (isCombo) {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            self->PaintComboField(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        break;
+
+    case WM_PRINTCLIENT:
+        // PrintWindow() renders screenshots through this message; keep it in sync with WM_PAINT.
+        if (isCombo) {
+            self->PaintComboField(hwnd, reinterpret_cast<HDC>(wParam));
+            return 0;
+        }
+        break;
+
+    case WM_ERASEBKGND:
+        if (isCombo) return 1;
+        break;
+
+    case WM_ENABLE:
+        if (isCombo) InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+
+    case WM_MOUSEMOVE:
+        if (isCombo && self->_hotCombo != hwnd) {
+            self->_hotCombo = hwnd;
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+
+    case WM_MOUSELEAVE:
+        if (isCombo) {
+            if (self->_hotCombo == hwnd) {
+                self->_hotCombo = nullptr;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         break;
 
     case WM_MOUSEWHEEL:
@@ -1646,8 +1903,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         FillRectColor(hdc, dis->rcItem, bg);
 
-        // Some combos report the selection field as itemID -1; draw the current selection in that
-        // case so the field is never left blank.
+        // The closed field is painted by PaintComboField(), but a combo can still ask for it as
+        // itemID -1 (for example while the list is being closed); draw the current selection so the
+        // field is never left blank.
         UINT itemId = dis->itemID;
         if (itemId == static_cast<UINT>(-1)) {
             const LRESULT sel = SendMessageW(dis->hwndItem, CB_GETCURSEL, 0, 0);
@@ -1697,12 +1955,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // the setting were still active.
         const bool isDimmed  = ctrl == _lblTbIconStyle &&
                                _app && !_app->Settings().taskbarEnabled;
-        const bool volDimmed = (ctrl == _lblVol) && _app && _app->Settings().mute;
 
         COLORREF textCol = TextColor();
         if (isSection) {
             textCol = AccentColor();
-        } else if (isDimmed || volDimmed) {
+        } else if (isDimmed) {
             textCol = DisabledTextColor();
         } else if (isMuted) {
             textCol = MutedColor();
@@ -1839,7 +2096,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (IsCtrlEnabled(_trkVol) == _app->Settings().mute) {
                 EnableWindow(_trkVol, _app->Settings().mute ? FALSE : TRUE);
             }
-            InvalidateRect(_lblVol, nullptr, FALSE);
+            UpdateMuteLabel();
             _app->ApplySettingsChanged();
             break;
         case ID_CHK_TB_ENABLE:

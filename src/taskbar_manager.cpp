@@ -142,14 +142,20 @@ bool TaskbarManager::InitTapIpc() {
     _tapLegacyUpdateEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, kTapUpdateEvtName);
     _tapPreviousNotified = false;
     _tapRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, kTapRestoredEvtName);
+    if (_tapRestoredEvt) ResetEvent(_tapRestoredEvt);
+    _tapSessionId = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) | (GetTickCount64() & 0xFFFFFFFFull);
+    wchar_t restoredName[96]{};
+    FormatTapSessionRestoredEventName(_tapSessionId, restoredName, ARRAYSIZE(restoredName));
+    _tapSessionRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, restoredName);
     _tapStopEvt     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!_tapUpdateEvt || !_tapRestoredEvt || !_tapStopEvt) {
+    if (!_tapUpdateEvt || !_tapRestoredEvt || !_tapSessionRestoredEvt || !_tapStopEvt) {
         // No worker exists until all IPC handles have been acquired.
         UnmapViewOfFile(_tapView);
         CloseHandle(_tapMap);
         if (_tapUpdateEvt) CloseHandle(_tapUpdateEvt);
         if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
         if (_tapRestoredEvt) CloseHandle(_tapRestoredEvt);
+        if (_tapSessionRestoredEvt) { CloseHandle(_tapSessionRestoredEvt); _tapSessionRestoredEvt = nullptr; }
         if (_tapStopEvt) CloseHandle(_tapStopEvt);
         _tapMap = _tapUpdateEvt = _tapRestoredEvt = _tapStopEvt = nullptr;
         _tapView = nullptr;
@@ -167,9 +173,6 @@ bool TaskbarManager::InitTapIpc() {
     } else {
         _tapGeneration = 0;
     }
-    _tapSessionId = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) | (GetTickCount64() & 0xFFFFFFFFull);
-    if (_tapSessionId == 0) _tapSessionId = 1;
-
     // Defer actual shared-memory writes to PushTapState() so every update uses the Seqlock protocol.
     return true;
 }
@@ -209,6 +212,7 @@ void TaskbarManager::ShutdownTapIpc() {
     _tapReadyEvtPid = 0;
     _tapGeneration = 0;
     if (_tapRestoredEvt) { CloseHandle(_tapRestoredEvt); _tapRestoredEvt = nullptr; }
+    if (_tapSessionRestoredEvt) { CloseHandle(_tapSessionRestoredEvt); _tapSessionRestoredEvt = nullptr; }
     if (_tapStopEvt) { CloseHandle(_tapStopEvt); _tapStopEvt = nullptr; }
     if (_tapCtx) {
         _tapCtx->xamlTapActive.store(false);
@@ -294,9 +298,9 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         }
 
         if (arg->waitOldRetire && arg->dupRestoredEvt && arg->dupStopEvt && !isStale()) {
-            // Give any retiring older TAP DLL build a brief window to restore & unadvise before hot-swapping.
+            // Give any retiring older TAP DLL build time to restore & unadvise before hot-swapping.
             HANDLE retireHandles[2]{ arg->dupStopEvt, arg->dupRestoredEvt };
-            if (WaitForMultipleObjects(2, retireHandles, FALSE, 250) == WAIT_OBJECT_0 || isStale()) {
+            if (WaitForMultipleObjects(2, retireHandles, FALSE, 1000) == WAIT_OBJECT_0 || isStale()) {
                 finishToken();
                 return 0;
             }
@@ -397,9 +401,6 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
         return false;
     }
     const bool alreadyReady = WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0;
-    if (!alreadyReady && _tapRestoredEvt) {
-        ResetEvent(_tapRestoredEvt);
-    }
 
     // Publish actual monitor styles before the Explorer UI starts the TAP, including on a retry.
     if (!_taskbars.empty()) RefreshAllAttributes();
@@ -426,7 +427,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid) {
     arg->explorerPid = explorerPid;
     arg->dllHash = _tapDllHash;
     arg->attachToken = newToken;
-    arg->waitOldRetire = _tapIpcExisted || _tapLegacyUpdateEvt != nullptr;
+    arg->waitOldRetire = _tapIpcExisted || _tapLegacyUpdateEvt != nullptr || _tapPreviousUpdateEvt != nullptr;
     _tapIpcExisted = false;
     HANDLE curProc = GetCurrentProcess();
     if (_tapStopEvt) DuplicateHandle(curProc, _tapStopEvt, curProc, &arg->dupStopEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -565,11 +566,12 @@ void TaskbarManager::Shutdown(bool endingSession) {
 
     if (_tapCtx) _tapCtx->shuttingDown.store(true);
     if (_tapStopEvt) SetEvent(_tapStopEvt);
-    if (_tapRestoredEvt) ResetEvent(_tapRestoredEvt);
     ReturnToStock(true);
-    if (!endingSession && _tapView && _tapRestoredEvt && _tapReadyEvt &&
+    if (!endingSession && _tapView && _tapSessionRestoredEvt && _tapReadyEvt &&
         WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0) {
-        WaitForSingleObject(_tapRestoredEvt, 250);
+        if (WaitForSingleObject(_tapSessionRestoredEvt, 750) == WAIT_TIMEOUT) {
+            AppendLog(L"TaskbarManager: Explorer restore acknowledgment timed out; leaving the restore request active.");
+        }
     }
     ShutdownTapIpc();
     _taskbars.clear();
@@ -601,7 +603,10 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
 
     if (!_config.enabled) {
         CancelTransitionReassert();
-        if (previous.enabled) ReturnToStock(false);
+        if (previous.enabled || _tapView) {
+            ReturnToStock(false);
+            ScheduleTransitionReassert();
+        }
         _taskbars.clear();
         return;
     }
@@ -735,7 +740,11 @@ void CALLBACK TaskbarManager::TransitionReassertTimerProc(HWND hwnd, UINT, UINT_
     TaskbarManager* self = s_instance;
     if (!self) return;
     self->_reassertTimerActive = false;
-    if (self->_initialized && self->_config.enabled && !self->_sessionLocked) {
+    if (self->_initialized && !self->_sessionLocked) {
+        if (!self->_config.enabled) {
+            self->ReturnToStock(false);
+            return;
+        }
         if (self->_config.dynamicMaximized) {
             self->PruneInvalidMaximizedWindows();
         }

@@ -23,6 +23,8 @@ struct StrEntry {
 //  * Keys marked [shared] are also used by main.cpp (tray menu / window title); do not rename them.
 //  * Checkbox and status lines stay single-line: the settings layout reserves one line each and
 //    ellipsizes anything longer, so avoid turning a short label into a sentence.
+//  * A row label that introduces the picker on its right ends with a colon (：/ :); the field that
+//    follows is a framed box, and the colon is what keeps the label attached to it when read.
 constexpr StrEntry kStrings[] = {
     // ---- application / tray (shared) ----
     {"AppName", L"跃然壁纸", L"Leapaper"},                                            // [shared]
@@ -32,8 +34,8 @@ constexpr StrEntry kStrings[] = {
     {"TrayResume", L"恢复播放", L"Resume Wallpaper"},                                 // [shared]
     {"TrayMute", L"静音", L"Mute"},                                                   // [shared]
     {"TrayUnmute", L"取消静音", L"Unmute"},                                           // [shared]
-    {"TrayTaskbarMenu", L"任务栏透明", L"Taskbar Transparency"},                      // [shared]
-    {"TrayTbOff", L"关闭透明效果", L"Turn Off"},                                    // [shared]
+    {"TrayTaskbarMenu", L"任务栏样式", L"Taskbar Style"},                              // [shared]
+    {"TrayTbOff", L"关闭样式", L"Turn Off"},                                          // [shared]
     {"TrayExit", L"退出跃然壁纸", L"Exit Leapaper"},                                  // [shared]
 
     // ---- status line ----
@@ -53,17 +55,18 @@ constexpr StrEntry kStrings[] = {
     {"LibraryLabel", L"本地壁纸库", L"Local library"},
     {"OpenDialogTitle", L"选择视频壁纸", L"Select Video Wallpaper"},
 
-    // ---- taskbar transparency ----
-    // Section title, master switch and its effect share one naming family: 任务栏透明 / transparency.
-    {"SecTaskbar", L"任务栏透明", L"Taskbar Transparency"},
-    {"OptTbEnable", L"启用任务栏透明", L"Enable taskbar transparency"},
-    {"OptTbHideLine", L"隐藏顶边线", L"Hide top line"},
+    // ---- taskbar style ----
+    // Section title, tray submenu and every row label share one naming family: 任务栏样式 /
+    // taskbar style. The master switch names the picker it enables, so it ends with a colon too.
+    {"SecTaskbar", L"任务栏样式", L"Taskbar Style"},
+    {"OptTbEnable", L"启用样式：", L"Enable style:"},
+    {"OptTbHideLine", L"隐藏分割线", L"Hide divider"},
     {"TbIconStyleLabel", L"图标样式：", L"Icon style:"},
     {"TbIconAuto", L"跟随系统", L"Auto"},
     {"TbIconLight", L"浅色", L"Light"},
     {"TbIconDark", L"深色", L"Dark"},
-    {"OptTbMaxEffect", L"最大化时切换", L"Switch when maximized"},
-    {"OptTbStartEffect", L"打开开始菜单时切换", L"Switch for Start menu"},
+    {"OptTbMaxEffect", L"最大化时样式：", L"Style when maximized:"},
+    {"OptTbStartEffect", L"打开菜单时切换：", L"Switch when menu opens:"},
     // Style names are shared with the tray submenu; keep them short enough for a menu item.
     {"TbStyleNormal", L"系统默认", L"System default"},                                // [shared]
     {"TbStyleClear", L"完全透明", L"Transparent"},                                    // [shared]
@@ -72,8 +75,10 @@ constexpr StrEntry kStrings[] = {
 
     // ---- audio & power saving ----
     {"SecAudioPerf", L"音频与省电", L"Audio and Power Saving"},
+    // One switch names the state it holds: the slider row reads 静音 when muted and 音量 when not,
+    // so the row label doubles as the state readout and needs no separate caption.
     {"OptMute", L"静音", L"Mute"},
-    {"VolLabel", L"音量：", L"Volume:"},
+    {"OptVolume", L"音量", L"Volume"},
     {"OptFullscreen", L"全屏时暂停", L"Pause on fullscreen"},
     {"OptMaximized", L"最大化时暂停", L"Pause when maximized"},
     {"OptBattery", L"电池供电时暂停", L"Pause on battery"},
