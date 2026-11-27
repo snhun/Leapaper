@@ -33,7 +33,6 @@ static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
 static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
 static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 8;
-static constexpr UINT_PTR TIMER_DEEP_STANDBY = 9;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -302,8 +301,6 @@ public:
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
-            KillTimer(_trayHwnd, TIMER_DEEP_STANDBY);
-            _deepStandbyTimerActive = false;
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             _resumePollActive = false;
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
@@ -619,46 +616,19 @@ private:
         }
     }
 
-    void EnterDeepStandby() {
-        if (_deepStandbyTimerActive && _trayHwnd) {
-            KillTimer(_trayHwnd, TIMER_DEEP_STANDBY);
-            _deepStandbyTimerActive = false;
-        }
-        if (!HasActiveWallpaper() || !IsEffectivelyPaused() || _player.IsInStandby()) return;
-        if (_trayHwnd) KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
-        if (_hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
-        _player.EnterStandby();
-    }
-
     void ApplyPauseState(bool immediateTrim = false) {
         const bool paused = IsEffectivelyPaused();
-        if (!paused && _deepStandbyTimerActive && _trayHwnd) {
-            KillTimer(_trayHwnd, TIMER_DEEP_STANDBY);
-            _deepStandbyTimerActive = false;
+        // Let pause/resume go straight to Media Engine before optional shell maintenance.
+        _player.SetPaused(paused || !HasActiveWallpaper());
+        if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
+            (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
+            AttachWallpaperWithRetry(true);
         }
-        if (!paused && HasActiveWallpaper() && _player.IsInStandby()) {
-            // Re-show and attach the host before rebuilding the pipeline; AttachWallpaperWithRetry
-            // invokes _player.SetPaused(false) as soon as the host is attached (immediately or on retry).
-            AttachWallpaperWithRetry(false);
-        } else {
-            // Let pause/resume go straight to Media Engine before optional shell maintenance.
-            _player.SetPaused(paused || !HasActiveWallpaper());
-            if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
-                (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
-                AttachWallpaperWithRetry(true);
-            }
-        }
-        if (paused && HasActiveWallpaper() && !_player.IsInStandby()) {
-            if (immediateTrim) {
-                KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
-                _player.TrimGpuMemory();
-            } else if (!_pauseApplied) {
-                SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr);
-            }
-            if (!_deepStandbyTimerActive && !_sessionLocked && !_systemSuspended &&
-                _autoPaused && !_manualPaused && _trayHwnd) {
-                _deepStandbyTimerActive = (SetTimer(_trayHwnd, TIMER_DEEP_STANDBY, 30000, nullptr) != 0);
-            }
+        if (paused && HasActiveWallpaper() && immediateTrim) {
+            KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            _player.TrimGpuMemory();
+        } else if (paused && HasActiveWallpaper() && !_pauseApplied) {
+            SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr);
         } else if (!paused) {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
         }
@@ -701,14 +671,11 @@ private:
         _taskbar.OnSessionLockChanged(true);
         SyncTaskbarKeepAliveTimer();
         ApplyPauseState(true);
-        EnterDeepStandby();
     }
 
     void LeaveQuietState() {
         EvaluateAutoPause(false);
-        if (HasActiveWallpaper() && !IsEffectivelyPaused() && !_player.IsInStandby()) {
-            AttachWallpaperWithRetry(true);
-        }
+        if (HasActiveWallpaper()) AttachWallpaperWithRetry(true);
         _taskbar.OnSessionLockChanged(false);
         SyncTaskbarKeepAliveTimer();
         ApplyPauseState();
@@ -889,8 +856,7 @@ private:
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
             g_instance->SyncHealthWatchdog();
-            if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked &&
-                !g_instance->_systemSuspended && !g_instance->_player.IsInStandby()) {
+            if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
                 g_instance->AttachWallpaperWithRetry(true);
             }
             return 0;
@@ -969,7 +935,7 @@ private:
             return 0;
         case WM_DISPLAYCHANGE:
             if (!g_instance->_sessionLocked && !g_instance->_systemSuspended) {
-                if (g_instance->HasActiveWallpaper() && !g_instance->_player.IsInStandby()) {
+                if (g_instance->HasActiveWallpaper()) {
                     g_instance->AttachWallpaperWithRetry(true);
                 }
                 g_instance->_taskbar.OnDisplayChange();
@@ -988,19 +954,6 @@ private:
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
                 if (g_instance->IsEffectivelyPaused()) g_instance->_player.TrimGpuMemory();
-            } else if (wParam == TIMER_DEEP_STANDBY) {
-                if (!g_instance->HasActiveWallpaper() || !g_instance->IsEffectivelyPaused() ||
-                    g_instance->_player.IsInStandby() || g_instance->_manualPaused) {
-                    KillTimer(hwnd, TIMER_DEEP_STANDBY);
-                    g_instance->_deepStandbyTimerActive = false;
-                } else {
-                    HWND settingsHwnd = g_instance->_settingsWnd ? g_instance->_settingsWnd->Handle() : nullptr;
-                    const bool occluded = !g_instance->_pausedByBattery ||
-                        IsDesktopOccluded(g_instance->_hostHwnd, settingsHwnd, true, true);
-                    if (occluded) {
-                        g_instance->EnterDeepStandby();
-                    }
-                }
             } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
                 g_instance->_taskbar.TickKeepAlive();
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -1144,7 +1097,6 @@ private:
     bool _pauseApplied = false;
     bool _evalPending = false;
     bool _resumePollActive = false;
-    bool _deepStandbyTimerActive = false;
     bool _autoPauseHooksActive = false;
     bool _trayIconAdded = false;
     bool _shutdownDone = false;

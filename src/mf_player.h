@@ -51,8 +51,6 @@ public:
     void SetVolume(int volume);
     void OnResize();
     void TrimGpuMemory();
-    bool EnterStandby();
-    bool IsInStandby() const;
     void Shutdown();
 
     // Read-only status for callers that must wait for real output before touching system state.
@@ -75,8 +73,6 @@ private:
     HWND _hostHwnd = nullptr;
     bool _initialized = false;
     bool _metadataReady = false;
-    bool _inStandby = false;
-    double _pendingResumeTime = 0.0;
     std::atomic<bool> _paused{ false };
     bool _muted = true;
     int _volume = 35;

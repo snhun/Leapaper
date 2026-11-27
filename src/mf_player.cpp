@@ -720,7 +720,6 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     if (!hostHwnd) return false;
 
     _appShutdown.store(false);
-    _inStandby = false;
     _hostHwnd = hostHwnd;
     _muted = muted;
     _volume = std::clamp(volume, 0, 100);
@@ -844,9 +843,9 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
 
 bool MediaFoundationPlayer::RebindHost(HWND newHostHwnd) {
     if (!newHostHwnd || !IsWindow(newHostHwnd)) return false;
-    if (_inStandby || (!_initialized && !_engineEx && _currentPath.empty())) {
-        // Nothing was ever asked to play (taskbar-only run) or pipeline is intentionally in deep standby:
-        // remember the host without rebuilding D3D/MediaEngine until playback actually resumes.
+    if (!_initialized && !_engineEx && _currentPath.empty()) {
+        // Nothing was ever asked to play (taskbar-only run): remember the host instead of spending a
+        // D3D device + MediaEngine on an idle pipeline. The next Initialize() builds it for real.
         _hostHwnd = newHostHwnd;
         return true;
     }
@@ -909,19 +908,13 @@ bool MediaFoundationPlayer::RebuildPipeline(HWND hostHwnd) {
     const bool savedMuted = _muted;
     const int savedVol = _volume;
     const bool savedPaused = _paused.load();
-    const double savedResumeTime = _pendingResumeTime;
 
     TearDown();
     if (!Initialize(hostHwnd, savedMuted, savedVol)) {
         _sourceFailed.store(true);
         return false;
     }
-    if (savedPath.empty()) return true;
-    const bool ok = LoadFile(savedPath, savedPaused);
-    if (ok && savedResumeTime > 0.0) {
-        _pendingResumeTime = savedResumeTime;
-    }
-    return ok;
+    return savedPath.empty() || LoadFile(savedPath, savedPaused);
 }
 
 bool MediaFoundationPlayer::RecoverIfDeviceLost() {
@@ -994,7 +987,6 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
     _cropNeedsBind = false;
     _metadataReady = false;
-    _pendingResumeTime = 0.0;
     CancelLoopMarker();
     const uint32_t gen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(gen);
@@ -1182,14 +1174,6 @@ void MediaFoundationPlayer::OnMetadataReady() {
     }
     _metadataReady = true;
     SyncAudioStreamSelection();
-    if (_pendingResumeTime > 0.0) {
-        const double resumeAt = _pendingResumeTime;
-        _pendingResumeTime = 0.0;
-        const double dur = _engineEx->GetDuration();
-        if (std::isfinite(dur) && resumeAt + 0.5 < dur) {
-            _engineEx->SetCurrentTimeEx(resumeAt, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
-        }
-    }
     BindDirectCompositionSurface();
 }
 
@@ -1371,28 +1355,6 @@ void MediaFoundationPlayer::TrimGpuMemory() {
     }
 }
 
-bool MediaFoundationPlayer::EnterStandby() {
-    if (_appShutdown.load() || _inStandby || !_initialized || _currentPath.empty()) return false;
-    _pendingResumeTime = 0.0;
-    if (_engineEx && _presentedFrame.load()) {
-        const double pos = _engineEx->GetCurrentTime();
-        const double dur = _engineEx->GetDuration();
-        if (std::isfinite(pos) && pos > 0.25 && (!std::isfinite(dur) || pos + 0.5 < dur)) {
-            _pendingResumeTime = pos;
-        }
-    }
-    _inStandby = true;
-    TearDown();
-    // Unload idle in-proc COM codec DLLs and compact freed heap blocks after tearing down MF/D3D11.
-    CoFreeUnusedLibraries();
-    HeapCompact(GetProcessHeap(), 0);
-    return true;
-}
-
-bool MediaFoundationPlayer::IsInStandby() const {
-    return _inStandby;
-}
-
 void MediaFoundationPlayer::SetPaused(bool paused) {
     const bool wasPaused = _paused.exchange(paused);
     if (wasPaused == paused && (paused || _engineEx)) return;
@@ -1402,13 +1364,6 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
         return;
     }
     if (_appShutdown.load()) return;
-    if (_inStandby) {
-        _inStandby = false;
-        if (!RebuildPipeline(_hostHwnd)) {
-            _sourceFailed.store(true);
-        }
-        return;
-    }
     if (!_engineEx) {
         // A previous device-lost recovery may have failed outright, leaving no engine at all.
         // Retry a full rebuild (throttled) so the desktop does not stay black until the user
@@ -1454,8 +1409,6 @@ void MediaFoundationPlayer::OnResize() {
 
 void MediaFoundationPlayer::Shutdown() {
     // Later calls are harmless (including the destructor after explicit shutdown).
-    _inStandby = false;
-    _pendingResumeTime = 0.0;
     if (!_appShutdown.exchange(true)) TearDown();
 }
 
