@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number (e.g. 1.0.0)'
+        description: '版本号（例如 1.0.0）'
         required: true
         default: '1.0.0'
       publish_release:
-        description: 'Publish GitHub Release & Tag after build'
+        description: '构建后发布 GitHub Release'
         type: boolean
         default: true
 
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Portable (${{ matrix.arch }})
+    name: 构建便携版 (${{ matrix.arch }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -33,23 +33,23 @@ jobs:
     env:
       RELEASE_VERSION: ${{ inputs.version }}
     steps:
-      - name: Checkout repository
+      - name: 拉取代码
         uses: actions/checkout@v6
 
-      - name: Configure CMake (${{ matrix.arch }})
+      - name: 配置 CMake
         shell: pwsh
         run: |
           $ver = $env:RELEASE_VERSION.TrimStart('v', 'V')
-          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Use a version such as 1.2.3.' }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw '版本号格式应为 x.y.z（如 1.0.0）' }
           "NORMALIZED_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
           cmake -S . -B build-${{ matrix.arch }} -A ${{ matrix.arch }} -DLEAPAPER_VERSION="$ver"
 
-      - name: Build Release (${{ matrix.arch }})
+      - name: 编译 Release
         shell: pwsh
         run: |
           cmake --build build-${{ matrix.arch }} --config Release --parallel
 
-      - name: Prepare portable package & Release ZIP
+      - name: 打包便携 ZIP 与校验值
         id: pkg
         shell: pwsh
         run: |
@@ -64,13 +64,13 @@ jobs:
 
           $exeKb = [Math]::Round((Get-Item "$stage/Leapaper.exe").Length / 1KB, 1)
           $dllKb = [Math]::Round((Get-Item "$stage/LeapaperTaskbarTAP.dll").Length / 1KB, 1)
-          Write-Host "Leapaper.exe size: $exeKb KB | LeapaperTaskbarTAP.dll size: $dllKb KB"
+          Write-Host "EXE: $exeKb KB | DLL: $dllKb KB"
 
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
           $zipPath = Join-Path (Get-Item -LiteralPath 'release-assets').FullName "$pkgName.zip"
           $packageFiles = @('Leapaper.exe', 'LeapaperTaskbarTAP.dll')
           $expected = @($packageFiles | ForEach-Object { "Leapaper/$_" })
-          # Zip entry names are explicit and independent of the staging path.
+
           Add-Type -AssemblyName System.IO.Compression
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zipStream = [System.IO.File]::Create($zipPath)
@@ -86,12 +86,11 @@ jobs:
             $zipStream.Dispose()
           }
 
-          # Fail before publishing if the archive has unexpected entries.
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
           try {
             $files = @($archive.Entries | ForEach-Object { $_.FullName })
             if ($files.Count -ne $expected.Count -or (Compare-Object $expected $files -CaseSensitive)) {
-              throw "Unexpected ZIP layout: $($files -join ', ')"
+              throw "ZIP 目录异常: $($files -join ', ')"
             }
           } finally {
             $archive.Dispose()
@@ -100,9 +99,9 @@ jobs:
           $zipKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
           "$hash  $pkgName.zip" | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding utf8NoBOM
-          Write-Host "Portable ZIP size: $zipKb KB | SHA256: $hash"
+          Write-Host "ZIP: $zipKb KB | SHA256: $hash"
 
-      - name: Upload portable artifact (single-layer ZIP)
+      - name: 上传构建产物
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pkg.outputs.pkg_name }}
@@ -110,7 +109,7 @@ jobs:
           compression-level: 9
           retention-days: 14
 
-      - name: Publish GitHub Release
+      - name: 发布 GitHub Release
         if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v3
         with:
@@ -121,11 +120,12 @@ jobs:
           make_latest: true
           generate_release_notes: false
           body: |
-            - 纯 C++20 / Win32 + Windows Media Foundation + DirectComposition 零拷贝硬件直出，绿色免安装（无需 .NET 或第三方运行库）。
-            - 播放首帧后才保存新壁纸选择；复用视频解码与合成管线，支持自动裁边、原生循环与 D3D11 设备恢复。
-            - 任务栏设置统一为「启用样式：」总开关，支持全透明、模糊、亚克力及单独的图标样式；退出时尝试恢复 Explorer 原貌。
-            - 支持按需开启事件驱动最大化样式与开始菜单样式、全屏/最大化/电池/锁屏自动暂停及显存裁剪。
-            - 便携包校验值见 `SHA256SUMS.txt`。
+            **跃然壁纸（Leapaper）**是一款面向 Windows 11 x64 的轻量级本地动态壁纸与任务栏美化便携软件，基于原生 C++20、Win32、Media Foundation 与 DirectComposition 构建，零第三方运行库依赖，解压即用。
+
+            - **原生硬件视频壁纸**：支持 MP4、MOV、MKV、WebM、WMV（内置解码器检测与引导安装），无窗口交换链硬件直出与原生分辨率封顶缩放，自动裁切黑白边、片尾无缝循环、首帧确认保存与失败自动回退。
+            - **任务栏样式定制**：「启用样式：」总开关一键开启/还原，支持完全透明、模糊、亚克力与系统默认样式，独立配置图标样式、隐藏分割线，并支持最大化窗口与开始菜单动态切换样式。
+            - **智能省电与低占用**：全屏、最大化、电池供电、锁屏及休眠自动暂停并裁剪闲置显存，静音自动停用音轨解码，纯任务栏模式不加载媒体/D3D 管线，子进程隔离导入弹窗与裁边探测以降低常驻内存。
+            - **绿色便携与恢复**：数据统一保存在程序旁 `data/` 目录，退出或注销时自动还原任务栏与系统幻灯片。便携包校验值见 `SHA256SUMS.txt`。
           files: |
             release-assets/*.zip
             release-assets/SHA256SUMS.txt

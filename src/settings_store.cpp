@@ -33,19 +33,94 @@ static int ParseIntOrDefault(std::string_view s, int fallback, int minVal, int m
     return std::clamp(v, minVal, maxVal);
 }
 
-std::wstring GetCurrentExePath() {
-    std::wstring buf(MAX_PATH, L'\0');
-    while (buf.size() <= 32768) {
-        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-        if (n == 0) return {};
-        if (n < buf.size() - 1) {
-            buf.resize(n);
-            return buf;
+const std::wstring& GetCurrentExePath() {
+    static const std::wstring kExePath = []() -> std::wstring {
+        std::wstring buf(MAX_PATH, L'\0');
+        while (buf.size() <= 32768) {
+            DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+            if (n == 0) return {};
+            if (n < buf.size() - 1) {
+                buf.resize(n);
+                return buf;
+            }
+            if (buf.size() == 32768) break;
+            buf.resize(std::min<size_t>(buf.size() * 2, 32768));
         }
-        if (buf.size() == 32768) break;
-        buf.resize(std::min<size_t>(buf.size() * 2, 32768));
+        return {};
+    }();
+    return kExePath;
+}
+
+bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD pipeBufferSize, HelperProcessPipe& out) {
+    out = {};
+    const std::wstring& exePath = GetCurrentExePath();
+    if (exePath.empty()) return false;
+
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    HANDLE hRead = nullptr;
+    HANDLE hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, pipeBufferSize)) return false;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmdLine;
+    cmdLine.reserve(exePath.size() + args.size() + 4);
+    cmdLine.push_back(L'"');
+    cmdLine.append(exePath);
+    cmdLine.push_back(L'"');
+    if (!args.empty()) {
+        cmdLine.push_back(L' ');
+        cmdLine.append(args);
     }
-    return {};
+
+    // Restrict handle inheritance strictly to hWrite via PROC_THREAD_ATTRIBUTE_HANDLE_LIST so
+    // concurrent helper spawns on different threads can never inherit each other's pipe handles.
+    STARTUPINFOEXW siEx{};
+    siEx.StartupInfo.cb = sizeof(siEx.StartupInfo);
+    siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    siEx.StartupInfo.hStdOutput = hWrite;
+    siEx.StartupInfo.hStdError = nullptr;
+    siEx.StartupInfo.hStdInput = nullptr;
+
+    SIZE_T attrSize = 0;
+    std::vector<BYTE> attrBuf;
+    bool hasAttrList = false;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    if (attrSize > 0) {
+        attrBuf.resize(attrSize);
+        auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+        if (InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+            if (UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                          &hWrite, sizeof(HANDLE), nullptr, nullptr)) {
+                siEx.StartupInfo.cb = sizeof(siEx);
+                siEx.lpAttributeList = attrList;
+                hasAttrList = true;
+            } else {
+                DeleteProcThreadAttributeList(attrList);
+            }
+        }
+    }
+
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = creationFlags | (hasAttrList ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+    const BOOL created = CreateProcessW(
+        exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+        flags, nullptr, nullptr, &siEx.StartupInfo, &pi);
+
+    if (hasAttrList) {
+        DeleteProcThreadAttributeList(siEx.lpAttributeList);
+    }
+    CloseHandle(hWrite);
+
+    if (!created) {
+        CloseHandle(hRead);
+        return false;
+    }
+
+    out.hProcess = pi.hProcess;
+    out.hThread = pi.hThread;
+    out.hStdoutRead = hRead;
+    out.processId = pi.dwProcessId;
+    return true;
 }
 
 std::string WideToUtf8(std::wstring_view w) {
@@ -378,7 +453,7 @@ void SyncAutoStartRegistry(bool enabled) {
     }
 
     if (enabled) {
-        std::wstring exePath = GetCurrentExePath();
+        const std::wstring& exePath = GetCurrentExePath();
         if (!exePath.empty()) {
             std::wstring cmd = L"\"" + exePath + L"\"";
             if (!exists || _wcsicmp(curVal.c_str(), cmd.c_str()) != 0) {
@@ -405,6 +480,14 @@ void AppendLog(const std::wstring& msg) {
         logPath.c_str(), FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        std::error_code dirEc;
+        fs::create_directories(logPath.parent_path(), dirEc);
+        file = CreateFileW(
+            logPath.c_str(), FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (file == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);

@@ -4,7 +4,6 @@
 #include "win_utils.h"
 #include <dwmapi.h>
 #include <shellapi.h>
-#include <shlobj.h>
 #include <shobjidl.h>
 #include <algorithm>
 #include <array>
@@ -160,7 +159,10 @@ bool TaskbarManager::InitTapIpc() {
     _tapPreviousNotified = false;
     _tapRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, kTapRestoredEvtName);
     if (_tapRestoredEvt) ResetEvent(_tapRestoredEvt);
-    _tapSessionId = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) | (GetTickCount64() & 0xFFFFFFFFull);
+    static std::atomic<uint32_t> s_sessionSeq{ 0 };
+    const uint32_t seq = s_sessionSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    _tapSessionId = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) |
+                    ((static_cast<uint64_t>(GetTickCount64()) ^ seq) & 0xFFFFFFFFull);
     wchar_t restoredName[96]{};
     FormatTapSessionRestoredEventName(_tapSessionId, restoredName, ARRAYSIZE(restoredName));
     _tapSessionRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, restoredName);
@@ -808,14 +810,20 @@ bool TaskbarManager::IsDesktopShellWindow(HWND hwnd) const {
            wcscmp(cls, L"WorkerW") == 0;
 }
 
-bool TaskbarManager::IsStartMenuHwndStillVisible() const {
-    if (!_startMenuHwnd || !IsWindow(_startMenuHwnd)) return false;
-    if (!IsWindowVisible(_startMenuHwnd) || IsWindowCloakedAttr(_startMenuHwnd)) return false;
+static bool IsOnScreenStartSurface(HWND hwnd, RECT* outRc = nullptr) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (!IsWindowVisible(hwnd) || IsWindowCloakedAttr(hwnd)) return false;
     RECT rc{};
-    if (FAILED(DwmGetWindowAttribute(_startMenuHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-        if (!GetWindowRect(_startMenuHwnd, &rc)) return false;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+        if (!GetWindowRect(hwnd, &rc)) return false;
     }
-    return (rc.right - rc.left) >= 160 && (rc.bottom - rc.top) >= 160;
+    if ((rc.right - rc.left) < 160 || (rc.bottom - rc.top) < 160) return false;
+    if (outRc) *outRc = rc;
+    return true;
+}
+
+bool TaskbarManager::IsStartMenuHwndStillVisible() const {
+    return IsOnScreenStartSurface(_startMenuHwnd);
 }
 
 bool TaskbarManager::IsStartOrShellTransientWindow(HWND hwnd) const {
@@ -909,7 +917,8 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
         return;
     }
 
-    if (self->_startMenuHwnd && !self->IsStartMenuHwndStillVisible()) {
+    const bool hwndVisible = self->_startMenuHwnd && self->IsStartMenuHwndStillVisible();
+    if (self->_startMenuHwnd && !hwndVisible) {
         if (!inGracePeriod) {
             self->SetStartMenuOpenState(false, nullptr, nullptr, true);
             return;
@@ -919,7 +928,7 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
     if (inGracePeriod) return;
 
     const bool fgIsTransient = fg && self->IsStartOrShellTransientWindow(fg);
-    if (!fgIsTransient && !self->IsStartMenuHwndStillVisible()) {
+    if (!fgIsTransient && !hwndVisible) {
         if (++self->_startStaleTicks >= 2) {
             self->SetStartMenuOpenState(false, nullptr, nullptr, true);
         }
@@ -1021,12 +1030,8 @@ bool TaskbarManager::IsStartMenuWindow(HWND hwnd, bool requireOnScreen) {
     if (!IsProcessImageName(pid, L"StartMenuExperienceHost.exe")) return false;
 
     if (requireOnScreen) {
-        if (!IsWindowVisible(hwnd) || IsWindowCloakedAttr(hwnd)) return false;
         RECT rc{};
-        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-            if (!GetWindowRect(hwnd, &rc)) return false;
-        }
-        if ((rc.right - rc.left) < 160 || (rc.bottom - rc.top) < 160) return false;
+        if (!IsOnScreenStartSurface(hwnd, &rc)) return false;
         if (!MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) return false;
     }
     return true;
@@ -1036,17 +1041,15 @@ bool TaskbarManager::IsStartMenuVisibleNow() const {
     bool launcherVis = false;
     if (QueryAppVisibilityLauncherOpen(launcherVis)) {
         if (!launcherVis) return false;
-        if (_startMenuHwnd && !IsStartMenuHwndStillVisible()) {
+        const bool hwndVisible = _startMenuHwnd && IsStartMenuHwndStillVisible();
+        if (_startMenuHwnd && !hwndVisible) {
             return false;
         }
         HWND fg = GetForegroundWindow();
         if (fg && IsStartOrShellTransientWindow(fg)) {
             return true;
         }
-        if (IsStartMenuHwndStillVisible()) {
-            return true;
-        }
-        return false;
+        return hwndVisible;
     }
 
     HWND candidate = nullptr;
@@ -1061,15 +1064,7 @@ bool TaskbarManager::IsStartMenuVisibleNow() const {
     DWORD pid = 0;
     GetWindowThreadProcessId(candidate, &pid);
     if (!pid) return false;
-    if (IsProcessImageName(pid, L"StartMenuExperienceHost.exe")) {
-        if (!IsWindowVisible(candidate) || IsWindowCloakedAttr(candidate)) return false;
-        RECT rc{};
-        if (FAILED(DwmGetWindowAttribute(candidate, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-            if (!GetWindowRect(candidate, &rc)) return false;
-        }
-        return (rc.right - rc.left) >= 160 && (rc.bottom - rc.top) >= 160;
-    }
-    return false;
+    return IsProcessImageName(pid, L"StartMenuExperienceHost.exe") && IsOnScreenStartSurface(candidate);
 }
 
 void TaskbarManager::InitAppVisibility() {
@@ -1119,10 +1114,8 @@ HMONITOR TaskbarManager::QueryStartMenuMonitor() const {
     return MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
 }
 
-HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd) const {
-    APPBARDATA stateData{};
-    stateData.cbSize = sizeof(stateData);
-    if ((SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) != 0) {
+HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd, bool autoHide) const {
+    if (autoHide) {
         AutoHideMonitorCtx ctx{ taskbarHwnd, nullptr };
         // EnumDisplayMonitors returns FALSE when the callback stops early after finding a match;
         // check ctx.found directly instead of the EnumDisplayMonitors return value.
@@ -1172,20 +1165,26 @@ void TaskbarManager::ResetState(bool attach) {
     _startStaleTicks = 0;
     _isTaskbarDark = IsTaskbarDarkTheme();
 
+    APPBARDATA stateData{};
+    stateData.cbSize = sizeof(stateData);
+    const bool autoHide = (SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) != 0;
+
     DWORD xamlExplorerPid = 0;
     HWND mainBar = nullptr;
     while ((mainBar = FindWindowExW(nullptr, mainBar, L"Shell_TrayWnd", nullptr)) != nullptr) {
         if (IsExplorerWindow(mainBar)) {
             GetWindowThreadProcessId(mainBar, &xamlExplorerPid);
-            InsertTaskbar(GetTaskbarMonitor(mainBar), mainBar);
+            InsertTaskbar(GetTaskbarMonitor(mainBar, autoHide), mainBar);
             break;
         }
     }
 
     HWND secBar = nullptr;
     while ((secBar = FindWindowExW(nullptr, secBar, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
-        if (IsExplorerWindow(secBar)) {
-            InsertTaskbar(GetTaskbarMonitor(secBar), secBar);
+        DWORD secPid = 0;
+        GetWindowThreadProcessId(secBar, &secPid);
+        if ((xamlExplorerPid != 0 && secPid == xamlExplorerPid) || IsExplorerWindow(secBar)) {
+            InsertTaskbar(GetTaskbarMonitor(secBar, autoHide), secBar);
         }
     }
 
@@ -1498,7 +1497,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
                 return; // Still maximized on the same monitor; skip DWM IPC
             }
         }
-        if (InsertWindow(rootHwnd, true) && wasMax != nowActiveMax) {
+        if (InsertWindow(rootHwnd, true)) {
             ScheduleTransitionReassert();
         }
         break;

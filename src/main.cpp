@@ -135,7 +135,7 @@ public:
     AppSettings& Settings() override { return _settings; }
     HWND TrayHandle() const override { return _trayHwnd; }
     static std::wstring NormalizePathKey(const fs::path& p) {
-        std::wstring s = p.wstring();
+        std::wstring s = p.lexically_normal().wstring();
         std::transform(s.begin(), s.end(), s.begin(), ::towlower);
         return s;
     }
@@ -624,6 +624,11 @@ private:
             (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
             AttachWallpaperWithRetry(true);
         }
+        // If startup began paused (and therefore left Windows slideshow enabled), suspend it as
+        // soon as active playback resumes with a presented frame.
+        if (!paused && HasActiveWallpaper() && _hostAttached && _player.HasPresentedFrame()) {
+            SuspendSystemSlideshowIfActive();
+        }
         if (paused && HasActiveWallpaper() && immediateTrim) {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
             _player.TrimGpuMemory();
@@ -792,7 +797,7 @@ private:
     }
 
     static void CALLBACK ProgmanReorderHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
-        if (!g_instance || g_instance->IsEffectivelyPaused()) return;
+        if (!g_instance || g_instance->_sessionLocked || g_instance->_systemSuspended || !g_instance->HasActiveWallpaper()) return;
         HWND progman = GetCachedProgman();
         if (progman && (hwnd == progman || GetParent(hwnd) == progman) && IsWindowVisible(g_instance->_hostHwnd)) {
             if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();

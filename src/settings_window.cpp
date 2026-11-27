@@ -119,6 +119,7 @@ void SetComboSelection(HWND combo, int index) {
     if (!combo) return;
     if (static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0)) == index) return;
     SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+    InvalidateRect(combo, nullptr, FALSE);
 }
 
 void PopulateStyleCombo(HWND combo, const std::wstring& lang, int selected) {
@@ -355,7 +356,7 @@ void SettingsWindow::RecreateFonts() {
     _fontRegular = newReg;
     _fontBold    = newBold;
     _fontSmall   = newSmall;
-    _fontLang    = _app ? _app->Settings().language : std::wstring();
+    _fontIsZh    = IsChineseUi(_app ? _app->Settings().language : std::wstring(L"zh-CN"));
 
     // The library box is sized by rows, not by a fixed pixel height: measure the list font at the
     // current DPI and store the item height the list box really uses. The layout then adds the
@@ -505,9 +506,11 @@ void SettingsWindow::EnsureControlVisible(HWND ctrl) {
         if (p.hwnd == ctrl) { found = &p; break; }
     }
     if (!found) return;
-    // A combo's placement is as tall as its drop-down list; only the field is on screen.
-    const int visibleH = std::min(found->h, S(30));
     const int pad = S(10);
+    // A combo's placement includes its drop-down list height; only its closed field sits on screen.
+    // All other controls (including the 5-row library list) use their real height, capped to the viewport.
+    const int rawVisibleH = IsOwnerDrawComboId(GetDlgCtrlID(ctrl)) ? S(kRowH) : found->h;
+    const int visibleH = std::min(rawVisibleH, std::max(S(kRowH), _viewH - 2 * pad));
     if (_scrollV) {
         const int top = found->y - _scrollY;
         if (top < pad) {
@@ -624,11 +627,14 @@ void SettingsWindow::RebuildLayout() {
     // A frameless picker needs no room for a button: its width is the widest value plus the value
     // inset, the gap and the chevron. The drop-down list is widened separately so every option
     // stays readable without stretching the row that holds the picker.
-    auto fitCombo = [&](HWND combo, HFONT font, std::initializer_list<const char*> keys, int minW) -> int {
+    auto fitCombos = [&](std::initializer_list<HWND> combos, HFONT font, std::initializer_list<const char*> keys, int minW) -> int {
         int maxTxt = 0;
         for (const char* k : keys) maxTxt = std::max(maxTxt, textW(font, Tr(k, lang)));
         const int field = std::max(minW, maxTxt + S(8) + S(6) + S(8) + S(8));
-        if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, std::max(field, maxTxt + S(24)), 0);
+        const int dropW = std::max(field, maxTxt + S(24));
+        for (HWND combo : combos) {
+            if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, dropW, 0);
+        }
         return field;
     };
     // Every check row shares one metric: left inset + glyph + gap + text + right padding. The
@@ -643,11 +649,9 @@ void SettingsWindow::RebuildLayout() {
     const std::initializer_list<const char*> iconKeys  = { "TbIconAuto", "TbIconLight", "TbIconDark" };
     const std::initializer_list<const char*> langKeys  = { "LangSystem", "LangZh", "LangEn" };
 
-    const int styleCmbW  = fitCombo(_cmbTbDesktop, _fontRegular, styleKeys, S(80));
-    fitCombo(_cmbTbMax, _fontRegular, styleKeys, S(80));
-    fitCombo(_cmbTbStart, _fontRegular, styleKeys, S(80));
-    const int iconCmbW   = fitCombo(_cmbTbIconStyle, _fontRegular, iconKeys, S(64));
-    const int langComboW = fitCombo(_cmbLang, _fontSmall, langKeys, S(64));
+    const int styleCmbW  = fitCombos({ _cmbTbDesktop, _cmbTbMax, _cmbTbStart }, _fontRegular, styleKeys, S(80));
+    const int iconCmbW   = fitCombos({ _cmbTbIconStyle }, _fontRegular, iconKeys, S(64));
+    const int langComboW = fitCombos({ _cmbLang }, _fontSmall, langKeys, S(64));
 
     // ---- intrinsic widths -------------------------------------------------------------------
     const int wEnable    = chkW("OptTbEnable");
@@ -823,8 +827,14 @@ void SettingsWindow::RebuildLayout() {
     _layoutValid = true;
 }
 
-void SettingsWindow::UpdateScrollMetrics() {
-    if (!_hwnd || !IsWindow(_hwnd)) return;
+bool SettingsWindow::UpdateScrollMetrics() {
+    if (!_hwnd || !IsWindow(_hwnd)) return false;
+    const bool prevScrollV = _scrollV;
+    const bool prevScrollH = _scrollH;
+    const int prevScrollX = _scrollX;
+    const int prevScrollY = _scrollY;
+    const int prevViewW = _viewW;
+    const int prevViewH = _viewH;
     _contentW = _plan.contentW;
     _contentH = _plan.contentH;
 
@@ -916,6 +926,10 @@ void SettingsWindow::UpdateScrollMetrics() {
     if (nx != cur.left || ny != cur.top) {
         SetWindowPos(_hwnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    return styleChanged ||
+           prevScrollV != _scrollV || prevScrollH != _scrollH ||
+           prevScrollX != _scrollX || prevScrollY != _scrollY ||
+           prevViewW != _viewW || prevViewH != _viewH;
 }
 
 void SettingsWindow::ApplyPlacements() {
@@ -977,7 +991,8 @@ void SettingsWindow::ShowOrActivate() {
     }
 
     if (_hwnd && IsWindow(_hwnd)) {
-        ShowWindow(_hwnd, SW_RESTORE);
+        if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
+        else ShowWindow(_hwnd, SW_SHOW);
         HWND fgTarget = GetLastActivePopup(_hwnd);
         SetForegroundWindow((fgTarget && IsWindow(fgTarget)) ? fgTarget : _hwnd);
         if (!_inModalDialog) {
@@ -1063,8 +1078,8 @@ void SettingsWindow::ShowOrActivate() {
     if (GetWindowRect(_hwnd, &wr)) {
         const int realW = wr.right - wr.left;
         const int realH = wr.bottom - wr.top;
-        const int cx = workArea.left + ((workArea.right - workArea.left) - realW) / 2;
-        const int cy = workArea.top + ((workArea.bottom - workArea.top) - realH) / 2;
+        const int cx = std::max<int>(workArea.left, workArea.left + ((workArea.right - workArea.left) - realW) / 2);
+        const int cy = std::max<int>(workArea.top, workArea.top + ((workArea.bottom - workArea.top) - realH) / 2);
         SetWindowPos(_hwnd, nullptr, cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -1214,7 +1229,10 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
     const int sel = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
     wchar_t text[256]{};
     if (sel >= 0) {
-        SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(text));
+        const LRESULT len = SendMessageW(combo, CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0);
+        if (len > 0 && static_cast<size_t>(len) < std::size(text)) {
+            SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(text));
+        }
     }
 
     const int half = std::max<int>(2, S(4));
@@ -1410,9 +1428,9 @@ void SettingsWindow::ApplyLocalization() {
     const int sel = (lang == L"zh-CN") ? 1 : (lang == L"en-US" ? 2 : 0);
     SendMessageW(_cmbLang, CB_SETCURSEL, sel, 0);
 
-    // English uses Segoe UI, Chinese uses Microsoft YaHei UI; CreateControls already built the
-    // first font set, so a switch back to the same language does not churn GDI objects again.
-    if (_fontLang != lang) RecreateFonts();
+    // English uses Segoe UI, Chinese uses Microsoft YaHei UI; skip font churn when switching
+    // between "system" and the OS's own language (same font family).
+    if (!_fontRegular || _fontIsZh != IsChineseUi(lang)) RecreateFonts();
     LayoutAllControls();
     // The new labels have different metrics; keep the keyboard focus inside the visible viewport.
     if (HWND focus = GetFocus(); focus && IsChild(_hwnd, focus)) EnsureControlVisible(focus);
@@ -1574,98 +1592,74 @@ void SettingsWindow::OnChooseVideo() {
     bool picked = false;
     bool launchedHelper = false;
 
-    const std::wstring exePath = GetCurrentExePath();
-    if (!exePath.empty()) {
-        SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-        HANDLE hRead = nullptr;
-        HANDLE hWrite = nullptr;
-        if (CreatePipe(&hRead, &hWrite, &sa, 16384)) {
-            SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    wchar_t hwndHex[24]{};
+    swprintf_s(hwndHex, L"%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(_hwnd)));
+    const std::wstring& lang = _app->Settings().language;
+    std::wstring args;
+    args.reserve(48);
+    args += L"--pick-video ";
+    args += hwndHex;
+    args += L" ";
+    args += lang.empty() ? L"system" : lang;
 
-            wchar_t hwndHex[24]{};
-            swprintf_s(hwndHex, L"%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(_hwnd)));
-            const std::wstring& lang = _app->Settings().language;
-            std::wstring cmdLine;
-            cmdLine.reserve(exePath.size() + 64);
-            cmdLine += L"\"";
-            cmdLine += exePath;
-            cmdLine += L"\" --pick-video ";
-            cmdLine += hwndHex;
-            cmdLine += L" ";
-            cmdLine += lang.empty() ? L"system" : lang;
+    HelperProcessPipe child{};
+    if (SpawnSelfWithStdoutPipe(args, 0, 16384, child)) {
+        launchedHelper = true;
+        AllowSetForegroundWindow(child.processId);
 
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdOutput = hWrite;
-            si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        _pickerProcess = child.hProcess;
+        _inModalDialog = true;
+        EnableWindow(_hwnd, FALSE);
 
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
-                               0, nullptr, nullptr, &si, &pi)) {
-                launchedHelper = true;
-                CloseHandle(hWrite);
-                hWrite = nullptr;
-
-                _pickerProcess = pi.hProcess;
-                _inModalDialog = true;
-                EnableWindow(_hwnd, FALSE);
-
-                bool quitReceived = false;
-                WPARAM quitCode = 0;
-                while (true) {
-                    const DWORD waitRes = MsgWaitForMultipleObjectsEx(1, &pi.hProcess, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) break;
-                    MSG msg{};
-                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                        if (msg.message == WM_QUIT) {
-                            quitReceived = true;
-                            quitCode = msg.wParam;
-                            TerminateProcess(pi.hProcess, 1);
-                            break;
-                        }
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if (quitReceived) {
-                        WaitForSingleObject(pi.hProcess, 250);
-                        break;
-                    }
+        bool quitReceived = false;
+        WPARAM quitCode = 0;
+        while (true) {
+            const DWORD waitRes = MsgWaitForMultipleObjectsEx(1, &child.hProcess, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) break;
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    quitReceived = true;
+                    quitCode = msg.wParam;
+                    TerminateProcess(child.hProcess, 1);
+                    break;
                 }
-
-                DWORD exitCode = 1;
-                GetExitCodeProcess(pi.hProcess, &exitCode);
-                _pickerProcess = nullptr;
-                _inModalDialog = false;
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-
-                if (_hwnd && IsWindow(_hwnd)) {
-                    EnableWindow(_hwnd, TRUE);
-                    if (!_sessionEnding) SetForegroundWindow(_hwnd);
-                }
-
-                if (exitCode == 0 && !_sessionEnding) {
-                    std::string utf8;
-                    char chunkBuf[1024];
-                    DWORD bytesRead = 0;
-                    while (ReadFile(hRead, chunkBuf, sizeof(chunkBuf), &bytesRead, nullptr) && bytesRead > 0) {
-                        utf8.append(chunkBuf, bytesRead);
-                        if (utf8.size() >= 16384) break;
-                    }
-                    chosenPath = Utf8ToWide(utf8);
-                    picked = !chosenPath.empty();
-                }
-                CloseHandle(hRead);
-                if (quitReceived) {
-                    PostQuitMessage(static_cast<int>(quitCode));
-                    return;
-                }
-            } else {
-                CloseHandle(hWrite);
-                CloseHandle(hRead);
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
+            if (quitReceived) {
+                WaitForSingleObject(child.hProcess, 250);
+                break;
+            }
+        }
+
+        DWORD exitCode = 1;
+        GetExitCodeProcess(child.hProcess, &exitCode);
+        _pickerProcess = nullptr;
+        _inModalDialog = false;
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+
+        if (_hwnd && IsWindow(_hwnd)) {
+            EnableWindow(_hwnd, TRUE);
+            if (!_sessionEnding) SetForegroundWindow(_hwnd);
+        }
+
+        if (exitCode == 0 && !_sessionEnding) {
+            std::string utf8;
+            char chunkBuf[1024];
+            DWORD bytesRead = 0;
+            while (ReadFile(child.hStdoutRead, chunkBuf, sizeof(chunkBuf), &bytesRead, nullptr) && bytesRead > 0) {
+                utf8.append(chunkBuf, bytesRead);
+                if (utf8.size() >= 16384) break;
+            }
+            chosenPath = Utf8ToWide(utf8);
+            picked = !chosenPath.empty();
+        }
+        CloseHandle(child.hStdoutRead);
+        if (quitReceived) {
+            PostQuitMessage(static_cast<int>(quitCode));
+            return;
         }
     }
 
@@ -1773,7 +1767,7 @@ void SettingsWindow::ResetChildHandles() {
     _tabStops.shrink_to_fit();
     _lastFocus = nullptr;
     _hotCombo = nullptr;
-    _fontLang.clear();
+    _fontIsZh = false;
     _listItemH = 0;
     _plan = LayoutPlan{};
     _layoutValid = false;
@@ -1996,14 +1990,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
         }
         if (wParam == SPI_SETWORKAREA && _layoutValid) {
-            LayoutAllControls();
+            if (UpdateScrollMetrics()) ApplyPlacements();
         }
         return 0;
     }
 
     case WM_DISPLAYCHANGE:
     case WM_EXITSIZEMOVE:
-        if (_layoutValid) LayoutAllControls();
+        if (_layoutValid && UpdateScrollMetrics()) ApplyPlacements();
         return 0;
 
     case WM_PAINT: {

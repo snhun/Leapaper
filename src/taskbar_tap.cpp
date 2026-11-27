@@ -84,16 +84,17 @@ using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
     CLSID tapClsid,
     LPCWSTR wszInitializationData);
 
+// Zero-allocation WinRT fast-pass HSTRING reference (for string literals / long-lived buffers).
 class HStringRef {
 public:
     explicit HStringRef(const wchar_t* s) {
-        if (s) WindowsCreateString(s, static_cast<UINT32>(wcslen(s)), &_h);
+        if (s) WindowsCreateStringReference(s, static_cast<UINT32>(wcslen(s)), &_hdr, &_h);
     }
-    ~HStringRef() {
-        if (_h) WindowsDeleteString(_h);
-    }
+    HStringRef(const HStringRef&) = delete;
+    HStringRef& operator=(const HStringRef&) = delete;
     HSTRING Get() const { return _h; }
 private:
+    HSTRING_HEADER _hdr{};
     HSTRING _h = nullptr;
 };
 
@@ -163,6 +164,10 @@ struct UiThreadFactories {
     ComPtr<WUXS::IShapeStatics> shapeStatics;
     ComPtr<WUX::IFrameworkElementStatics2> feStatics2;
     ComPtr<WUX::IUIElementStatics> uiStatics;
+    ComPtr<WUX::IDependencyProperty> opacityProp;
+    ComPtr<WUX::IDependencyProperty> visibilityProp;
+    ComPtr<WUX::IDependencyProperty> requestedThemeProp;
+    ComPtr<WUX::IDependencyProperty> fillProp;
     ComPtr<IInspectable> unsetValue;
     ComPtr<WUXM::IBrush> transparentBrush;
 
@@ -221,6 +226,30 @@ struct UiThreadFactories {
             RoGetActivationFactory(cls.Get(), IID_PPV_ARGS(&uiStatics));
         }
         return uiStatics.Get();
+    }
+    WUX::IDependencyProperty* GetOpacityProp() {
+        if (!opacityProp) {
+            if (auto* statics = GetUiStatics()) statics->get_OpacityProperty(&opacityProp);
+        }
+        return opacityProp.Get();
+    }
+    WUX::IDependencyProperty* GetVisibilityProp() {
+        if (!visibilityProp) {
+            if (auto* statics = GetUiStatics()) statics->get_VisibilityProperty(&visibilityProp);
+        }
+        return visibilityProp.Get();
+    }
+    WUX::IDependencyProperty* GetRequestedThemeProp() {
+        if (!requestedThemeProp) {
+            if (auto* statics = GetFeStatics2()) statics->get_RequestedThemeProperty(&requestedThemeProp);
+        }
+        return requestedThemeProp.Get();
+    }
+    WUX::IDependencyProperty* GetFillProp() {
+        if (!fillProp) {
+            if (auto* statics = GetShapeStatics()) statics->get_FillProperty(&fillProp);
+        }
+        return fillProp.Get();
     }
     IInspectable* GetUnsetValue() {
         if (!unsetValue) {
@@ -295,7 +324,8 @@ static void ResolveMonitorAppearance(
     }
 }
 
-// Minimal D2D GaussianBlur effect node (mirrors TranslucentTB's XamlBlurBrush: ICompositor2::CreateBackdropBrush + GaussianBlur)
+// Minimal D2D GaussianBlur/Acrylic effect node (mirrors TranslucentTB's XamlBlurBrush: ICompositor2::CreateBackdropBrush).
+// Uses fixed inline slots (max 3 props / 2 sources) to avoid per-node vector heap allocations inside explorer.exe.
 class BlurEffectNode final
     : public WGE::IGraphicsEffect
     , public WGE::IGraphicsEffectSource
@@ -303,8 +333,12 @@ class BlurEffectNode final
 public:
     explicit BlurEffectNode(const GUID& effectId) : _effectId(effectId) {}
 
-    void AddProperty(ComPtr<WF::IPropertyValue> val) { _props.push_back(std::move(val)); }
-    void AddSource(ComPtr<WGE::IGraphicsEffectSource> src) { _sources.push_back(std::move(src)); }
+    void AddProperty(ComPtr<WF::IPropertyValue> val) {
+        if (_propCount < ARRAYSIZE(_props)) _props[_propCount++] = std::move(val);
+    }
+    void AddSource(ComPtr<WGE::IGraphicsEffectSource> src) {
+        if (_sourceCount < ARRAYSIZE(_sources)) _sources[_sourceCount++] = std::move(src);
+    }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -365,12 +399,12 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) override {
         if (!count) return E_POINTER;
-        *count = static_cast<UINT>(_props.size());
+        *count = _propCount;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetProperty(UINT index, WF::IPropertyValue** value) override {
         if (!value) return E_POINTER;
-        if (index >= _props.size() || !_props[index]) {
+        if (index >= _propCount || !_props[index]) {
             *value = nullptr;
             return E_BOUNDS;
         }
@@ -380,7 +414,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetSource(UINT index, WGE::IGraphicsEffectSource** source) override {
         if (!source) return E_POINTER;
-        if (index >= _sources.size() || !_sources[index]) {
+        if (index >= _sourceCount || !_sources[index]) {
             *source = nullptr;
             return E_BOUNDS;
         }
@@ -390,15 +424,17 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) override {
         if (!count) return E_POINTER;
-        *count = static_cast<UINT>(_sources.size());
+        *count = _sourceCount;
         return S_OK;
     }
 
 private:
     std::atomic<ULONG> _refs{ 1 };
     GUID _effectId{};
-    std::vector<ComPtr<WF::IPropertyValue>> _props;
-    std::vector<ComPtr<WGE::IGraphicsEffectSource>> _sources;
+    ComPtr<WF::IPropertyValue> _props[3];
+    ComPtr<WGE::IGraphicsEffectSource> _sources[2];
+    UINT _propCount = 0;
+    UINT _sourceCount = 0;
 };
 
 static ComPtr<WF::IPropertyValue> MakeFloatProp(WF::IPropertyValueStatics* pv, float v) {
@@ -701,7 +737,8 @@ public:
                 leapaper::SrwLockGuard lock(_mtx);
                 auto queueNotify = [&](DWORD ownerTid) {
                     auto uit = _uiWindows.find(ownerTid);
-                    if (uit != _uiWindows.end() && uit->second && IsWindow(uit->second)) {
+                    if (uit != _uiWindows.end() && uit->second && IsWindow(uit->second) &&
+                        std::find(notifyDropHwnds.begin(), notifyDropHwnds.end(), uit->second) == notifyDropHwnds.end()) {
                         notifyDropHwnds.push_back(uit->second);
                     }
                 };
@@ -1221,14 +1258,14 @@ private:
                 const DWORD tid = GetCurrentThreadId();
                 if (wParam == kApplyDestroyOnly) {
                     site->CleanupThreadEntriesOnUiThread(tid);
-                    if (site->_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (site->_pendingRetireAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         SignalRestoredEvent();
                     }
                     DestroyWindow(hwnd);
                 } else if (wParam == kApplyRestoreAndDestroy) {
                     site->ApplyCurrentOnUiThread(tid, kApplyRestore);
                     site->CleanupThreadEntriesOnUiThread(tid);
-                    if (site->_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (site->_pendingRetireAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         SignalRestoredEvent();
                     }
                     DestroyWindow(hwnd); // releases the window's site reference
@@ -1634,10 +1671,9 @@ private:
 
     static HRESULT ApplyOpacity(WUX::IUIElement* ui, OriginalProperty& original,
                                 UiThreadFactories& factories, double opacity) {
-        ComPtr<WUX::IDependencyProperty> prop;
-        auto* statics = factories.GetUiStatics();
-        if (!statics || FAILED(statics->get_OpacityProperty(&prop))) return E_FAIL;
-        const HRESULT capHr = original.Capture(ui, prop.Get(), factories);
+        auto* prop = factories.GetOpacityProp();
+        if (!prop) return E_FAIL;
+        const HRESULT capHr = original.Capture(ui, prop, factories);
         if (FAILED(capHr)) return capHr;
         const HRESULT hr = ui->put_Opacity(opacity);
         if (SUCCEEDED(hr)) original.changed = true;
@@ -1645,10 +1681,9 @@ private:
     }
 
     static HRESULT ShowFill(FillEntry& entry, UiThreadFactories& factories) {
-        ComPtr<WUX::IDependencyProperty> prop;
-        auto* statics = factories.GetUiStatics();
-        if (!statics || FAILED(statics->get_VisibilityProperty(&prop))) return E_FAIL;
-        const HRESULT capHr = entry.originalVisibility.Capture(entry.fillUi.Get(), prop.Get(), factories);
+        auto* prop = factories.GetVisibilityProp();
+        if (!prop) return E_FAIL;
+        const HRESULT capHr = entry.originalVisibility.Capture(entry.fillUi.Get(), prop, factories);
         if (FAILED(capHr)) return capHr;
         const HRESULT hr = entry.fillUi->put_Visibility(WUX::Visibility_Visible);
         if (SUCCEEDED(hr)) entry.originalVisibility.changed = true;
@@ -1707,10 +1742,9 @@ private:
         const WUX::ElementTheme wantTheme = (targetIconStyle == static_cast<int>(leapaper::TAP_ICON_LIGHT))
             ? WUX::ElementTheme_Dark : WUX::ElementTheme_Light;
         const bool changed = !entry.originalTheme.changed || entry.lastAppliedIconStyle != targetIconStyle;
-        ComPtr<WUX::IDependencyProperty> prop;
-        auto* statics = factories.GetFeStatics2();
-        if (!statics || FAILED(statics->get_RequestedThemeProperty(&prop))) return true;
-        const HRESULT capHr = entry.originalTheme.Capture(entry.depObj.Get(), prop.Get(), factories);
+        auto* prop = factories.GetRequestedThemeProp();
+        if (!prop) return true;
+        const HRESULT capHr = entry.originalTheme.Capture(entry.depObj.Get(), prop, factories);
         if (FAILED(capHr)) return !IsDeadObjectHr(capHr);
         const HRESULT hr = entry.fe2->put_RequestedTheme(wantTheme);
         if (SUCCEEDED(hr)) {
@@ -1837,14 +1871,13 @@ private:
             }
 
             if (!entry.fillShape) entry.fillUi.As(&entry.fillShape);
-            ComPtr<WUX::IDependencyProperty> fillProp;
-            auto* shape = factories.GetShapeStatics();
+            auto* fillProp = factories.GetFillProp();
             auto* brush = factories.GetTransparentBrush();
-            if (!entry.fillShape || !shape || !brush || FAILED(shape->get_FillProperty(&fillProp))) {
+            if (!entry.fillShape || !fillProp || !brush) {
                 ResetFillResources(entry, &factories, true);
                 return true;
             }
-            const HRESULT hrCapFill = entry.originalFill.Capture(entry.fillUi.Get(), fillProp.Get(), factories);
+            const HRESULT hrCapFill = entry.originalFill.Capture(entry.fillUi.Get(), fillProp, factories);
             if (FAILED(hrCapFill)) {
                 ResetFillResources(entry, &factories, true);
                 return !IsDeadObjectHr(hrCapFill);
@@ -1917,24 +1950,24 @@ private:
                 if (hwnd && IsWindow(hwnd)) targets.push_back(hwnd);
             }
         }
-        const bool trackAck = (mode == kApplyRestoreAndAck ||
-                               mode == kApplyRestoreAndDestroy ||
-                               mode == kApplyDestroyOnly);
+        const bool isRetire = (mode == kApplyRestoreAndDestroy || mode == kApplyDestroyOnly);
+        const bool trackAck = (mode == kApplyRestoreAndAck || isRetire);
+        auto& ackCounter = isRetire ? _pendingRetireAcks : _pendingRestoreAcks;
         if (trackAck) {
-            _pendingRestoreAcks.store(static_cast<LONG>(targets.size()) + 1, std::memory_order_release);
+            ackCounter.store(static_cast<LONG>(targets.size()) + 1, std::memory_order_release);
         }
-        if (mode == kApplyRestoreAndDestroy || mode == kApplyDestroyOnly) {
+        if (isRetire) {
             leapaper::SrwLockGuard lock(_mtx);
             _uiWindows.clear();
             _handleToKey.clear();
         }
         for (HWND hwnd : targets) {
             if (!PostMessageW(hwnd, kMsgApplyTapState, mode, static_cast<LPARAM>(session)) && trackAck) {
-                _pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel);
+                ackCounter.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
         if (trackAck) {
-            if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (ackCounter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 SignalRestoredEvent(session);
             }
         }
@@ -2159,6 +2192,7 @@ private:
     }
 
     std::atomic<LONG> _pendingRestoreAcks{ 0 };
+    std::atomic<LONG> _pendingRetireAcks{ 0 };
     std::atomic<bool> _retired{ false };
     std::atomic<bool> _ownsSiteClaim{ false };
     HANDLE _stopEvent = nullptr;

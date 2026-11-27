@@ -66,7 +66,7 @@ private:
     void LayoutAllControls();   // recompute metrics for the current text/DPI, then apply them
     void RebuildLayout();
     void ApplyPlacements();     // scroll offset only: no text measuring, no GDI object churn
-    void UpdateScrollMetrics();
+    bool UpdateScrollMetrics();
     void InvalidateLayout() { _layoutValid = false; _layoutDirty = true; }
     void ScrollTo(int y);
     void ScrollToX(int x);
@@ -125,7 +125,7 @@ private:
     HWND _hotCombo = nullptr;       // combo under the pointer, for its hover tint
     std::vector<HWND> _tabStops;    // keyboard order, refreshed on every control creation
     std::wstring _appliedLang;
-    std::wstring _fontLang;       // language the current font set was created for
+    bool _fontIsZh = false;       // script family the current font set was created for (YaHei vs Segoe UI)
     std::vector<std::filesystem::path> _libraryFiles;
     int _libraryActiveIdx = -1;
     int _listItemH = 0;           // measured height of one library row at the current font/DPI

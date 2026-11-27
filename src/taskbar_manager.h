@@ -106,7 +106,7 @@ private:
     bool PruneInvalidMaximizedWindows();
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
-    HMONITOR GetTaskbarMonitor(HWND taskbarHwnd) const;
+    HMONITOR GetTaskbarMonitor(HWND taskbarHwnd, bool autoHide) const;
     HMONITOR QueryStartMenuMonitor() const;
 
     void SyncDynamicSubscriptions();

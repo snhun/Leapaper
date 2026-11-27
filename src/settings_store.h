@@ -1,4 +1,5 @@
 #pragma once
+#include <windows.h>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -32,7 +33,15 @@ std::wstring Utf8ToWide(std::string_view s);
 bool ReadSmallTextFile(const std::filesystem::path& path, std::string& out, int retries = 0, bool* outMissing = nullptr);
 bool WriteAtomicTextFile(const std::filesystem::path& dst, std::string_view bytes, bool flushToDisk = false);
 
-std::wstring GetCurrentExePath();
+struct HelperProcessPipe {
+    HANDLE hProcess = nullptr;
+    HANDLE hThread = nullptr;
+    HANDLE hStdoutRead = nullptr;
+    DWORD processId = 0;
+};
+
+const std::wstring& GetCurrentExePath();
+bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD pipeBufferSize, HelperProcessPipe& out);
 const std::filesystem::path& GetAppRoot();
 const std::filesystem::path& GetDataRoot();
 std::filesystem::path GetConfigFile();

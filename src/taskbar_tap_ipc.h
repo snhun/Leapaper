@@ -61,7 +61,7 @@ inline uint64_t ComputeFileFnv64(const wchar_t* filePath) {
     HANDLE h = CreateFileW(
         filePath, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return 0;
 
     uint64_t hash = 14695981039346656037ULL;

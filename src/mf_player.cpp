@@ -554,37 +554,14 @@ static bool ProbeVideoBordersViaHelper(
     const std::atomic<uint32_t>& activeGen,
     uint32_t jobGen,
     MFVideoNormalizedRect& outRect) {
-    const std::wstring exePath = GetCurrentExePath();
-    if (exePath.empty()) return false;
+    std::wstring args;
+    args.reserve(jobPath.size() + 18);
+    args += L"--probe-crop \"";
+    args += jobPath;
+    args += L"\"";
 
-    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-    HANDLE hRead = nullptr;
-    HANDLE hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 1024)) return false;
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
-    std::wstring cmdLine;
-    cmdLine.reserve(exePath.size() + jobPath.size() + 32);
-    cmdLine += L"\"";
-    cmdLine += exePath;
-    cmdLine += L"\" --probe-crop \"";
-    cmdLine += jobPath;
-    cmdLine += L"\"";
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hWrite;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-
-    PROCESS_INFORMATION pi{};
-    const BOOL created = CreateProcessW(
-        exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
-    CloseHandle(hWrite);
-    if (!created) {
-        CloseHandle(hRead);
+    HelperProcessPipe child{};
+    if (!SpawnSelfWithStdoutPipe(args, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, 1024, child)) {
         return false;
     }
 
@@ -592,37 +569,37 @@ static bool ProbeVideoBordersViaHelper(
     constexpr int kMaxWaitSlices = 300; // 15s cap
     for (int i = 0; i < kMaxWaitSlices; ++i) {
         if (activeGen.load() != jobGen) {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, 200);
+            TerminateProcess(child.hProcess, 1);
+            WaitForSingleObject(child.hProcess, 200);
             break;
         }
-        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(child.hProcess, 50) == WAIT_OBJECT_0) {
             exited = true;
             break;
         }
     }
     if (!exited && activeGen.load() == jobGen) {
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 200);
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, 200);
     }
 
     DWORD exitCode = 1;
-    if (exited) GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if (exited) GetExitCodeProcess(child.hProcess, &exitCode);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
 
     char buf[128]{};
     DWORD totalRead = 0;
     if (exited && exitCode == 0) {
         while (totalRead < sizeof(buf) - 1) {
             DWORD chunk = 0;
-            if (!ReadFile(hRead, buf + totalRead, static_cast<DWORD>(sizeof(buf) - 1 - totalRead), &chunk, nullptr) || chunk == 0) {
+            if (!ReadFile(child.hStdoutRead, buf + totalRead, static_cast<DWORD>(sizeof(buf) - 1 - totalRead), &chunk, nullptr) || chunk == 0) {
                 break;
             }
             totalRead += chunk;
         }
     }
-    CloseHandle(hRead);
+    CloseHandle(child.hStdoutRead);
 
     if (!exited || exitCode != 0 || totalRead == 0) return false;
     std::string_view sv(buf, totalRead);
@@ -1162,6 +1139,11 @@ void MediaFoundationPlayer::SyncAudioStreamSelection() {
     }
     if (changed) {
         _engineEx->ApplyStreamSelections();
+        // Applying stream selections can rebuild the engine topology and drop an armed loop marker.
+        if (_presentedFrame.load() && !_paused.load()) {
+            CancelLoopMarker();
+            ArmLoopMarker();
+        }
     }
 }
 
@@ -1251,7 +1233,7 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
     }
 
     HANDLE hSwapchain = nullptr;
-    const bool hasSwapchain =
+    bool hasSwapchain =
         SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&hSwapchain)) &&
         hSwapchain != nullptr && hSwapchain != INVALID_HANDLE_VALUE;
 
@@ -1312,7 +1294,9 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
     }
 
     MFARGB border{ 0, 0, 0, 0 };
+    bool updatedStream = false;
     if (SUCCEEDED(_engineEx->UpdateVideoStream(&srcRect, &swapRc, &border))) {
+        updatedStream = true;
         _lastWidth = dstW;
         _lastHeight = dstH;
         _lastVideoW = vidW;
@@ -1323,6 +1307,14 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
             _dcompVisual->SetTransform(_dcompScale.Get());
         } else {
             _dcompVisual->SetTransform(static_cast<IDCompositionTransform*>(nullptr));
+        }
+        // Re-query the swapchain handle AFTER UpdateVideoStream: MF creates or replaces the
+        // windowless swapchain on the first call or when swapRc changes dimensions.
+        HANDLE postHandle = nullptr;
+        if (SUCCEEDED(_engineEx->GetVideoSwapchainHandle(&postHandle)) &&
+            postHandle != nullptr && postHandle != INVALID_HANDLE_VALUE) {
+            hSwapchain = postHandle;
+            hasSwapchain = true;
         }
     }
 
@@ -1338,7 +1330,7 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
             }
         }
         if (_dcompSurface) _dcompDevice->Commit();
-    } else if (forceUpdate) {
+    } else if (forceUpdate || updatedStream) {
         _dcompDevice->Commit();
     }
 }
