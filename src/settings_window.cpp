@@ -952,9 +952,10 @@ void SettingsWindow::ApplyPlacements() {
     if (hdwp) EndDeferWindowPos(hdwp);
 
     if (IsWindowVisible(_hwnd)) {
-        // Children were moved with SWP_NOREDRAW; repaint the card background and every control in
-        // one pass so a scroll step never leaves trails behind.
-        RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        // Children were moved with SWP_NOREDRAW; invalidate them so the next WM_PAINT repaints
+        // everything. No RDW_UPDATENOW: forcing a synchronous full repaint per wheel notch made
+        // scrolling stutter, while the normal paint cycle already coalesces the pending update.
+        RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
@@ -1767,6 +1768,9 @@ void SettingsWindow::ResetChildHandles() {
     _tabStops.shrink_to_fit();
     _lastFocus = nullptr;
     _hotCombo = nullptr;
+    // The helper process (if any) is terminated by PrepareForAppExit(); the handle itself is owned
+    // and closed by OnChooseVideo's wait loop, so only the tracking pointer is dropped here.
+    _pickerProcess = nullptr;
     _fontIsZh = false;
     _listItemH = 0;
     _plan = LayoutPlan{};
@@ -1887,6 +1891,18 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
                 return 0;
             }
             break;
+        case VK_ESCAPE:
+            // Esc closes the settings page, except while a drop-down list is open (the combo owns
+            // that key then) or while a modal picker is running.
+            if (self->_hwnd && !self->_inModalDialog && !self->_sessionEnding) {
+                const bool comboDropOpen = IsClassName(hwnd, L"ComboBox") &&
+                                           SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != FALSE;
+                if (!comboDropOpen) {
+                    PostMessageW(self->_hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+            }
+            break;
         case VK_PRIOR:
         case VK_NEXT: {
             // Page keys belong to the focused list box / trackbar / combo; anywhere else they page
@@ -1961,6 +1977,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // the control column so Tab/arrow keys always have a starting point.
         if (!_inModalDialog && !_sessionEnding) FocusFirstControl();
         return 0;
+
+    case WM_KEYDOWN:
+        // The window keeps focus only when no control can take it; Esc must still close the page.
+        if (wParam == VK_ESCAPE && !_inModalDialog && !_sessionEnding) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
 
     case WM_DPICHANGED: {
         if (_sessionEnding) return 0;

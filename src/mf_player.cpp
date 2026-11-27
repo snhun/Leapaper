@@ -1291,8 +1291,11 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
             (cropPixW < static_cast<double>(dstW) - 1.5 || cropPixH < static_cast<double>(dstH) - 1.5)) {
             if (!_dcompScale) _dcompDevice->CreateScaleTransform(&_dcompScale);
             if (_dcompScale) {
-                LONG swapW = std::clamp(static_cast<LONG>(std::lround(cropPixW)), 64L, dstW);
-                LONG swapH = std::clamp(static_cast<LONG>(std::lround(cropPixH)), 64L, dstH);
+                // std::clamp requires lo <= hi; a host narrower than 64px must not be undefined.
+                const LONG maxW = std::max<LONG>(64, dstW);
+                const LONG maxH = std::max<LONG>(64, dstH);
+                LONG swapW = std::clamp(static_cast<LONG>(std::lround(cropPixW)), 64L, maxW);
+                LONG swapH = std::clamp(static_cast<LONG>(std::lround(cropPixH)), 64L, maxH);
                 if (swapW < dstW && (swapW & 1)) ++swapW;
                 if (swapH < dstH && (swapH & 1)) ++swapH;
                 if (swapW < dstW || swapH < dstH) {
