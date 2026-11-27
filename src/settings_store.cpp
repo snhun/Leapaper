@@ -34,6 +34,48 @@ static int ParseIntOrDefault(std::string_view s, int fallback, int minVal, int m
     return std::clamp(v, minVal, maxVal);
 }
 
+// Supported containers, in the order they appear in the picker filter. Adding a format here is
+// enough: both the OPENFILENAME filter and the library scan are derived from this table.
+static constexpr const wchar_t* kSupportedVideoExtensions[] = {
+    L".mp4", L".mov", L".mkv", L".webm", L".wmv"
+};
+
+bool IsSupportedVideoExtension(std::wstring_view extensionWithDotLowercase) {
+    if (extensionWithDotLowercase.empty()) return false;
+    for (const wchar_t* ext : kSupportedVideoExtensions) {
+        if (extensionWithDotLowercase == ext) return true;
+    }
+    return false;
+}
+
+const wchar_t* VideoFileDialogFilter() {
+    static const std::wstring kFilter = []() -> std::wstring {
+        std::wstring patterns;
+        std::wstring names;
+        for (const wchar_t* ext : kSupportedVideoExtensions) {
+            if (!names.empty()) {
+                names.push_back(L';');
+                patterns.push_back(L';');
+            }
+            names.push_back(L'*');
+            names.append(ext);
+            patterns.push_back(L'*');
+            patterns.append(ext);
+        }
+        // OPENFILENAME expects "label\0pattern\0label\0pattern\0\0".
+        std::wstring filter = L"Video Files (" + names + L")";
+        filter.push_back(L'\0');
+        filter.append(patterns);
+        filter.push_back(L'\0');
+        filter.append(L"All Files (*.*)");
+        filter.push_back(L'\0');
+        filter.append(L"*.*");
+        filter.push_back(L'\0');
+        return filter;
+    }();
+    return kFilter.c_str();
+}
+
 const std::wstring& GetCurrentExePath() {
     static const std::wstring kExePath = []() -> std::wstring {
         std::wstring buf(MAX_PATH, L'\0');
@@ -297,7 +339,7 @@ std::vector<fs::path> ListLocalWallpapers() {
         if (!entry.is_regular_file(fileEc) || fileEc) continue;
         auto ext = entry.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-        if (ext == L".mp4" || ext == L".mkv" || ext == L".webm" || ext == L".mov" || ext == L".wmv") {
+        if (IsSupportedVideoExtension(ext)) {
             std::error_code timeEc;
             auto mtime = entry.last_write_time(timeEc);
             items.emplace_back(entry.path(), timeEc ? fs::file_time_type::min() : mtime);

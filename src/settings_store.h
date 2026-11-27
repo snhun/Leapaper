@@ -42,6 +42,12 @@ struct HelperProcessPipe {
 
 const std::wstring& GetCurrentExePath();
 bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD pipeBufferSize, HelperProcessPipe& out);
+
+// Single source of truth for the supported containers: the OPENFILENAME filter and the library
+// scan are both generated from it, so they can never drift apart.
+const wchar_t* VideoFileDialogFilter();
+bool IsSupportedVideoExtension(std::wstring_view extensionWithDotLowercase);
+
 const std::filesystem::path& GetAppRoot();
 const std::filesystem::path& GetDataRoot();
 std::filesystem::path GetConfigFile();

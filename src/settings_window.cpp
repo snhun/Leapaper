@@ -1565,7 +1565,7 @@ int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : nullptr;
-    ofn.lpstrFilter = L"Video Files (*.mp4;*.mov;*.mkv;*.webm;*.wmv)\0*.mp4;*.mov;*.mkv;*.webm;*.wmv\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter = VideoFileDialogFilter();
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = 4096;
     ofn.lpstrTitle = Tr("OpenDialogTitle", langPref);
@@ -1669,7 +1669,7 @@ void SettingsWindow::OnChooseVideo() {
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = _hwnd;
-        ofn.lpstrFilter = L"Video Files (*.mp4;*.mov;*.mkv;*.webm;*.wmv)\0*.mp4;*.mov;*.mkv;*.webm;*.wmv\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFilter = VideoFileDialogFilter();
         ofn.lpstrFile = fileBuf;
         ofn.nMaxFile = 4096;
         ofn.lpstrTitle = Tr("OpenDialogTitle", _app->Settings().language);

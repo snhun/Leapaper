@@ -7,6 +7,7 @@
 - **原生硬件视频壁纸**：支持 MP4、MOV、MKV、WebM、WMV（取决于系统已安装解码器，内置解码器检测与引导安装）。采用无窗口交换链硬件直出、原生分辨率交换链封顶与 DirectComposition 硬件缩放；自动识别并裁切内嵌黑白边，支持片尾提前无缝循环与原生循环回退；新视频成功出首帧后才保存为启动壁纸，加载失败时自动回退至上一个可播壁纸。
 - **任务栏样式定制**：提供「启用样式：」总开关，关闭后立即还原系统原貌并保留全部已选配置。支持完全透明、模糊、亚克力与系统默认样式，支持单独设定浅色／深色／跟随系统图标样式、隐藏顶部分割线（含系统默认样式），以及按需开启事件驱动的最大化窗口与开始菜单动态样式。
 - **智能省电与低占用**：支持全屏、最大化窗口、电池供电自动暂停，锁屏与系统休眠自动暂停并裁剪闲置显存；默认静音时自动停用音轨解码，仅使用任务栏时不加载媒体与 D3D 管线，文件选择与首次裁边探测经由短命子进程隔离以防常驻内存膨胀。
+- **托盘快捷操作**：左键单击托盘图标直接打开设置；悬停提示显示当前播放状态；右键菜单可查看当前壁纸、暂停／恢复、静音、切换任务栏样式、开机自启，并可直接打开壁纸目录或退出。
 - **绿色便携与异常恢复**：配置、本地壁纸库与日志统一保存在程序同级 `data/` 目录；正常退出、注销或关机时还原 Explorer 任务栏与系统幻灯片设置，意外中断后下次启动自动处理恢复标记与残留临时文件。
 
 ---
@@ -20,6 +21,7 @@
 - **Native Hardware Video Wallpaper**: Supports MP4, MOV, MKV, WebM, and WMV (subject to installed system codecs, with built-in codec check and guided installation). Uses a windowless swapchain capped to cropped native video resolution with DirectComposition hardware scaling, automatic black/white border cropping, early-seek looping with native-loop fallback, first-frame confirmation before saving startup wallpaper, and automatic fallback to the last playable clip on failure.
 - **Taskbar Customization**: Includes an **Enable style:** master switch that cleanly restores the stock taskbar while retaining saved preferences. Supports Transparent, Blur, Acrylic, and System default styles, independent Light / Dark / Auto icon styling, top divider hiding (including on System default), and optional event-driven styles for maximized windows and the Start menu.
 - **Power Saving & Low Overhead**: Configurable auto-pause on fullscreen, maximized windows, and battery power, plus lock/sleep pause with idle VRAM trimming. Disables audio stream decoding while muted, skips initializing media/D3D pipelines in taskbar-only mode, and isolates file picking and one-time border probing in short-lived helper subprocesses to keep resident memory low.
+- **Tray & Shortcuts**: A single left click opens settings, the hover tooltip reports the current playback state, and the context menu shows the active wallpaper, pause/resume, mute, taskbar styles, start-with-Windows, open wallpaper folder, and exit.
 - **Portable & Resilient**: Stores settings, local wallpaper library, and logs under `data/` beside the executable. Restores Explorer taskbar appearance and Windows slideshow state on normal exit or session end, and cleans up recovery markers and interrupted imports after an abrupt stop.
 
 ---

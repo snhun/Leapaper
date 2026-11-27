@@ -43,7 +43,9 @@ enum TrayMenuId : UINT {
     IDM_TB_ACRYLIC,
     IDM_TB_BLUR,
     IDM_AUTOSTART,
-    IDM_EXIT
+    IDM_EXIT,
+    IDM_OPEN_FOLDER,
+    IDM_CURRENT_WALLPAPER   // informational (disabled) row
 };
 
 static TaskbarConfig BuildTaskbarConfig(const AppSettings& s) {
@@ -225,6 +227,9 @@ public:
         _pauseApplied = false;
         // Keep the existing host and composition tree for ordinary source switches.
         if (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd)) AttachWallpaperWithRetry(false);
+        // The pre-load check ran while the host was still hidden, so it could not see a covering
+        // fullscreen/maximized window. Re-judge now that the host is live before applying the state.
+        EvaluateAutoPause(false);
         ApplyPauseState();
         if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
         return true;
@@ -602,10 +607,22 @@ private:
 
     void UpdateTrayIconAndTip() {
         HICON desiredIcon = IsEffectivelyPaused() ? _iconPaused : _iconActive;
-        if (_trayIconAdded && desiredIcon == _lastTrayIcon && _settings.language == _lastTrayLang) {
+
+        // Hover text names the app and its current state, so the tray icon alone answers "is the
+        // wallpaper actually running?" without opening anything.
+        const char* statusKey = _wallpaperError ? "StatusFailed" :
+            !HasActiveWallpaper() ? "StatusIdle" :
+            IsEffectivelyPaused() ? "StatusPaused" :
+            IsWallpaperLoading() ? "StatusLoading" : "StatusRunning";
+        std::wstring desiredTip = Tr("AppName", _settings.language);
+        desiredTip += L" · ";
+        desiredTip += Tr(statusKey, _settings.language);
+
+        if (_trayIconAdded && desiredIcon == _lastTrayIcon &&
+            _settings.language == _lastTrayLang && desiredTip == _nid.szTip) {
             return;
         }
-        wcsncpy_s(_nid.szTip, Tr("AppName", _settings.language), _TRUNCATE);
+        wcsncpy_s(_nid.szTip, desiredTip.c_str(), _TRUNCATE);
         _nid.hIcon = desiredIcon;
         if (!_trayIconAdded) {
             _trayIconAdded = (Shell_NotifyIconW(NIM_ADD, &_nid) != FALSE);
@@ -719,10 +736,35 @@ private:
         }
     }
 
+    // Tray menu caption for the active wallpaper: file name only, ellipsized so a long name cannot
+    // stretch the menu off screen. Menu labels have no ellipsis style of their own.
+    std::wstring CurrentWallpaperMenuLabel() const {
+        if (_settings.activeWallpaper.empty()) {
+            return Tr("StatusIdle", _settings.language);
+        }
+        std::wstring name = fs::path(_settings.activeWallpaper).filename().wstring();
+        if (name.empty()) name = _settings.activeWallpaper;
+        constexpr size_t kMaxChars = 44;
+        if (name.size() > kMaxChars) {
+            name.resize(kMaxChars - 1);
+            name += L'…';
+        }
+        // "&" would be parsed as a mnemonic prefix by the menu; double it.
+        std::wstring escaped;
+        escaped.reserve(name.size() + 4);
+        for (wchar_t ch : name) {
+            if (ch == L'&') escaped += L"&&";
+            else escaped += ch;
+        }
+        return escaped;
+    }
+
     void ShowTrayContextMenu() {
         const auto& lang = _settings.language;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_CURRENT_WALLPAPER, CurrentWallpaperMenuLabel().c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, Tr("TrayOpenSettings", lang));
         SetMenuDefaultItem(menu, IDM_OPEN_SETTINGS, FALSE);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -744,6 +786,7 @@ private:
         }
 
         AppendMenuW(menu, MF_STRING | (_settings.autoStart ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, Tr("OptAutoStart", lang));
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_FOLDER, Tr("TrayOpenFolder", lang));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr("TrayExit", lang));
 
@@ -892,8 +935,12 @@ private:
             PostQuitMessage(0);
             return 0;
         case WM_TRAYICON:
-            if (lParam == WM_RBUTTONUP) g_instance->ShowTrayContextMenu();
-            else if (lParam == WM_LBUTTONDBLCLK) g_instance->_settingsWnd->ShowOrActivate();
+            if (lParam == WM_RBUTTONUP) {
+                g_instance->ShowTrayContextMenu();
+            } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+                // Left click is the only pointer action the icon offers; open settings with it.
+                g_instance->_settingsWnd->ShowOrActivate();
+            }
             return 0;
         case WM_WAKE_SETTINGS:
             g_instance->_settingsWnd->ShowOrActivate();
@@ -1050,6 +1097,10 @@ private:
             case IDM_TB_ACRYLIC: g_instance->SetQuickTaskbarMode(true, 3); break;
             case IDM_AUTOSTART:
                 g_instance->SetAutoStart(!g_instance->_settings.autoStart);
+                break;
+            case IDM_OPEN_FOLDER:
+                ShellExecuteW(g_instance->_trayHwnd, L"open", GetWallpapersDir().c_str(),
+                              nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             case IDM_EXIT:
                 g_instance->Shutdown();
