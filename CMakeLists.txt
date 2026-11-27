@@ -76,7 +76,17 @@ target_compile_definitions(Leapaper PRIVATE
 
 if (MSVC)
     target_compile_options(Leapaper PRIVATE /utf-8 /W3 /permissive- /GR- /Zc:inline $<$<CONFIG:Release>:/O1 /GL /Gy /Gw>)
-    target_link_options(Leapaper PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
+    target_link_options(Leapaper PRIVATE
+        /DELAYLOAD:comdlg32.dll
+        /DELAYLOAD:comctl32.dll
+        /DELAYLOAD:mfplat.dll
+        /DELAYLOAD:mfreadwrite.dll
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:dxgi.dll
+        /DELAYLOAD:dcomp.dll
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+    )
+    target_link_libraries(Leapaper PRIVATE delayimp)
 endif()
 
 target_link_libraries(Leapaper PRIVATE

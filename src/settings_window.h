@@ -6,6 +6,10 @@
 
 namespace leapaper {
 
+// Short-lived helper entry point invoked via `Leapaper.exe --pick-video <ownerHwndHex> <lang>`
+// so GetOpenFileNameW's Explorer/OneDrive/Shell extensions never remain resident in the main process.
+int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref);
+
 class SettingsWindow {
 public:
     SettingsWindow(HINSTANCE hInst, IAppController* app);
@@ -102,6 +106,7 @@ private:
     bool _isDark = false;
     bool _syncing = false;
     bool _inModalDialog = false;
+    HANDLE _pickerProcess = nullptr;
     bool _layingOut = false;
     bool _sessionEnding = false;
     bool _layoutValid = false;

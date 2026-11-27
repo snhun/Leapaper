@@ -32,6 +32,7 @@ std::wstring Utf8ToWide(std::string_view s);
 bool ReadSmallTextFile(const std::filesystem::path& path, std::string& out, int retries = 0, bool* outMissing = nullptr);
 bool WriteAtomicTextFile(const std::filesystem::path& dst, std::string_view bytes, bool flushToDisk = false);
 
+std::wstring GetCurrentExePath();
 const std::filesystem::path& GetAppRoot();
 const std::filesystem::path& GetDataRoot();
 std::filesystem::path GetConfigFile();

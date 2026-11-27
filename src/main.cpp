@@ -7,10 +7,11 @@
 #include "settings_window.h"
 #include "taskbar_manager.h"
 #include <windows.h>
-#include <commctrl.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cwchar>
 #include <cwctype>
 #include <memory>
 #include <utility>
@@ -32,6 +33,7 @@ static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
 static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
 static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 8;
+static constexpr UINT_PTR TIMER_DEEP_STANDBY = 9;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -300,6 +302,8 @@ public:
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            KillTimer(_trayHwnd, TIMER_DEEP_STANDBY);
+            _deepStandbyTimerActive = false;
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             _resumePollActive = false;
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
@@ -615,19 +619,46 @@ private:
         }
     }
 
+    void EnterDeepStandby() {
+        if (_deepStandbyTimerActive && _trayHwnd) {
+            KillTimer(_trayHwnd, TIMER_DEEP_STANDBY);
+            _deepStandbyTimerActive = false;
+        }
+        if (!HasActiveWallpaper() || !IsEffectivelyPaused() || _player.IsInStandby()) return;
+        if (_trayHwnd) KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+        if (_hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
+        _player.EnterStandby();
+    }
+
     void ApplyPauseState(bool immediateTrim = false) {
         const bool paused = IsEffectivelyPaused();
-        // Let pause/resume go straight to Media Engine before optional shell maintenance.
-        _player.SetPaused(paused || !HasActiveWallpaper());
-        if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
-            (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
-            AttachWallpaperWithRetry(true);
+        if (!paused && _deepStandbyTimerActive && _trayHwnd) {
+            KillTimer(_trayHwnd, TIMER_DEEP_STANDBY);
+            _deepStandbyTimerActive = false;
         }
-        if (paused && HasActiveWallpaper() && immediateTrim) {
-            KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
-            _player.TrimGpuMemory();
-        } else if (paused && HasActiveWallpaper() && !_pauseApplied) {
-            SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr);
+        if (!paused && HasActiveWallpaper() && _player.IsInStandby()) {
+            // Re-show and attach the host before rebuilding the pipeline; AttachWallpaperWithRetry
+            // invokes _player.SetPaused(false) as soon as the host is attached (immediately or on retry).
+            AttachWallpaperWithRetry(false);
+        } else {
+            // Let pause/resume go straight to Media Engine before optional shell maintenance.
+            _player.SetPaused(paused || !HasActiveWallpaper());
+            if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
+                (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
+                AttachWallpaperWithRetry(true);
+            }
+        }
+        if (paused && HasActiveWallpaper() && !_player.IsInStandby()) {
+            if (immediateTrim) {
+                KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+                _player.TrimGpuMemory();
+            } else if (!_pauseApplied) {
+                SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr);
+            }
+            if (!_deepStandbyTimerActive && !_sessionLocked && !_systemSuspended &&
+                _autoPaused && !_manualPaused && _trayHwnd) {
+                _deepStandbyTimerActive = (SetTimer(_trayHwnd, TIMER_DEEP_STANDBY, 30000, nullptr) != 0);
+            }
         } else if (!paused) {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
         }
@@ -670,11 +701,14 @@ private:
         _taskbar.OnSessionLockChanged(true);
         SyncTaskbarKeepAliveTimer();
         ApplyPauseState(true);
+        EnterDeepStandby();
     }
 
     void LeaveQuietState() {
         EvaluateAutoPause(false);
-        if (HasActiveWallpaper()) AttachWallpaperWithRetry(true);
+        if (HasActiveWallpaper() && !IsEffectivelyPaused() && !_player.IsInStandby()) {
+            AttachWallpaperWithRetry(true);
+        }
         _taskbar.OnSessionLockChanged(false);
         SyncTaskbarKeepAliveTimer();
         ApplyPauseState();
@@ -855,7 +889,8 @@ private:
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
             g_instance->SyncHealthWatchdog();
-            if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
+            if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked &&
+                !g_instance->_systemSuspended && !g_instance->_player.IsInStandby()) {
                 g_instance->AttachWallpaperWithRetry(true);
             }
             return 0;
@@ -934,7 +969,7 @@ private:
             return 0;
         case WM_DISPLAYCHANGE:
             if (!g_instance->_sessionLocked && !g_instance->_systemSuspended) {
-                if (g_instance->HasActiveWallpaper()) {
+                if (g_instance->HasActiveWallpaper() && !g_instance->_player.IsInStandby()) {
                     g_instance->AttachWallpaperWithRetry(true);
                 }
                 g_instance->_taskbar.OnDisplayChange();
@@ -953,6 +988,19 @@ private:
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
                 if (g_instance->IsEffectivelyPaused()) g_instance->_player.TrimGpuMemory();
+            } else if (wParam == TIMER_DEEP_STANDBY) {
+                if (!g_instance->HasActiveWallpaper() || !g_instance->IsEffectivelyPaused() ||
+                    g_instance->_player.IsInStandby() || g_instance->_manualPaused) {
+                    KillTimer(hwnd, TIMER_DEEP_STANDBY);
+                    g_instance->_deepStandbyTimerActive = false;
+                } else {
+                    HWND settingsHwnd = g_instance->_settingsWnd ? g_instance->_settingsWnd->Handle() : nullptr;
+                    const bool occluded = !g_instance->_pausedByBattery ||
+                        IsDesktopOccluded(g_instance->_hostHwnd, settingsHwnd, true, true);
+                    if (occluded) {
+                        g_instance->EnterDeepStandby();
+                    }
+                }
             } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
                 g_instance->_taskbar.TickKeepAlive();
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -1096,6 +1144,7 @@ private:
     bool _pauseApplied = false;
     bool _evalPending = false;
     bool _resumePollActive = false;
+    bool _deepStandbyTimerActive = false;
     bool _autoPauseHooksActive = false;
     bool _trayIconAdded = false;
     bool _shutdownDone = false;
@@ -1106,6 +1155,24 @@ private:
 } // namespace leapaper
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    // Dispatch isolated short-lived helper modes before acquiring the single-instance mutex so
+    // GetOpenFileNameW Shell extensions and mfreadwrite border probes never bloat the main process.
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc >= 3 && wcscmp(argv[1], L"--probe-crop") == 0) {
+            std::wstring path(argv[2]);
+            LocalFree(argv);
+            return leapaper::RunBorderCropProbeSubprocess(path);
+        }
+        if (argc >= 4 && wcscmp(argv[1], L"--pick-video") == 0) {
+            HWND ownerHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(wcstoull(argv[2], nullptr, 16)));
+            std::wstring lang(argv[3]);
+            LocalFree(argv);
+            return leapaper::RunVideoFilePickerSubprocess(ownerHwnd, lang);
+        }
+        LocalFree(argv);
+    }
+
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\Leapaper.Native.SingleInstance");
     const DWORD mutexErr = GetLastError();
     if (mutexErr == ERROR_ALREADY_EXISTS || (!hMutex && mutexErr == ERROR_ACCESS_DENIED)) {
@@ -1122,9 +1189,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         CloseHandle(hMutex);
         return 1;
     }
-
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
-    InitCommonControlsEx(&icc);
 
     {
         leapaper::LeapaperApp app(hInst);

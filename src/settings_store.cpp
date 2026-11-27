@@ -1,17 +1,17 @@
 #include "settings_store.h"
+#include "srw_lock.h"
 #include <windows.h>
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cwctype>
-#include <mutex>
 #include <string_view>
 
 namespace fs = std::filesystem;
 
 namespace leapaper {
 
-static std::mutex g_logMtx;
+static SrwLock g_logMtx;
 
 static std::string_view TrimAsciiWhitespace(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
@@ -33,7 +33,7 @@ static int ParseIntOrDefault(std::string_view s, int fallback, int minVal, int m
     return std::clamp(v, minVal, maxVal);
 }
 
-static std::wstring GetCurrentExePath() {
+std::wstring GetCurrentExePath() {
     std::wstring buf(MAX_PATH, L'\0');
     while (buf.size() <= 32768) {
         DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
@@ -393,7 +393,7 @@ void SyncAutoStartRegistry(bool enabled) {
 }
 
 void AppendLog(const std::wstring& msg) {
-    std::lock_guard<std::mutex> lock(g_logMtx);
+    SrwLockGuard lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
     std::error_code ecSize;
     const auto logSize = fs::file_size(logPath, ecSize);

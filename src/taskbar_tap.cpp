@@ -1,4 +1,5 @@
 #include "taskbar_tap_ipc.h"
+#include "srw_lock.h"
 #include <windows.h>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -25,7 +26,6 @@
 #include <atomic>
 #include <cwchar>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -47,7 +47,7 @@ std::atomic<bool> g_initStarted{ false };
 std::atomic<bool> g_siteClaimed{ false };
 std::atomic<bool> g_siteReady{ false };
 std::atomic<uint64_t> g_selfTapHash{ 0 };
-std::mutex g_readyEvtMtx;
+leapaper::SrwLock g_readyEvtMtx;
 HANDLE g_readyEvtHandle = nullptr;
 wchar_t g_dispatchWndClass[64]{};
 
@@ -629,7 +629,7 @@ public:
             DestroyUiWindows();
             ComPtr<IVisualTreeService3> vtsToUnadvise;
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 _handleToKey.clear();
                 vtsToUnadvise = std::move(_vts);
             }
@@ -657,7 +657,7 @@ public:
         if (SUCCEEDED(pUnkSite->QueryInterface(IID_PPV_ARGS(&localVts))) && localVts) {
             if (!_xamlDiag) localVts.As(&_xamlDiag);
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 _vts = localVts;
             }
             advised = SUCCEEDED(localVts->AdviseVisualTreeChange(this));
@@ -666,7 +666,7 @@ public:
         if (!advised || !_xamlDiag || !StartWatcher()) {
             ComPtr<IVisualTreeService3> vtsToUnadvise;
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 vtsToUnadvise = std::move(_vts);
             }
             if (advised && vtsToUnadvise) vtsToUnadvise->UnadviseVisualTreeChange(this);
@@ -698,7 +698,7 @@ public:
             const DWORD curTid = GetCurrentThreadId();
             std::vector<HWND> notifyDropHwnds;
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 auto queueNotify = [&](DWORD ownerTid) {
                     auto uit = _uiWindows.find(ownerTid);
                     if (uit != _uiWindows.end() && uit->second && IsWindow(uit->second)) {
@@ -853,7 +853,7 @@ public:
         std::vector<std::shared_ptr<StrokeEntry>> strokesRef;
         std::vector<std::shared_ptr<ThemeRootEntry>> rootsRef;
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             fillsRef.reserve(_fills.size());
             for (const auto& [h, entry] : _fills) {
                 if (entry && entry->uiThreadId == tid) fillsRef.push_back(entry);
@@ -954,7 +954,7 @@ public:
         std::vector<std::shared_ptr<FillEntry>> droppedDeadFills;
         std::vector<std::shared_ptr<StrokeEntry>> droppedDeadStrokes;
         if (!deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             for (InstanceHandle k : deadRoots) {
                 if (auto it = _themeRoots.find(k); it != _themeRoots.end()) {
                     droppedDeadRoots.push_back(std::move(it->second));
@@ -990,7 +990,7 @@ public:
     }
 
     static void SignalReadyEvent() {
-        std::lock_guard<std::mutex> lock(g_readyEvtMtx);
+        leapaper::SrwLockGuard lock(g_readyEvtMtx);
         if (!g_readyEvtHandle) {
             wchar_t evtName[128]{};
             leapaper::FormatTapReadyEventName(GetSelfTapHash(), GetCurrentProcessId(), evtName, 128);
@@ -1002,7 +1002,7 @@ public:
     }
 
     static void ResetReadyEvent() {
-        std::lock_guard<std::mutex> lock(g_readyEvtMtx);
+        leapaper::SrwLockGuard lock(g_readyEvtMtx);
         if (g_readyEvtHandle) {
             ResetEvent(g_readyEvtHandle);
             CloseHandle(g_readyEvtHandle);
@@ -1132,7 +1132,7 @@ private:
 
     std::shared_ptr<UiThreadFactories> GetUiFactoriesForCurrentThread() {
         const DWORD tid = GetCurrentThreadId();
-        std::lock_guard<std::mutex> lock(_mtx);
+        leapaper::SrwLockGuard lock(_mtx);
         auto& ptr = _uiFactories[tid];
         if (!ptr) ptr = std::make_shared<UiThreadFactories>();
         return ptr;
@@ -1141,7 +1141,7 @@ private:
     void DrainPendingDropsOnUiThread(DWORD tid) {
         PendingDrops drops{};
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             auto it = _pendingDrops.find(tid);
             if (it == _pendingDrops.end()) return;
             drops = std::move(it->second);
@@ -1163,7 +1163,7 @@ private:
         PendingDrops pendingDrops{};
         std::shared_ptr<UiThreadFactories> factoriesToDrop;
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             for (auto it = _fills.begin(); it != _fills.end(); ) {
                 if (it->second && it->second->uiThreadId == tid) {
                     drops.fills.push_back(std::move(it->second));
@@ -1256,7 +1256,7 @@ private:
             if (site) {
                 const DWORD tid = GetCurrentThreadId();
                 {
-                    std::lock_guard<std::mutex> lock(site->_mtx);
+                    leapaper::SrwLockGuard lock(site->_mtx);
                     if (auto it = site->_uiWindows.find(tid); it != site->_uiWindows.end() && it->second == hwnd) {
                         site->_uiWindows.erase(it);
                     }
@@ -1268,24 +1268,27 @@ private:
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
+    static BOOL CALLBACK RegisterDispatchClassOnce(PINIT_ONCE, PVOID, PVOID*) {
+        swprintf_s(g_dispatchWndClass, 64, L"LeapaperTapUiDispatch_%016llx",
+                   static_cast<unsigned long long>(GetSelfTapHash()));
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = UiDispatchWndProc;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = g_dispatchWndClass;
+        RegisterClassW(&wc);
+        return TRUE;
+    }
+
     static void EnsureDispatchClassRegistered() {
-        static std::once_flag s_once;
-        std::call_once(s_once, []() {
-            swprintf_s(g_dispatchWndClass, 64, L"LeapaperTapUiDispatch_%016llx",
-                       static_cast<unsigned long long>(GetSelfTapHash()));
-            WNDCLASSW wc{};
-            wc.lpfnWndProc = UiDispatchWndProc;
-            wc.hInstance = g_hInst;
-            wc.lpszClassName = g_dispatchWndClass;
-            RegisterClassW(&wc);
-        });
+        static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
+        InitOnceExecuteOnce(&s_once, RegisterDispatchClassOnce, nullptr, nullptr);
     }
 
     HWND EnsureUiWindowForCurrentThread() {
         if (_retired.load(std::memory_order_acquire)) return nullptr;
         const DWORD tid = GetCurrentThreadId();
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             auto it = _uiWindows.find(tid);
             if (it != _uiWindows.end() && IsWindow(it->second)) return it->second;
         }
@@ -1295,7 +1298,7 @@ private:
         if (hwnd) {
             bool destroyNow = false;
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 if (_retired.load(std::memory_order_acquire)) {
                     destroyNow = true;
                 } else {
@@ -1313,7 +1316,7 @@ private:
     void DestroyUiWindows() {
         std::vector<HWND> hwnds;
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             for (auto& [tid, hwnd] : _uiWindows) {
                 if (hwnd && IsWindow(hwnd)) hwnds.push_back(hwnd);
             }
@@ -1355,7 +1358,7 @@ private:
         if (key == 0) return 0;
 
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             if (diagHandle != 0) {
                 _handleToKey[diagHandle] = key;
             }
@@ -1446,7 +1449,7 @@ private:
 
         if (isFill) {
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 if (diagHandle != 0) {
                     _handleToKey[diagHandle] = key;
                 }
@@ -1481,7 +1484,7 @@ private:
             SignalReadyEvent();
         } else if (isStroke) {
             {
-                std::lock_guard<std::mutex> lock(_mtx);
+                leapaper::SrwLockGuard lock(_mtx);
                 if (diagHandle != 0) {
                     _handleToKey[diagHandle] = key;
                 }
@@ -1517,7 +1520,7 @@ private:
     }
 
     void CloseSharedState() {
-        std::lock_guard<std::mutex> lock(_ipcMtx);
+        leapaper::SrwLockGuard lock(_ipcMtx);
         if (_ipcView) { UnmapViewOfFile(_ipcView); _ipcView = nullptr; }
         if (_ipcMap)  { CloseHandle(_ipcMap);      _ipcMap = nullptr; }
     }
@@ -1525,7 +1528,7 @@ private:
     enum class ReadResult { Ok, Busy, Unavailable };
 
     ReadResult ReadSharedStateEx(leapaper::TapSharedState& out) {
-        std::lock_guard<std::mutex> lock(_ipcMtx);
+        leapaper::SrwLockGuard lock(_ipcMtx);
         if (!_ipcView) {
             _ipcMap = OpenFileMappingW(FILE_MAP_READ, FALSE, leapaper::kTapIpcMapName);
             if (!_ipcMap) return ReadResult::Unavailable;
@@ -1908,7 +1911,7 @@ private:
     bool DispatchUpdate(WPARAM mode, uint64_t session = 0) {
         std::vector<HWND> targets;
         {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             targets.reserve(_uiWindows.size());
             for (const auto& [tid, hwnd] : _uiWindows) {
                 if (hwnd && IsWindow(hwnd)) targets.push_back(hwnd);
@@ -1921,7 +1924,7 @@ private:
             _pendingRestoreAcks.store(static_cast<LONG>(targets.size()) + 1, std::memory_order_release);
         }
         if (mode == kApplyRestoreAndDestroy || mode == kApplyDestroyOnly) {
-            std::lock_guard<std::mutex> lock(_mtx);
+            leapaper::SrwLockGuard lock(_mtx);
             _uiWindows.clear();
             _handleToKey.clear();
         }
@@ -2016,7 +2019,7 @@ private:
                     self->CloseSharedState();
                     ComPtr<IVisualTreeService3> vtsToUnadvise;
                     {
-                        std::lock_guard<std::mutex> lock(self->_mtx);
+                        leapaper::SrwLockGuard lock(self->_mtx);
                         vtsToUnadvise = std::move(self->_vts);
                     }
                     if (vtsToUnadvise) {
@@ -2136,7 +2139,7 @@ private:
     ComPtr<IXamlDiagnostics> _xamlDiag;
     ComPtr<IVisualTreeService3> _vts;
 
-    std::mutex _mtx;
+    leapaper::SrwLock _mtx;
     SmallMap<DWORD, HWND> _uiWindows;
     SmallMap<InstanceHandle, InstanceHandle> _handleToKey;
     SmallMap<InstanceHandle, std::shared_ptr<FillEntry>> _fills;
@@ -2145,7 +2148,7 @@ private:
     SmallMap<DWORD, PendingDrops> _pendingDrops;
     SmallMap<DWORD, std::shared_ptr<UiThreadFactories>> _uiFactories;
 
-    std::mutex _ipcMtx;
+    leapaper::SrwLock _ipcMtx;
     HANDLE _ipcMap = nullptr;
     const void* _ipcView = nullptr;
 

@@ -5,6 +5,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <iterator>
@@ -954,6 +955,9 @@ void SettingsWindow::ApplyTitleBarDarkMode() {
 
 void SettingsWindow::PrepareForAppExit() {
     _sessionEnding = true;
+    if (_pickerProcess) {
+        TerminateProcess(_pickerProcess, 1);
+    }
     if (_inModalDialog && _hwnd) {
         HWND popup = GetLastActivePopup(_hwnd);
         if (popup && popup != _hwnd) PostMessageW(popup, WM_CLOSE, 0, 0);
@@ -964,6 +968,13 @@ void SettingsWindow::PrepareForAppExit() {
 
 void SettingsWindow::ShowOrActivate() {
     if (!_app || _sessionEnding) return;
+
+    static bool s_iccInitialized = false;
+    if (!s_iccInitialized) {
+        INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+        InitCommonControlsEx(&icc);
+        s_iccInitialized = true;
+    }
 
     if (_hwnd && IsWindow(_hwnd)) {
         ShowWindow(_hwnd, SW_RESTORE);
@@ -1530,27 +1541,160 @@ static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
     return 0;
 }
 
-void SettingsWindow::OnChooseVideo() {
-    if (!_hwnd || !_app || _sessionEnding) return;
-
+int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref) {
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     wchar_t fileBuf[4096]{};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = _hwnd;
+    ofn.hwndOwner = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : nullptr;
     ofn.lpstrFilter = L"Video Files (*.mp4;*.mov;*.mkv;*.webm;*.wmv)\0*.mp4;*.mov;*.mkv;*.webm;*.wmv\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = 4096;
-    ofn.lpstrTitle = Tr("OpenDialogTitle", _app->Settings().language);
+    ofn.lpstrTitle = Tr("OpenDialogTitle", langPref);
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
-    _inModalDialog = true;
-    const BOOL dialogOk = GetOpenFileNameW(&ofn);
-    _inModalDialog = false;
+    int rc = 1;
+    if (GetOpenFileNameW(&ofn) && fileBuf[0]) {
+        const std::string utf8 = WideToUtf8(fileBuf);
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hOut && hOut != INVALID_HANDLE_VALUE && !utf8.empty()) {
+            DWORD written = 0;
+            WriteFile(hOut, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+            if (written == utf8.size()) rc = 0;
+        }
+    }
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return rc;
+}
+
+void SettingsWindow::OnChooseVideo() {
+    if (!_hwnd || !_app || _sessionEnding || _inModalDialog) return;
+
+    std::wstring chosenPath;
+    bool picked = false;
+    bool launchedHelper = false;
+
+    const std::wstring exePath = GetCurrentExePath();
+    if (!exePath.empty()) {
+        SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+        HANDLE hRead = nullptr;
+        HANDLE hWrite = nullptr;
+        if (CreatePipe(&hRead, &hWrite, &sa, 16384)) {
+            SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+            wchar_t hwndHex[24]{};
+            swprintf_s(hwndHex, L"%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(_hwnd)));
+            const std::wstring& lang = _app->Settings().language;
+            std::wstring cmdLine;
+            cmdLine.reserve(exePath.size() + 64);
+            cmdLine += L"\"";
+            cmdLine += exePath;
+            cmdLine += L"\" --pick-video ";
+            cmdLine += hwndHex;
+            cmdLine += L" ";
+            cmdLine += lang.empty() ? L"system" : lang;
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = hWrite;
+            si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+                               0, nullptr, nullptr, &si, &pi)) {
+                launchedHelper = true;
+                CloseHandle(hWrite);
+                hWrite = nullptr;
+
+                _pickerProcess = pi.hProcess;
+                _inModalDialog = true;
+                EnableWindow(_hwnd, FALSE);
+
+                bool quitReceived = false;
+                WPARAM quitCode = 0;
+                while (true) {
+                    const DWORD waitRes = MsgWaitForMultipleObjectsEx(1, &pi.hProcess, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) break;
+                    MSG msg{};
+                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                        if (msg.message == WM_QUIT) {
+                            quitReceived = true;
+                            quitCode = msg.wParam;
+                            TerminateProcess(pi.hProcess, 1);
+                            break;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if (quitReceived) {
+                        WaitForSingleObject(pi.hProcess, 250);
+                        break;
+                    }
+                }
+
+                DWORD exitCode = 1;
+                GetExitCodeProcess(pi.hProcess, &exitCode);
+                _pickerProcess = nullptr;
+                _inModalDialog = false;
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+
+                if (_hwnd && IsWindow(_hwnd)) {
+                    EnableWindow(_hwnd, TRUE);
+                    if (!_sessionEnding) SetForegroundWindow(_hwnd);
+                }
+
+                if (exitCode == 0 && !_sessionEnding) {
+                    std::string utf8;
+                    char chunkBuf[1024];
+                    DWORD bytesRead = 0;
+                    while (ReadFile(hRead, chunkBuf, sizeof(chunkBuf), &bytesRead, nullptr) && bytesRead > 0) {
+                        utf8.append(chunkBuf, bytesRead);
+                        if (utf8.size() >= 16384) break;
+                    }
+                    chosenPath = Utf8ToWide(utf8);
+                    picked = !chosenPath.empty();
+                }
+                CloseHandle(hRead);
+                if (quitReceived) {
+                    PostQuitMessage(static_cast<int>(quitCode));
+                    return;
+                }
+            } else {
+                CloseHandle(hWrite);
+                CloseHandle(hRead);
+            }
+        }
+    }
+
+    if (!launchedHelper) {
+        // Fallback to in-process picker only if helper launch fails.
+        wchar_t fileBuf[4096]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = _hwnd;
+        ofn.lpstrFilter = L"Video Files (*.mp4;*.mov;*.mkv;*.webm;*.wmv)\0*.mp4;*.mov;*.mkv;*.webm;*.wmv\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFile = fileBuf;
+        ofn.nMaxFile = 4096;
+        ofn.lpstrTitle = Tr("OpenDialogTitle", _app->Settings().language);
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        _inModalDialog = true;
+        const BOOL dialogOk = GetOpenFileNameW(&ofn);
+        _inModalDialog = false;
+        if (dialogOk && fileBuf[0]) {
+            chosenPath = fileBuf;
+            picked = true;
+        }
+    }
+
     // Session end / window teardown can happen while the dialog's modal loop is running: in that case
     // _app and the controls may already be going away, so do not touch anything else.
-    if (_sessionEnding || !dialogOk || !_hwnd || !IsWindow(_hwnd) || !_app) return;
+    if (_sessionEnding || !picked || !_hwnd || !IsWindow(_hwnd) || !_app) return;
 
-    fs::path src(fileBuf);
+    fs::path src(chosenPath);
     fs::path dest = GetWallpapersDir() / src.filename();
     std::error_code ec;
     if (fs::equivalent(src, dest, ec)) {

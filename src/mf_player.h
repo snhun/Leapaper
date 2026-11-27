@@ -23,6 +23,10 @@ static constexpr UINT WM_MF_ERROR        = WM_APP + 16;
 class DCompEngineNotify;
 struct SharedCropResult;
 
+// Short-lived helper entry point invoked via `Leapaper.exe --probe-crop <path>` so mfreadwrite.dll
+// and software decode frame buffers never remain resident in the main wallpaper process.
+int RunBorderCropProbeSubprocess(const std::wstring& path);
+
 class MediaFoundationPlayer {
 public:
     MediaFoundationPlayer();
@@ -47,6 +51,8 @@ public:
     void SetVolume(int volume);
     void OnResize();
     void TrimGpuMemory();
+    bool EnterStandby();
+    bool IsInStandby() const;
     void Shutdown();
 
     // Read-only status for callers that must wait for real output before touching system state.
@@ -60,6 +66,7 @@ private:
     bool RebuildPipeline(HWND hostHwnd);
     bool TryRestartPlayback();
     void TearDown();
+    void SyncAudioStreamSelection();
     void ArmLoopMarker();
     void CancelLoopMarker();
     void MaybeStartBorderCropProbe();
@@ -67,6 +74,9 @@ private:
 
     HWND _hostHwnd = nullptr;
     bool _initialized = false;
+    bool _metadataReady = false;
+    bool _inStandby = false;
+    double _pendingResumeTime = 0.0;
     std::atomic<bool> _paused{ false };
     bool _muted = true;
     int _volume = 35;
@@ -102,6 +112,7 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionDevice> _dcompDevice;
     Microsoft::WRL::ComPtr<IDCompositionTarget> _dcompTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> _dcompVisual;
+    Microsoft::WRL::ComPtr<IDCompositionScaleTransform> _dcompScale;
     Microsoft::WRL::ComPtr<IUnknown> _dcompSurface;
     Microsoft::WRL::ComPtr<DCompEngineNotify> _notify;
     Microsoft::WRL::ComPtr<IMFMediaEngineEx> _engineEx;

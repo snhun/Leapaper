@@ -1,5 +1,6 @@
 #include "mf_player.h"
 #include "settings_store.h"
+#include "srw_lock.h"
 #include <dxgi1_3.h>
 #include <mfreadwrite.h>
 #include <algorithm>
@@ -8,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
-#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -138,7 +138,7 @@ public:
 };
 
 struct SharedCropResult {
-    std::mutex mtx;
+    SrwLock mtx;
     std::atomic<uint32_t> activeGen{ 0 };
     std::atomic<bool> workerRunning{ false };
     bool hasPendingJob = false;
@@ -151,9 +151,44 @@ struct SharedCropResult {
 
 namespace {
 
-static std::mutex g_cropCacheMtx;
+static SrwLock g_cropCacheMtx;
 static bool g_cropCacheLoaded = false;
 static std::vector<std::pair<std::string, MFVideoNormalizedRect>> g_cropCache;
+
+static bool ParseCropRectCsv(std::string_view csv, MFVideoNormalizedRect& outRect) {
+    auto parseFloat = [](const char* p, const char* end, float& outVal) -> const char* {
+        auto res = std::from_chars(p, end, outVal);
+        return (res.ec == std::errc()) ? res.ptr : nullptr;
+    };
+    const char* cur = csv.data();
+    const char* end = csv.data() + csv.size();
+    float l = 0.0f, t = 0.0f, r = 1.0f, b = 1.0f;
+    if ((cur = parseFloat(cur, end, l)) && cur < end && *cur == ',' &&
+        (cur = parseFloat(cur + 1, end, t)) && cur < end && *cur == ',' &&
+        (cur = parseFloat(cur + 1, end, r)) && cur < end && *cur == ',' &&
+        (cur = parseFloat(cur + 1, end, b)) &&
+        l >= 0.0f && t >= 0.0f && r <= 1.0f && b <= 1.0f && (r - l) > 0.2f && (b - t) > 0.2f) {
+        outRect = MFVideoNormalizedRect{ l, t, r, b };
+        return true;
+    }
+    return false;
+}
+
+static size_t FormatCropRectCsv(const MFVideoNormalizedRect& r, char* dst, size_t cap) {
+    auto formatFloat = [](char* p, char* end, float v) -> char* {
+        auto res = std::to_chars(p, end, v, std::chars_format::fixed, 5);
+        return (res.ec == std::errc()) ? res.ptr : nullptr;
+    };
+    char* cur = dst;
+    char* end = dst + cap;
+    if ((cur = formatFloat(cur, end, r.left)) && cur < end && (*cur++ = ',') &&
+        (cur = formatFloat(cur, end, r.top)) && cur < end && (*cur++ = ',') &&
+        (cur = formatFloat(cur, end, r.right)) && cur < end && (*cur++ = ',') &&
+        (cur = formatFloat(cur, end, r.bottom))) {
+        return static_cast<size_t>(cur - dst);
+    }
+    return 0;
+}
 
 static auto FindCropCacheEntryLocked(std::string_view key) {
     for (auto it = g_cropCache.begin(); it != g_cropCache.end(); ++it) {
@@ -192,11 +227,6 @@ static void EnsureCropCacheLoadedLocked() {
     std::string content;
     if (!ReadSmallTextFile(cacheFile, content)) return;
 
-    auto parseFloat = [](const char* p, const char* end, float& outVal) -> const char* {
-        auto res = std::from_chars(p, end, outVal);
-        return (res.ec == std::errc()) ? res.ptr : nullptr;
-    };
-
     std::string_view rest(content);
     while (!rest.empty()) {
         const size_t nl = rest.find('\n');
@@ -208,15 +238,8 @@ static void EnsureCropCacheLoadedLocked() {
         const size_t eq = line.rfind('=');
         if (eq == std::string_view::npos) continue;
         const std::string_view key = line.substr(0, eq);
-        const char* cur = line.data() + eq + 1;
-        const char* end = line.data() + line.size();
-        float l = 0.0f, t = 0.0f, r = 1.0f, b = 1.0f;
-        if ((cur = parseFloat(cur, end, l)) && cur < end && *cur == ',' &&
-            (cur = parseFloat(cur + 1, end, t)) && cur < end && *cur == ',' &&
-            (cur = parseFloat(cur + 1, end, r)) && cur < end && *cur == ',' &&
-            (cur = parseFloat(cur + 1, end, b)) &&
-            l >= 0.0f && t >= 0.0f && r <= 1.0f && b <= 1.0f && (r - l) > 0.2f && (b - t) > 0.2f) {
-            const MFVideoNormalizedRect rect{ l, t, r, b };
+        MFVideoNormalizedRect rect{};
+        if (ParseCropRectCsv(line.substr(eq + 1), rect)) {
             if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
                 it->second = rect;
             } else if (g_cropCache.size() < 256) {
@@ -229,7 +252,7 @@ static void EnsureCropCacheLoadedLocked() {
 static bool LookupCropCache(const std::wstring& path, MFVideoNormalizedRect& outRect) {
     std::string key = BuildCropCacheKey(path);
     if (key.empty()) return false;
-    std::lock_guard<std::mutex> lock(g_cropCacheMtx);
+    SrwLockGuard lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
     auto it = FindCropCacheEntryLocked(key);
     if (it == g_cropCache.end()) return false;
@@ -240,7 +263,7 @@ static bool LookupCropCache(const std::wstring& path, MFVideoNormalizedRect& out
 static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect& rect) {
     std::string key = BuildCropCacheKey(path);
     if (key.empty()) return;
-    std::lock_guard<std::mutex> lock(g_cropCacheMtx);
+    SrwLockGuard lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
     if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
         if (std::fabs(it->second.left - rect.left) < 1e-5f &&
@@ -257,23 +280,14 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
         g_cropCache.emplace_back(std::move(key), rect);
     }
 
-    auto formatFloat = [](char* dst, char* end, float v) -> char* {
-        auto res = std::to_chars(dst, end, v, std::chars_format::fixed, 5);
-        return (res.ec == std::errc()) ? res.ptr : nullptr;
-    };
     std::string out;
     out.reserve(g_cropCache.size() * 72);
     char buf[96];
     for (const auto& [k, r] : g_cropCache) {
-        char* cur = buf;
-        char* end = buf + sizeof(buf);
-        if ((cur = formatFloat(cur, end, r.left)) && cur < end && (*cur++ = ',') &&
-            (cur = formatFloat(cur, end, r.top)) && cur < end && (*cur++ = ',') &&
-            (cur = formatFloat(cur, end, r.right)) && cur < end && (*cur++ = ',') &&
-            (cur = formatFloat(cur, end, r.bottom))) {
+        if (const size_t n = FormatCropRectCsv(r, buf, sizeof(buf)); n > 0) {
             out.append(k);
             out.push_back('=');
-            out.append(buf, static_cast<size_t>(cur - buf));
+            out.append(buf, n);
             out.push_back('\n');
         }
     }
@@ -369,20 +383,264 @@ static bool WaitProbeStartWindow(const std::atomic<uint32_t>& activeGen, uint32_
     return activeGen.load() == jobGen;
 }
 
+static bool ProbeVideoBordersInProcess(
+    const std::wstring& jobPath,
+    MFVideoNormalizedRect& outRect,
+    bool& outHasCrop) {
+    outRect = MFVideoNormalizedRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    outHasCrop = false;
+
+    ComPtr<IMFAttributes> attrs;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+
+    ComPtr<IMFSourceReader> reader;
+    if (SUCCEEDED(MFCreateSourceReaderFromURL(jobPath.c_str(), attrs.Get(), &reader)) && reader) {
+        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+        ComPtr<IMFMediaType> outType;
+        bool formatReady = false;
+        if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
+            outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            // Prefer NV12 luma plane (37.5% of RGB32 memory, no software YUV->RGB conversion)
+            outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            formatReady = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
+            if (!formatReady) {
+                outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                formatReady = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
+            }
+        }
+        if (!formatReady) {
+            reader.Reset();
+        }
+    }
+    if (!reader) return false;
+
+    LONGLONG dur100ns = 0;
+    PROPVARIANT durVar{};
+    PropVariantInit(&durVar);
+    if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durVar))) {
+        if (durVar.vt == VT_UI8) dur100ns = static_cast<LONGLONG>(durVar.uhVal.QuadPart);
+        else if (durVar.vt == VT_I8) dur100ns = durVar.hVal.QuadPart;
+        PropVariantClear(&durVar);
+    }
+
+    const double fracs[3] = { 0.15, 0.45, 0.75 };
+    const int numSamples = (dur100ns > 10000000LL) ? 3 : 1;
+
+    UINT32 minL = UINT32_MAX, minT = UINT32_MAX, minR = UINT32_MAX, minB = UINT32_MAX;
+    UINT32 sampledW = 0, sampledH = 0;
+    int validFrames = 0;
+
+    for (int sIdx = 0; sIdx < numSamples; ++sIdx) {
+        if (numSamples > 1) {
+            PROPVARIANT pos{};
+            PropVariantInit(&pos);
+            pos.vt = VT_I8;
+            pos.hVal.QuadPart = static_cast<LONGLONG>(dur100ns * fracs[sIdx]);
+            reader->SetCurrentPosition(GUID_NULL, pos);
+            PropVariantClear(&pos);
+        }
+
+        ComPtr<IMFSample> sample;
+        for (int tries = 0; tries < 8; ++tries) {
+            DWORD flags = 0;
+            ComPtr<IMFSample> cur;
+            HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &cur);
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+            if (cur) {
+                sample = cur;
+                break;
+            }
+        }
+        if (!sample) continue;
+
+        ComPtr<IMFMediaType> curType;
+        GUID subtype{};
+        UINT32 w = 0, h = 0;
+        if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
+            FAILED(curType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+            (subtype != MFVideoFormat_NV12 && subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
+            FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
+            continue;
+        }
+        const bool isLuma = (subtype == MFVideoFormat_NV12);
+
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
+
+        UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
+        bool measured = false;
+        const size_t minRowBytes = static_cast<size_t>(w) * (isLuma ? 1u : 4u);
+
+        ComPtr<IMF2DBuffer> buf2d;
+        if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
+            BYTE* scan0 = nullptr;
+            LONG pitch = 0;
+            if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
+                const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
+                if (scan0 && absPitch >= minRowBytes) {
+                    MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
+                    measured = true;
+                }
+                buf2d->Unlock2D();
+            }
+        }
+        if (!measured) {
+            BYTE* data = nullptr;
+            DWORD maxLen = 0, curLen = 0;
+            if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
+                UINT32 attrStride = 0;
+                LONG stride = 0;
+                if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &attrStride)) && attrStride != 0) {
+                    stride = static_cast<LONG>(attrStride);
+                } else if (FAILED(MFGetStrideForBitmapInfoHeader(subtype.Data1, w, &stride)) || stride == 0) {
+                    stride = static_cast<LONG>(minRowBytes);
+                }
+                const size_t absStride = static_cast<size_t>(stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride));
+                if (data && absStride >= minRowBytes &&
+                    static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
+                    const BYTE* topRow = (stride > 0)
+                        ? data
+                        : (data + static_cast<ptrdiff_t>(h - 1u) * (-static_cast<ptrdiff_t>(stride)));
+                    MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
+                    measured = true;
+                }
+                buf->Unlock();
+            }
+        }
+
+        if (measured) {
+            if (validFrames > 0 && (w != sampledW || h != sampledH)) {
+                continue; // Skip mismatched resolution frame in variable-res streams
+            }
+            sampledW = w;
+            sampledH = h;
+            minL = std::min(minL, fL);
+            minT = std::min(minT, fT);
+            minR = std::min(minR, fR);
+            minB = std::min(minB, fB);
+            ++validFrames;
+            // Early exit: if frame already has zero borders on all 4 sides, intersection is guaranteed zero
+            if (minL == 0 && minT == 0 && minR == 0 && minB == 0) break;
+        }
+    }
+
+    if (validFrames == 0 || sampledW < 64 || sampledH < 64) return false;
+
+    // Ignore tiny <4px noise; add +2px safety shave to remove compressed gray edge seam
+    const UINT32 cropL = (minL >= 4u) ? (minL + 2u) : 0u;
+    const UINT32 cropR = (minR >= 4u) ? (minR + 2u) : 0u;
+    const UINT32 cropT = (minT >= 4u) ? (minT + 2u) : 0u;
+    const UINT32 cropB = (minB >= 4u) ? (minB + 2u) : 0u;
+
+    if ((cropL > 0 || cropR > 0 || cropT > 0 || cropB > 0) &&
+        (cropL + cropR) * 2u < sampledW && (cropT + cropB) * 2u < sampledH) {
+        outRect.left   = static_cast<float>(cropL) / static_cast<float>(sampledW);
+        outRect.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
+        outRect.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
+        outRect.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
+        outHasCrop = true;
+    }
+    return true;
+}
+
+// Run the one-time SourceReader border probe inside a short-lived helper child process so the main
+// process never loads mfreadwrite.dll or retains 12-33 MB software decode buffers in its heap.
+static bool ProbeVideoBordersViaHelper(
+    const std::wstring& jobPath,
+    const std::atomic<uint32_t>& activeGen,
+    uint32_t jobGen,
+    MFVideoNormalizedRect& outRect) {
+    const std::wstring exePath = GetCurrentExePath();
+    if (exePath.empty()) return false;
+
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    HANDLE hRead = nullptr;
+    HANDLE hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 1024)) return false;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmdLine;
+    cmdLine.reserve(exePath.size() + jobPath.size() + 32);
+    cmdLine += L"\"";
+    cmdLine += exePath;
+    cmdLine += L"\" --probe-crop \"";
+    cmdLine += jobPath;
+    cmdLine += L"\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    const BOOL created = CreateProcessW(
+        exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!created) {
+        CloseHandle(hRead);
+        return false;
+    }
+
+    bool exited = false;
+    constexpr int kMaxWaitSlices = 300; // 15s cap
+    for (int i = 0; i < kMaxWaitSlices; ++i) {
+        if (activeGen.load() != jobGen) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 200);
+            break;
+        }
+        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+            exited = true;
+            break;
+        }
+    }
+    if (!exited && activeGen.load() == jobGen) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 200);
+    }
+
+    DWORD exitCode = 1;
+    if (exited) GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    char buf[128]{};
+    DWORD totalRead = 0;
+    if (exited && exitCode == 0) {
+        while (totalRead < sizeof(buf) - 1) {
+            DWORD chunk = 0;
+            if (!ReadFile(hRead, buf + totalRead, static_cast<DWORD>(sizeof(buf) - 1 - totalRead), &chunk, nullptr) || chunk == 0) {
+                break;
+            }
+            totalRead += chunk;
+        }
+    }
+    CloseHandle(hRead);
+
+    if (!exited || exitCode != 0 || totalRead == 0) return false;
+    std::string_view sv(buf, totalRead);
+    while (!sv.empty() && (sv.back() == '\r' || sv.back() == '\n' || sv.back() == ' ')) sv.remove_suffix(1);
+    return ParseCropRectCsv(sv, outRect);
+}
+
 static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
     std::unique_ptr<CropProbeWorkerArg> arg(reinterpret_cast<CropProbeWorkerArg*>(param));
     if (!arg || !arg->state) return 0;
     auto& state = arg->state;
-
-    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    HRESULT mfHr = MFStartup(MF_VERSION);
 
     while (true) {
         std::wstring jobPath;
         HWND jobNotifyHwnd = nullptr;
         uint32_t jobGen = 0;
         {
-            std::lock_guard<std::mutex> lock(state->mtx);
+            SrwLockGuard lock(state->mtx);
             if (!state->hasPendingJob) {
                 state->workerRunning.store(false, std::memory_order_release);
                 break;
@@ -394,170 +652,16 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
         }
 
         if (jobPath.empty() || state->activeGen.load() != jobGen) continue;
-        if (FAILED(mfHr)) continue;
         if (!WaitProbeStartWindow(state->activeGen, jobGen)) continue;
 
-        ComPtr<IMFAttributes> attrs;
-        if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
-            attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-        }
-
-        ComPtr<IMFSourceReader> reader;
-        if (SUCCEEDED(MFCreateSourceReaderFromURL(jobPath.c_str(), attrs.Get(), &reader)) && reader) {
-            reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-            reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-
-            ComPtr<IMFMediaType> outType;
-            bool formatReady = false;
-            if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
-                outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                // Prefer NV12 luma plane (37.5% of RGB32 memory, no software YUV->RGB conversion)
-                outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                formatReady = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
-                if (!formatReady) {
-                    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                    formatReady = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get()));
-                }
-            }
-            if (!formatReady) {
-                reader.Reset();
-            }
-        }
-        if (!reader) continue;
-
-        LONGLONG dur100ns = 0;
-        PROPVARIANT durVar{};
-        PropVariantInit(&durVar);
-        if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durVar))) {
-            if (durVar.vt == VT_UI8) dur100ns = static_cast<LONGLONG>(durVar.uhVal.QuadPart);
-            else if (durVar.vt == VT_I8) dur100ns = durVar.hVal.QuadPart;
-            PropVariantClear(&durVar);
-        }
-
-        const double fracs[3] = { 0.15, 0.45, 0.75 };
-        const int numSamples = (dur100ns > 10000000LL) ? 3 : 1;
-
-        UINT32 minL = UINT32_MAX, minT = UINT32_MAX, minR = UINT32_MAX, minB = UINT32_MAX;
-        UINT32 sampledW = 0, sampledH = 0;
-        int validFrames = 0;
-
-        for (int sIdx = 0; sIdx < numSamples; ++sIdx) {
-            if (state->activeGen.load() != jobGen) break;
-            if (numSamples > 1) {
-                PROPVARIANT pos{};
-                PropVariantInit(&pos);
-                pos.vt = VT_I8;
-                pos.hVal.QuadPart = static_cast<LONGLONG>(dur100ns * fracs[sIdx]);
-                reader->SetCurrentPosition(GUID_NULL, pos);
-                PropVariantClear(&pos);
-            }
-
-            ComPtr<IMFSample> sample;
-            for (int tries = 0; tries < 8 && state->activeGen.load() == jobGen; ++tries) {
-                DWORD flags = 0;
-                ComPtr<IMFSample> cur;
-                HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &cur);
-                if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
-                if (cur) {
-                    sample = cur;
-                    break;
-                }
-            }
-            if (!sample) continue;
-
-            ComPtr<IMFMediaType> curType;
-            GUID subtype{};
-            UINT32 w = 0, h = 0;
-            if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) || !curType ||
-                FAILED(curType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
-                (subtype != MFVideoFormat_NV12 && subtype != MFVideoFormat_RGB32 && subtype != MFVideoFormat_ARGB32) ||
-                FAILED(MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w < 64 || h < 64) {
-                continue;
-            }
-            const bool isLuma = (subtype == MFVideoFormat_NV12);
-
-            ComPtr<IMFMediaBuffer> buf;
-            if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
-
-            UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
-            bool measured = false;
-            const size_t minRowBytes = static_cast<size_t>(w) * (isLuma ? 1u : 4u);
-
-            ComPtr<IMF2DBuffer> buf2d;
-            if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
-                BYTE* scan0 = nullptr;
-                LONG pitch = 0;
-                if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
-                    const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
-                    if (scan0 && absPitch >= minRowBytes) {
-                        MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
-                        measured = true;
-                    }
-                    buf2d->Unlock2D();
-                }
-            }
-            if (!measured) {
-                BYTE* data = nullptr;
-                DWORD maxLen = 0, curLen = 0;
-                if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
-                    UINT32 attrStride = 0;
-                    LONG stride = 0;
-                    if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &attrStride)) && attrStride != 0) {
-                        stride = static_cast<LONG>(attrStride);
-                    } else if (FAILED(MFGetStrideForBitmapInfoHeader(subtype.Data1, w, &stride)) || stride == 0) {
-                        stride = static_cast<LONG>(minRowBytes);
-                    }
-                    const size_t absStride = static_cast<size_t>(stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride));
-                    if (data && absStride >= minRowBytes &&
-                        static_cast<size_t>(curLen) >= absStride * static_cast<size_t>(h)) {
-                        const BYTE* topRow = (stride > 0)
-                            ? data
-                            : (data + static_cast<ptrdiff_t>(h - 1u) * (-static_cast<ptrdiff_t>(stride)));
-                        MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
-                        measured = true;
-                    }
-                    buf->Unlock();
-                }
-            }
-
-            if (measured) {
-                if (validFrames > 0 && (w != sampledW || h != sampledH)) {
-                    continue; // Skip mismatched resolution frame in variable-res streams
-                }
-                sampledW = w;
-                sampledH = h;
-                minL = std::min(minL, fL);
-                minT = std::min(minT, fT);
-                minR = std::min(minR, fR);
-                minB = std::min(minB, fB);
-                ++validFrames;
-                // Early exit: if frame already has zero borders on all 4 sides, intersection is guaranteed zero
-                if (minL == 0 && minT == 0 && minR == 0 && minB == 0) break;
-            }
-        }
-
-        if (validFrames > 0 && sampledW >= 64 && sampledH >= 64 &&
+        MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
+        if (ProbeVideoBordersViaHelper(jobPath, state->activeGen, jobGen, nr) &&
             state->activeGen.load() == jobGen) {
-            // Ignore tiny <4px noise; add +2px safety shave to remove compressed gray edge seam
-            const UINT32 cropL = (minL >= 4u) ? (minL + 2u) : 0u;
-            const UINT32 cropR = (minR >= 4u) ? (minR + 2u) : 0u;
-            const UINT32 cropT = (minT >= 4u) ? (minT + 2u) : 0u;
-            const UINT32 cropB = (minB >= 4u) ? (minB + 2u) : 0u;
-
-            MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
-            bool hasCrop = false;
-            if ((cropL > 0 || cropR > 0 || cropT > 0 || cropB > 0) &&
-                (cropL + cropR) * 2u < sampledW && (cropT + cropB) * 2u < sampledH) {
-                nr.left   = static_cast<float>(cropL) / static_cast<float>(sampledW);
-                nr.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
-                nr.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
-                nr.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
-                hasCrop = true;
-            }
             StoreCropCache(jobPath, nr);
+            const bool hasCrop = (nr.left > 0.0f || nr.top > 0.0f || nr.right < 1.0f || nr.bottom < 1.0f);
             if (hasCrop) {
                 {
-                    std::lock_guard<std::mutex> lock(state->mtx);
+                    SrwLockGuard lock(state->mtx);
                     state->generation = jobGen;
                     state->rect = nr;
                 }
@@ -567,13 +671,37 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
             }
         }
     }
-
-    if (SUCCEEDED(mfHr)) MFShutdown();
-    if (SUCCEEDED(coHr)) CoUninitialize();
     return 0;
 }
 
 } // namespace
+
+int RunBorderCropProbeSubprocess(const std::wstring& path) {
+    if (path.empty()) return 1;
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT mfHr = MFStartup(MF_VERSION);
+    int rc = 1;
+    if (SUCCEEDED(mfHr)) {
+        MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
+        bool hasCrop = false;
+        if (ProbeVideoBordersInProcess(path, nr, hasCrop)) {
+            char buf[96];
+            const size_t n = FormatCropRectCsv(nr, buf, sizeof(buf) - 1);
+            if (n > 0) {
+                buf[n] = '\n';
+                HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                if (hOut && hOut != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    WriteFile(hOut, buf, static_cast<DWORD>(n + 1), &written, nullptr);
+                }
+                rc = 0;
+            }
+        }
+        MFShutdown();
+    }
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return rc;
+}
 
 MediaFoundationPlayer::MediaFoundationPlayer() = default;
 
@@ -592,6 +720,7 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     if (!hostHwnd) return false;
 
     _appShutdown.store(false);
+    _inStandby = false;
     _hostHwnd = hostHwnd;
     _muted = muted;
     _volume = std::clamp(volume, 0, 100);
@@ -656,6 +785,7 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     if (FAILED(hr)) return failInit();
     hr = _dcompDevice->CreateVisual(&_dcompVisual);
     if (FAILED(hr)) return failInit();
+    _dcompVisual->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
     hr = _dcompTarget->SetRoot(_dcompVisual.Get());
     if (FAILED(hr)) return failInit();
 
@@ -699,7 +829,8 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     }
 
     _engineEx->EnableTimeUpdateTimer(FALSE);
-    _engineEx->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+    // Local disk playback needs metadata + first frame only; avoids aggressive stream-style read-ahead RAM.
+    _engineEx->SetPreload(MF_MEDIA_ENGINE_PRELOAD_METADATA);
     _engineEx->SetLoop(TRUE);
     _engineEx->SetAutoPlay(TRUE);
     _engineEx->SetMuted(_muted ? TRUE : FALSE);
@@ -713,9 +844,9 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
 
 bool MediaFoundationPlayer::RebindHost(HWND newHostHwnd) {
     if (!newHostHwnd || !IsWindow(newHostHwnd)) return false;
-    if (!_initialized && !_engineEx && _currentPath.empty()) {
-        // Nothing was ever asked to play (taskbar-only run): remember the host instead of spending a
-        // D3D device + MediaEngine on an idle pipeline. The next Initialize() builds it for real.
+    if (_inStandby || (!_initialized && !_engineEx && _currentPath.empty())) {
+        // Nothing was ever asked to play (taskbar-only run) or pipeline is intentionally in deep standby:
+        // remember the host without rebuilding D3D/MediaEngine until playback actually resumes.
         _hostHwnd = newHostHwnd;
         return true;
     }
@@ -778,13 +909,19 @@ bool MediaFoundationPlayer::RebuildPipeline(HWND hostHwnd) {
     const bool savedMuted = _muted;
     const int savedVol = _volume;
     const bool savedPaused = _paused.load();
+    const double savedResumeTime = _pendingResumeTime;
 
     TearDown();
     if (!Initialize(hostHwnd, savedMuted, savedVol)) {
         _sourceFailed.store(true);
         return false;
     }
-    return savedPath.empty() || LoadFile(savedPath, savedPaused);
+    if (savedPath.empty()) return true;
+    const bool ok = LoadFile(savedPath, savedPaused);
+    if (ok && savedResumeTime > 0.0) {
+        _pendingResumeTime = savedResumeTime;
+    }
+    return ok;
 }
 
 bool MediaFoundationPlayer::RecoverIfDeviceLost() {
@@ -856,6 +993,8 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _lastVideoH = 0;
     _contentCrop = { 0.0f, 0.0f, 1.0f, 1.0f };
     _cropNeedsBind = false;
+    _metadataReady = false;
+    _pendingResumeTime = 0.0;
     CancelLoopMarker();
     const uint32_t gen = ++_loadGeneration;
     if (_cropState) _cropState->activeGen.store(gen);
@@ -909,7 +1048,7 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
     _cropState->activeGen.store(generation);
     bool shouldSpawn = false;
     {
-        std::lock_guard<std::mutex> lock(_cropState->mtx);
+        SrwLockGuard lock(_cropState->mtx);
         _cropState->pendingPath = path;
         _cropState->pendingNotifyHwnd = _hostHwnd;
         _cropState->pendingGen = generation;
@@ -927,7 +1066,7 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
             _cropProbeThreads.push_back(hThread);
         } else {
             {
-                std::lock_guard<std::mutex> lock(_cropState->mtx);
+                SrwLockGuard lock(_cropState->mtx);
                 _cropState->hasPendingJob = false;
                 _cropState->workerRunning.store(false, std::memory_order_release);
             }
@@ -940,7 +1079,7 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
     if (_shuttingDown.load() || !_cropState || generation != _loadGeneration.load()) return;
     MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
     {
-        std::lock_guard<std::mutex> lock(_cropState->mtx);
+        SrwLockGuard lock(_cropState->mtx);
         if (_cropState->generation != generation) return;
         nr = _cropState->rect;
     }
@@ -1004,12 +1143,52 @@ void MediaFoundationPlayer::OnSeekCompleted() {
     ArmLoopMarker();
 }
 
+void MediaFoundationPlayer::SyncAudioStreamSelection() {
+    if (!_engineEx || !_hasVideo.load() || !_metadataReady) return;
+    DWORD streamCount = 0;
+    if (FAILED(_engineEx->GetNumberOfStreams(&streamCount)) || streamCount == 0) return;
+
+    bool changed = false;
+    bool enabledFirstAudio = false;
+    for (DWORD i = 0; i < streamCount; ++i) {
+        PROPVARIANT var{};
+        PropVariantInit(&var);
+        if (SUCCEEDED(_engineEx->GetStreamAttribute(i, MF_MT_MAJOR_TYPE, &var))) {
+            const bool isAudio = (var.vt == VT_CLSID && var.puuid && *var.puuid == MFMediaType_Audio);
+            PropVariantClear(&var);
+            if (!isAudio) continue;
+
+            const BOOL want = (!_muted && !enabledFirstAudio) ? TRUE : FALSE;
+            if (want) enabledFirstAudio = true;
+            BOOL cur = FALSE;
+            if (SUCCEEDED(_engineEx->GetStreamSelection(i, &cur)) && cur != want) {
+                if (SUCCEEDED(_engineEx->SetStreamSelection(i, want))) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (changed) {
+        _engineEx->ApplyStreamSelections();
+    }
+}
+
 void MediaFoundationPlayer::OnMetadataReady() {
     if (!_engineEx || !_hasVideo.load()) return;
     if (!_engineEx->HasVideo()) {
         _engineEx->Pause();
         _sourceFailed.store(true);
         return;
+    }
+    _metadataReady = true;
+    SyncAudioStreamSelection();
+    if (_pendingResumeTime > 0.0) {
+        const double resumeAt = _pendingResumeTime;
+        _pendingResumeTime = 0.0;
+        const double dur = _engineEx->GetDuration();
+        if (std::isfinite(dur) && resumeAt + 0.5 < dur) {
+            _engineEx->SetCurrentTimeEx(resumeAt, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
+        }
     }
     BindDirectCompositionSurface();
 }
@@ -1124,12 +1303,43 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
         }
     }
 
+    // Cap the Media Engine windowless swapchain to the cropped video's native pixel dimensions when
+    // smaller than the virtual desktop (e.g. 1080p clip on 4K or dual-monitor), and let DirectComposition
+    // hardware scaling stretch it to full size. Cuts swapchain VRAM and video-processor fillrate 4x-12x.
+    RECT swapRc = rc;
+    bool useScale = false;
+    if (vidW > 0 && vidH > 0) {
+        const double cropPixW = static_cast<double>(vidW) * static_cast<double>(srcRect.right - srcRect.left);
+        const double cropPixH = static_cast<double>(vidH) * static_cast<double>(srcRect.bottom - srcRect.top);
+        if (cropPixW >= 64.0 && cropPixH >= 64.0 &&
+            (cropPixW < static_cast<double>(dstW) - 1.5 || cropPixH < static_cast<double>(dstH) - 1.5)) {
+            if (!_dcompScale) _dcompDevice->CreateScaleTransform(&_dcompScale);
+            if (_dcompScale) {
+                LONG swapW = std::clamp(static_cast<LONG>(std::lround(cropPixW)), 64L, dstW);
+                LONG swapH = std::clamp(static_cast<LONG>(std::lround(cropPixH)), 64L, dstH);
+                if (swapW < dstW && (swapW & 1)) ++swapW;
+                if (swapH < dstH && (swapH & 1)) ++swapH;
+                if (swapW < dstW || swapH < dstH) {
+                    swapRc = RECT{ 0, 0, swapW, swapH };
+                    useScale = true;
+                }
+            }
+        }
+    }
+
     MFARGB border{ 0, 0, 0, 0 };
-    if (SUCCEEDED(_engineEx->UpdateVideoStream(&srcRect, &rc, &border))) {
+    if (SUCCEEDED(_engineEx->UpdateVideoStream(&srcRect, &swapRc, &border))) {
         _lastWidth = dstW;
         _lastHeight = dstH;
         _lastVideoW = vidW;
         _lastVideoH = vidH;
+        if (useScale && _dcompScale) {
+            _dcompScale->SetScaleX(static_cast<float>(dstW) / static_cast<float>(swapRc.right));
+            _dcompScale->SetScaleY(static_cast<float>(dstH) / static_cast<float>(swapRc.bottom));
+            _dcompVisual->SetTransform(_dcompScale.Get());
+        } else {
+            _dcompVisual->SetTransform(static_cast<IDCompositionTransform*>(nullptr));
+        }
     }
 
     if (hasSwapchain) {
@@ -1161,6 +1371,28 @@ void MediaFoundationPlayer::TrimGpuMemory() {
     }
 }
 
+bool MediaFoundationPlayer::EnterStandby() {
+    if (_appShutdown.load() || _inStandby || !_initialized || _currentPath.empty()) return false;
+    _pendingResumeTime = 0.0;
+    if (_engineEx && _presentedFrame.load()) {
+        const double pos = _engineEx->GetCurrentTime();
+        const double dur = _engineEx->GetDuration();
+        if (std::isfinite(pos) && pos > 0.25 && (!std::isfinite(dur) || pos + 0.5 < dur)) {
+            _pendingResumeTime = pos;
+        }
+    }
+    _inStandby = true;
+    TearDown();
+    // Unload idle in-proc COM codec DLLs and compact freed heap blocks after tearing down MF/D3D11.
+    CoFreeUnusedLibraries();
+    HeapCompact(GetProcessHeap(), 0);
+    return true;
+}
+
+bool MediaFoundationPlayer::IsInStandby() const {
+    return _inStandby;
+}
+
 void MediaFoundationPlayer::SetPaused(bool paused) {
     const bool wasPaused = _paused.exchange(paused);
     if (wasPaused == paused && (paused || _engineEx)) return;
@@ -1170,6 +1402,13 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
         return;
     }
     if (_appShutdown.load()) return;
+    if (_inStandby) {
+        _inStandby = false;
+        if (!RebuildPipeline(_hostHwnd)) {
+            _sourceFailed.store(true);
+        }
+        return;
+    }
     if (!_engineEx) {
         // A previous device-lost recovery may have failed outright, leaving no engine at all.
         // Retry a full rebuild (throttled) so the desktop does not stay black until the user
@@ -1196,7 +1435,10 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
 void MediaFoundationPlayer::SetMuted(bool muted) {
     if (_muted == muted) return;
     _muted = muted;
-    if (_engineEx) _engineEx->SetMuted(muted ? TRUE : FALSE);
+    if (_engineEx) {
+        _engineEx->SetMuted(muted ? TRUE : FALSE);
+        SyncAudioStreamSelection();
+    }
 }
 
 void MediaFoundationPlayer::SetVolume(int volume) {
@@ -1212,16 +1454,19 @@ void MediaFoundationPlayer::OnResize() {
 
 void MediaFoundationPlayer::Shutdown() {
     // Later calls are harmless (including the destructor after explicit shutdown).
+    _inStandby = false;
+    _pendingResumeTime = 0.0;
     if (!_appShutdown.exchange(true)) TearDown();
 }
 
 void MediaFoundationPlayer::TearDown() {
     _shuttingDown.store(true);
+    _metadataReady = false;
     CancelLoopMarker();
     const uint32_t nextGen = ++_loadGeneration;
     if (_cropState) {
         _cropState->activeGen.store(nextGen);
-        std::lock_guard<std::mutex> lock(_cropState->mtx);
+        SrwLockGuard lock(_cropState->mtx);
         _cropState->hasPendingJob = false;
     }
     if (!_cropProbeThreads.empty()) {
@@ -1249,6 +1494,7 @@ void MediaFoundationPlayer::TearDown() {
     }
     // All Media Foundation objects (engine, device manager) must be released before MFShutdown().
     _dcompSurface.Reset();
+    _dcompScale.Reset();
     _dcompVisual.Reset();
     _dcompTarget.Reset();
     _dcompDevice.Reset();
