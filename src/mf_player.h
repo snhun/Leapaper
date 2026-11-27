@@ -88,6 +88,7 @@ private:
     DWORD _lastVideoH = 0;
     std::atomic<uint32_t> _loadGeneration{ 0 };
     uint32_t _probedGeneration = 0;
+    uint32_t _cropResolvedGen = 0;
     bool _cropNeedsBind = false;
     uint32_t _endedFallbackLoggedGen = 0;
     double _loopMarkerTime = 0.0;

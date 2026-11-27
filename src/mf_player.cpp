@@ -936,6 +936,10 @@ void MediaFoundationPlayer::OnPlaybackError() {
 void MediaFoundationPlayer::UpdateCurrentPath(const std::wstring& newPath) {
     if (!newPath.empty()) {
         _currentPath = newPath;
+        // Mirror an already-resolved border crop onto the imported library path so the next cold start hits cache.
+        if (_cropResolvedGen != 0 && _cropResolvedGen == _loadGeneration.load()) {
+            StoreCropCache(newPath, _contentCrop);
+        }
     }
 }
 
@@ -994,6 +998,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     // Let the asynchronous source open start before consulting the border cache.
     if (LookupCropCache(path, _contentCrop)) {
         _probedGeneration = gen;
+        _cropResolvedGen = gen;
     }
 
     _currentPath = path;
@@ -1053,6 +1058,11 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
         nr = _cropState->rect;
     }
     _contentCrop = nr;
+    _cropResolvedGen = generation;
+    // If background import already swapped _currentPath to the library destination while probing, cache it there too.
+    if (!_currentPath.empty()) {
+        StoreCropCache(_currentPath, nr);
+    }
     if (!_paused.load()) BindDirectCompositionSurface(true);
     else _cropNeedsBind = true;
 }

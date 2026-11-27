@@ -188,7 +188,7 @@ HWND GetCachedProgman() {
 // portable folder is read-only, leave the slideshow alone rather than risk
 // making a change we couldn't discover after a crash or power loss.
 static bool WriteSlideshowMarker(const fs::path& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     constexpr char marker[] = "1\n";

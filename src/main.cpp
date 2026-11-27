@@ -221,6 +221,8 @@ public:
         }
         _wallpaperLoaded = true;
         _settings.activeWallpaper = targetPortable;
+        // New source allocated fresh decode/swapchain buffers; re-arm idle GPU trim if starting paused.
+        _pauseApplied = false;
         // Keep the existing host and composition tree for ordinary source switches.
         if (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd)) AttachWallpaperWithRetry(false);
         ApplyPauseState();
@@ -301,6 +303,7 @@ public:
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            _idleTrimActive = false;
             KillTimer(_trayHwnd, TIMER_RESUME_POLL);
             _resumePollActive = false;
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
@@ -630,12 +633,16 @@ private:
             SuspendSystemSlideshowIfActive();
         }
         if (paused && HasActiveWallpaper() && immediateTrim) {
-            KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            if (_idleTrimActive) {
+                KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+                _idleTrimActive = false;
+            }
             _player.TrimGpuMemory();
         } else if (paused && HasActiveWallpaper() && !_pauseApplied) {
-            SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr);
-        } else if (!paused) {
+            _idleTrimActive = (SetTimer(_trayHwnd, TIMER_IDLE_TRIM, 5000, nullptr) != 0);
+        } else if (!paused && _idleTrimActive) {
             KillTimer(_trayHwnd, TIMER_IDLE_TRIM);
+            _idleTrimActive = false;
         }
         _pauseApplied = paused;
 
@@ -958,6 +965,7 @@ private:
                 g_instance->EvaluateAutoPause();
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
+                g_instance->_idleTrimActive = false;
                 if (g_instance->IsEffectivelyPaused()) g_instance->_player.TrimGpuMemory();
             } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
                 g_instance->_taskbar.TickKeepAlive();
@@ -1100,6 +1108,7 @@ private:
     bool _wallpaperError = false;
     bool _preferencesDirty = false;
     bool _pauseApplied = false;
+    bool _idleTrimActive = false;
     bool _evalPending = false;
     bool _resumePollActive = false;
     bool _autoPauseHooksActive = false;

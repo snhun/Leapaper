@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cwctype>
 #include <string_view>
@@ -82,11 +83,11 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
     siEx.StartupInfo.hStdInput = nullptr;
 
     SIZE_T attrSize = 0;
-    std::vector<BYTE> attrBuf;
+    std::vector<uintptr_t> attrBuf;
     bool hasAttrList = false;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     if (attrSize > 0) {
-        attrBuf.resize(attrSize);
+        attrBuf.resize((attrSize + sizeof(uintptr_t) - 1) / sizeof(uintptr_t));
         auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
         if (InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
             if (UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -149,7 +150,7 @@ bool ReadSmallTextFile(const fs::path& path, std::string& out, int retries, bool
         file = CreateFileW(
             path.c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file != INVALID_HANDLE_VALUE) break;
         const DWORD err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {

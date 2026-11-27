@@ -364,7 +364,7 @@ void SettingsWindow::RecreateFonts() {
     int rowH = S(kListItemH);
     {
         HWND owner = _listLib ? _listLib : _hwnd;
-        HDC measureDc = owner ? GetDC(owner) : GetDC(nullptr);
+        HDC measureDc = GetDC(owner);
         if (measureDc) {
             HGDIOBJ oldFont = _fontRegular ? SelectObject(measureDc, _fontRegular) : nullptr;
             TEXTMETRICW tm{};
@@ -1963,6 +1963,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 
     case WM_DPICHANGED: {
+        if (_sessionEnding) return 0;
         const UINT nextDpi = HIWORD(wParam) ? HIWORD(wParam) : LOWORD(wParam);
         if (nextDpi >= 96) _dpi = nextDpi;
         RebuildThemeBrushes();
@@ -1977,6 +1978,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_SETTINGCHANGE: {
+        if (_sessionEnding) return 0;
         if (lParam != 0) {
             const wchar_t* area = reinterpret_cast<const wchar_t*>(lParam);
             if (_wcsicmp(area, L"ImmersiveColorSet") == 0) {
@@ -1997,7 +1999,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_DISPLAYCHANGE:
     case WM_EXITSIZEMOVE:
-        if (_layoutValid && UpdateScrollMetrics()) ApplyPlacements();
+        if (!_sessionEnding && _layoutValid && UpdateScrollMetrics()) ApplyPlacements();
         return 0;
 
     case WM_PAINT: {

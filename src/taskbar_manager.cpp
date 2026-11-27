@@ -347,6 +347,8 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             return 0;
         }
 
+        // Plain full-path load: the TAP lives in %TEMP%\Leapaper, so restricting the search to
+        // System32 would make the loader look for it in system32 instead of at stageDll.
         HMODULE hTap = LoadLibraryW(stageDll.c_str());
         if (!hTap) {
             arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
