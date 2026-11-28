@@ -13,7 +13,9 @@ struct CodecStatus {
 
 struct CodecCheckResult {
     std::vector<CodecStatus> codecs;
+    bool unavailable = false;
     bool allInstalled() const {
+        if (codecs.empty()) return false;
         for (const auto& c : codecs) if (!c.installed) return false;
         return true;
     }

@@ -2031,13 +2031,26 @@ private:
         uint64_t lastExitedSessionId = 0;
         uint32_t lastAppliedGen = 0;
         uint32_t pendingUiRetries = 0;
+        uint32_t busyStreak = 0;
         bool restoredAfterExit = false;
 
         while (true) {
             bool busyRetry = false;
             bool pendingUiAttach = false;
             leapaper::TapSharedState st{};
-            const ReadResult rr = self->ReadSharedStateEx(st);
+            ReadResult rr = self->ReadSharedStateEx(st);
+            if (rr == ReadResult::Busy) {
+                // A writer that stopped between the odd and the even half of the seqlock edit
+                // would otherwise leave this thread retrying at 40 Hz inside explorer.exe for
+                // the rest of the session. Treat a stuck writer as "no host" and restore.
+                if (++busyStreak >= 200u) { // ~5 s at the 25 ms busy retry cadence
+                    busyStreak = 0;
+                    rr = ReadResult::Unavailable;
+                }
+            } else {
+                busyStreak = 0;
+            }
+
             if (rr == ReadResult::Busy) {
                 busyRetry = true;
             } else if (rr == ReadResult::Ok) {

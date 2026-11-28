@@ -9,8 +9,8 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <iterator>
-#include <memory>
 #include <cwchar>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -1347,7 +1347,7 @@ void SettingsWindow::UpdateCodecStatusLabel() {
         if (IsCtrlEnabled(ctrl) != on) EnableWindow(ctrl, on ? TRUE : FALSE);
     };
     if (_lastCodecResult.codecs.empty()) {
-        SetTextIfChanged(_lblCodecStatus, Tr("CodecHint", lang));
+        SetTextIfChanged(_lblCodecStatus, Tr(_lastCodecResult.unavailable ? "CodecUnavailable" : "CodecHint", lang));
         setInstallEnabled(_btnInstallCodec, false);
         return;
     }
@@ -1438,10 +1438,9 @@ void SettingsWindow::ApplyLocalization() {
 }
 
 void SettingsWindow::RefreshLibrary() {
-    if (!_hwnd || !_app || _sessionEnding) return;
+    if (!_hwnd || !_listLib || !_app || _sessionEnding) return;
     std::vector<fs::path> files = ListLocalWallpapers();
-    std::wstring activeRel = _app->Settings().activeWallpaper;
-    std::replace(activeRel.begin(), activeRel.end(), L'\\', L'/');
+    const auto active = ResolvePortablePath(_app->Settings().activeWallpaper);
 
     bool sameSet = (files.size() == _libraryFiles.size());
     if (sameSet) {
@@ -1450,12 +1449,14 @@ void SettingsWindow::RefreshLibrary() {
         }
     }
 
-    auto isActive = [&](size_t i) {
-        return _wcsicmp(ToPortablePath(files[i]).c_str(), activeRel.c_str()) == 0;
-    };
     int activeIdx = -1;
-    for (size_t i = 0; i < files.size(); ++i) {
-        if (isActive(i)) { activeIdx = static_cast<int>(i); break; }
+    if (!active.empty()) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (CompareStringOrdinal(files[i].c_str(), -1, active.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                activeIdx = static_cast<int>(i);
+                break;
+            }
+        }
     }
 
     // Nothing changed at all: touching the list here would steal the user's selection and scroll
@@ -1474,15 +1475,21 @@ void SettingsWindow::RefreshLibrary() {
     _libraryFiles = std::move(files);
     SendMessageW(_listLib, WM_SETREDRAW, FALSE, 0);
     SendMessageW(_listLib, LB_RESETCONTENT, 0, 0);
+    SendMessageW(_listLib, LB_INITSTORAGE, _libraryFiles.size(), _libraryFiles.size() * 64u);
     int keepIdx = -1;
-    for (size_t i = 0; i < _libraryFiles.size(); ++i) {
-        const bool active = (static_cast<int>(i) == activeIdx);
-        if (!keepSelected.empty() && _wcsicmp(_libraryFiles[i].c_str(), keepSelected.c_str()) == 0) {
-            keepIdx = static_cast<int>(i);
+    size_t added = 0;
+    for (; added < _libraryFiles.size(); ++added) {
+        const bool isActive = (static_cast<int>(added) == activeIdx);
+        const std::wstring label = (isActive ? L"✓ " : L"   ") + _libraryFiles[added].filename().wstring();
+        const auto row = SendMessageW(_listLib, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (row == LB_ERR || row == LB_ERRSPACE) break;
+        if (!keepSelected.empty() && _wcsicmp(_libraryFiles[added].c_str(), keepSelected.c_str()) == 0) {
+            keepIdx = static_cast<int>(added);
         }
-        const std::wstring label = (active ? L"✓ " : L"   ") + _libraryFiles[i].filename().wstring();
-        SendMessageW(_listLib, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
     }
+    // Keep visual row indices aligned with the files even if the list box ran out of space.
+    _libraryFiles.resize(added);
+    if (activeIdx >= 0 && static_cast<size_t>(activeIdx) >= added) activeIdx = -1;
     const int target = (keepIdx >= 0) ? keepIdx : activeIdx;
     if (target >= 0) SendMessageW(_listLib, LB_SETCURSEL, target, 0);
     if (keepIdx >= 0 && keepTop > 0) {
@@ -1496,101 +1503,41 @@ void SettingsWindow::RefreshLibrary() {
     _libraryActiveIdx = activeIdx;
 }
 
-struct AsyncCopyArgs {
-    fs::path src;
-    fs::path dest;
-    HWND notifyHwnd = nullptr;
-    std::shared_ptr<BOOL> cancelFlag;
-};
+namespace {
 
-static DWORD WINAPI AsyncImportCopyThreadProc(LPVOID param) {
-    std::unique_ptr<AsyncCopyArgs> args(reinterpret_cast<AsyncCopyArgs*>(param));
-    if (!args) return 0;
-
-    // Ensure WM_IMPORT_COPY_DONE is always posted on every exit path so _pendingImportDests never leaks (BUG-10)
-    struct NotifyGuard {
-        HWND hwnd;
-        fs::path src;
-        fs::path dest;
-        bool succeeded = false;
-        bool posted = false;
-        void PostNow() {
-            if (posted) return;
-            posted = true;
-            if (hwnd && IsWindow(hwnd)) {
-                auto* payload = new ImportCopyDonePayload{ src, dest, succeeded };
-                if (!PostMessageW(hwnd, WM_IMPORT_COPY_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
-                    delete payload;
-                }
-            }
-        }
-        ~NotifyGuard() { PostNow(); }
-    } guard{ args->notifyHwnd, args->src, args->dest, false, false };
-
-    auto isCanceled = [&args]() {
-        return args->cancelFlag && InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(args->cancelFlag.get()), 0, 0) != FALSE;
-    };
-    // Let Media Foundation decode and present Frame 0 with uncontended disk I/O first, while staying rapidly cancelable.
-    for (int i = 0; i < 6; ++i) {
-        if (isCanceled()) return 0;
-        Sleep(30);
-    }
-    if (isCanceled()) return 0;
-
-    // Temporary file sits next to the final name (same volume => the commit below is a rename) and is
-    // recognisable by the SettingsStore startup sweep: ".leapaper-import-<pid>-<tid>.tmp".
-    const fs::path tmp = GetWallpapersDir() / (L".leapaper-import-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                                               std::to_wstring(GetCurrentThreadId()) + L".tmp");
-    // Never adopt a file we did not create: a stale orphan is left for CleanInterruptedImports().
-    const BOOL copied = CopyFileExW(args->src.c_str(), tmp.c_str(), nullptr, nullptr,
-                                    args->cancelFlag ? args->cancelFlag.get() : nullptr,
-                                    COPY_FILE_FAIL_IF_EXISTS);
-    if (copied && !isCanceled()) {
-        // No MOVEFILE_REPLACE_EXISTING: if something else claimed the destination meanwhile we drop
-        // our copy instead of overwriting a file this process does not own.
-        if (MoveFileExW(tmp.c_str(), args->dest.c_str(), 0)) {
-            guard.succeeded = true;
-            guard.PostNow();
-            return 0;
-        }
-    }
-    const DWORD copyError = copied ? ERROR_SUCCESS : GetLastError();
-    if (copyError != ERROR_FILE_EXISTS && copyError != ERROR_ALREADY_EXISTS) DeleteFileW(tmp.c_str());
-    guard.PostNow();
-    return 0;
+std::wstring PickVideoFile(HWND owner, const std::wstring& lang) {
+    wchar_t path[4096]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = VideoFileDialogFilter();
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = ARRAYSIZE(path);
+    ofn.lpstrTitle = Tr("OpenDialogTitle", lang);
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&ofn) ? std::wstring(path) : std::wstring{};
 }
+
+} // namespace
 
 int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref) {
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    wchar_t fileBuf[4096]{};
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : nullptr;
-    ofn.lpstrFilter = VideoFileDialogFilter();
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = 4096;
-    ofn.lpstrTitle = Tr("OpenDialogTitle", langPref);
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-    int rc = 1;
-    if (GetOpenFileNameW(&ofn) && fileBuf[0]) {
-        const std::string utf8 = WideToUtf8(fileBuf);
-        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (hOut && hOut != INVALID_HANDLE_VALUE && !utf8.empty()) {
-            DWORD written = 0;
-            WriteFile(hOut, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-            if (written == utf8.size()) rc = 0;
-        }
-    }
-    if (SUCCEEDED(coHr)) CoUninitialize();
-    return rc;
+    if (FAILED(coHr)) return 1;
+    const auto path = PickVideoFile(IsWindow(ownerHwnd) ? ownerHwnd : nullptr, langPref);
+    const auto utf8 = WideToUtf8(path);
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD written = 0;
+    const bool ok = !utf8.empty() && output && output != INVALID_HANDLE_VALUE &&
+                    WriteFile(output, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) &&
+                    written == utf8.size();
+    CoUninitialize();
+    return ok ? 0 : 1;
 }
 
 void SettingsWindow::OnChooseVideo() {
     if (!_hwnd || !_app || _sessionEnding || _inModalDialog) return;
 
     std::wstring chosenPath;
-    bool picked = false;
     bool launchedHelper = false;
 
     wchar_t hwndHex[24]{};
@@ -1616,7 +1563,11 @@ void SettingsWindow::OnChooseVideo() {
         WPARAM quitCode = 0;
         while (true) {
             const DWORD waitRes = MsgWaitForMultipleObjectsEx(1, &child.hProcess, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) break;
+            if (waitRes == WAIT_OBJECT_0) break;
+            if (waitRes != WAIT_OBJECT_0 + 1) {
+                TerminateProcess(child.hProcess, 1);
+                break;
+            }
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
@@ -1647,15 +1598,17 @@ void SettingsWindow::OnChooseVideo() {
         }
 
         if (exitCode == 0 && !_sessionEnding) {
-            std::string utf8;
-            char chunkBuf[1024];
-            DWORD bytesRead = 0;
-            while (ReadFile(child.hStdoutRead, chunkBuf, sizeof(chunkBuf), &bytesRead, nullptr) && bytesRead > 0) {
-                utf8.append(chunkBuf, bytesRead);
-                if (utf8.size() >= 16384) break;
+            // The helper has exited and writes only one bounded path. Read only what is
+            // buffered, rather than waiting for EOF from any inherited writer.
+            DWORD available = 0;
+            if (PeekNamedPipe(child.hStdoutRead, nullptr, 0, nullptr, &available, nullptr) &&
+                available > 0 && available < 16384) {
+                std::string utf8(available, '\0');
+                DWORD read = 0;
+                if (ReadFile(child.hStdoutRead, utf8.data(), available, &read, nullptr) && read == available) {
+                    chosenPath = Utf8ToWide(utf8);
+                }
             }
-            chosenPath = Utf8ToWide(utf8);
-            picked = !chosenPath.empty();
         }
         CloseHandle(child.hStdoutRead);
         if (quitReceived) {
@@ -1665,78 +1618,18 @@ void SettingsWindow::OnChooseVideo() {
     }
 
     if (!launchedHelper) {
-        // Fallback to in-process picker only if helper launch fails.
-        wchar_t fileBuf[4096]{};
-        OPENFILENAMEW ofn{};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = _hwnd;
-        ofn.lpstrFilter = VideoFileDialogFilter();
-        ofn.lpstrFile = fileBuf;
-        ofn.nMaxFile = 4096;
-        ofn.lpstrTitle = Tr("OpenDialogTitle", _app->Settings().language);
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
+        // Fallback to an in-process picker only when helper creation failed.
         _inModalDialog = true;
-        const BOOL dialogOk = GetOpenFileNameW(&ofn);
+        chosenPath = PickVideoFile(_hwnd, _app->Settings().language);
         _inModalDialog = false;
-        if (dialogOk && fileBuf[0]) {
-            chosenPath = fileBuf;
-            picked = true;
-        }
     }
 
     // Session end / window teardown can happen while the dialog's modal loop is running: in that case
     // _app and the controls may already be going away, so do not touch anything else.
-    if (_sessionEnding || !picked || !_hwnd || !IsWindow(_hwnd) || !_app) return;
+    if (_sessionEnding || chosenPath.empty() || chosenPath.find(L'\0') != std::wstring::npos ||
+        !_hwnd || !IsWindow(_hwnd) || !_app) return;
 
-    fs::path src(chosenPath);
-    fs::path dest = GetWallpapersDir() / src.filename();
-    std::error_code ec;
-    if (fs::equivalent(src, dest, ec)) {
-        _app->ApplyWallpaper(dest);
-        return;
-    }
-
-    // Start loading directly from the source first so a failed selection never cancels a valid in-flight import.
-    if (!_app->ApplyWallpaper(src)) {
-        return;
-    }
-
-    // Cancel any previous copy. Its reserved name stays reserved until completion.
-    std::shared_ptr<BOOL> cancelFlag = _app->BeginNewImportCancelFlag(src);
-
-    std::error_code ecDst;
-    if (fs::exists(dest, ecDst) || ecDst || _app->IsImportDestPending(dest)) {
-        // Matching a few sampled blocks is not proof two video files are identical.
-        // Reuse only an identical file identity (above); otherwise give the import its own name.
-        // Generate unique filename (stem_2.ext, ...) checking both disk and in-flight imports (P1-1)
-        const std::wstring stem = src.stem().wstring();
-        const std::wstring ext  = src.extension().wstring();
-        bool foundUnique = false;
-        for (int idx = 2; idx < 1000; ++idx) {
-            fs::path candidate = GetWallpapersDir() / (stem + L"_" + std::to_wstring(idx) + ext);
-            std::error_code ecCand;
-            if (!fs::exists(candidate, ecCand) && !ecCand && !_app->IsImportDestPending(candidate)) {
-                dest = std::move(candidate);
-                foundUnique = true;
-                break;
-            }
-        }
-        if (!foundUnique) {
-            dest = GetWallpapersDir() / (stem + L"_" + std::to_wstring(GetTickCount64()) + ext);
-        }
-    }
-
-    _app->ReserveImportDest(dest);
-    auto* args = new AsyncCopyArgs{ src, dest, _app->TrayHandle(), std::move(cancelFlag) };
-    HANDLE hThread = CreateThread(nullptr, 0, AsyncImportCopyThreadProc, args, 0, nullptr);
-    if (hThread) {
-        SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
-        _app->TrackImportThread(hThread);
-    } else {
-        _app->ReleaseImportDest(dest);
-        delete args;
-    }
+    _app->ImportWallpaper(fs::path(chosenPath));
 }
 
 void SettingsWindow::OnCheckCodecs() {
@@ -1747,8 +1640,7 @@ void SettingsWindow::OnCheckCodecs() {
 
 void SettingsWindow::OnInstallCodecs() {
     if (!_hwnd || !_app || _sessionEnding) return;
-    if (_lastCodecResult.codecs.empty()) _lastCodecResult = CheckVideoCodecs();
-    if (_lastCodecResult.allInstalled()) return;
+    if (_lastCodecResult.codecs.empty() || _lastCodecResult.allInstalled()) return;
     SetWindowTextW(_lblCodecStatus, Tr("CodecInstalling", _app->Settings().language));
     InstallMissingCodecs(_lastCodecResult);
 }

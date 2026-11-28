@@ -90,6 +90,7 @@ private:
     void ShutdownTapIpc();
     void ReapAttachThreads();
     void EnsureTapReadyEventForPid(DWORD explorerPid);
+    bool IsTapAttachedFor(DWORD explorerPid) const;
     bool SyncExplorerTapState(bool throttled, bool publishBeforeAttach = true);
     bool EnsureXamlTapAttached(DWORD explorerPid, bool publishState = true);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false,

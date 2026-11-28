@@ -33,9 +33,14 @@
 ```powershell
 cmake -S . -B build -A x64
 cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-也可在 GitHub Actions 中手动触发 **Build & Release** 工作流生成便携 ZIP 与 `SHA256SUMS.txt`。
+推送到 `main` 或提交 PR 会自动构建 x64 Release、运行无界面回归检查，并上传包含便携 ZIP 和 `SHA256SUMS.txt` 的构建产物。也可手动触发 **Build & Release**；仅显式勾选发布选项才会创建 GitHub Release。
+
+请以普通用户身份运行（不要以管理员身份启动），以便与 Explorer 保持同一完整性级别。CI 不修改桌面或任务栏；播放、显示器变化和 Explorer 恢复仍需在交互式 Windows 桌面验证。
+
+Run Leapaper as a normal user (not elevated), so it runs at the same integrity level as Explorer. CI checks helper entry points without modifying the desktop or taskbar. Playback, display changes, and Explorer recovery still need interactive Windows testing.
 
 ## 许可协议 / License
 

@@ -68,7 +68,7 @@ constexpr StrEntry kStrings[] = {
     {"OptTbMaxEffect", L"最大化时样式：", L"Style when maximized:"},
     {"OptTbStartEffect", L"打开菜单时样式：", L"Style when menu opens:"},
     // Style names are shared with the tray submenu; keep them short enough for a menu item.
-    {"TbStyleNormal", L"系统默认", L"System default"},                                // [shared]
+    {"TbStyleNormal", L"系统默认", L"System default"},                               // [shared]
     {"TbStyleClear", L"完全透明", L"Transparent"},                                    // [shared]
     {"TbStyleBlur", L"模糊", L"Blur"},                                                // [shared]
     {"TbStyleAcrylic", L"亚克力", L"Acrylic"},                                        // [shared]
@@ -88,6 +88,7 @@ constexpr StrEntry kStrings[] = {
     {"BtnCheckCodec", L"检测解码器", L"Check Codecs"},
     {"BtnInstallCodec", L"安装缺失解码器", L"Install Missing Codecs"},
     {"CodecHint", L"待检测：H.264 / HEVC / AV1 / VP9", L"Not checked: H.264 / HEVC / AV1 / VP9"},
+    {"CodecUnavailable", L"无法检测解码器：媒体组件不可用", L"Cannot check codecs: media services unavailable"},
     {"CodecAllOk", L"解码器已就绪（H.264 / HEVC / AV1 / VP9）", L"Decoders ready (H.264 / HEVC / AV1 / VP9)"},
     {"CodecMissingPrefix", L"缺少解码扩展：", L"Missing codec extensions: "},
     {"CodecInstalling", L"正在通过 winget 或 Microsoft Store 安装…", L"Installing via winget or Microsoft Store…"},

@@ -143,7 +143,7 @@ struct SharedCropResult {
     std::atomic<bool> workerRunning{ false };
     bool hasPendingJob = false;
     std::wstring pendingPath;
-    HWND pendingNotifyHwnd = nullptr;
+    HWND notifyHwnd = nullptr;
     uint32_t pendingGen = 0;
     uint32_t generation = 0;
     MFVideoNormalizedRect rect{ 0.0f, 0.0f, 1.0f, 1.0f };
@@ -591,12 +591,12 @@ static bool ProbeVideoBordersViaHelper(
     char buf[128]{};
     DWORD totalRead = 0;
     if (exited && exitCode == 0) {
-        while (totalRead < sizeof(buf) - 1) {
-            DWORD chunk = 0;
-            if (!ReadFile(child.hStdoutRead, buf + totalRead, static_cast<DWORD>(sizeof(buf) - 1 - totalRead), &chunk, nullptr) || chunk == 0) {
-                break;
+        DWORD available = 0;
+        if (PeekNamedPipe(child.hStdoutRead, nullptr, 0, nullptr, &available, nullptr) &&
+            available > 0 && available < sizeof(buf)) {
+            if (!ReadFile(child.hStdoutRead, buf, available, &totalRead, nullptr) || totalRead != available) {
+                totalRead = 0;
             }
-            totalRead += chunk;
         }
     }
     CloseHandle(child.hStdoutRead);
@@ -614,7 +614,6 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 
     while (true) {
         std::wstring jobPath;
-        HWND jobNotifyHwnd = nullptr;
         uint32_t jobGen = 0;
         {
             SrwLockGuard lock(state->mtx);
@@ -623,7 +622,6 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 break;
             }
             jobPath = std::move(state->pendingPath);
-            jobNotifyHwnd = state->pendingNotifyHwnd;
             jobGen = state->pendingGen;
             state->hasPendingJob = false;
         }
@@ -637,13 +635,12 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
             StoreCropCache(jobPath, nr);
             const bool hasCrop = (nr.left > 0.0f || nr.top > 0.0f || nr.right < 1.0f || nr.bottom < 1.0f);
             if (hasCrop) {
-                {
-                    SrwLockGuard lock(state->mtx);
-                    state->generation = jobGen;
-                    state->rect = nr;
-                }
-                if (jobNotifyHwnd && IsWindow(jobNotifyHwnd)) {
-                    PostMessageW(jobNotifyHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
+                SrwLockGuard lock(state->mtx);
+                if (state->activeGen.load() != jobGen) continue;
+                state->generation = jobGen;
+                state->rect = nr;
+                if (state->notifyHwnd) {
+                    PostMessageW(state->notifyHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
                 }
             }
         }
@@ -656,6 +653,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 int RunBorderCropProbeSubprocess(const std::wstring& path) {
     if (path.empty()) return 1;
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(coHr)) return 1;
     const HRESULT mfHr = MFStartup(MF_VERSION);
     int rc = 1;
     if (SUCCEEDED(mfHr)) {
@@ -669,14 +667,14 @@ int RunBorderCropProbeSubprocess(const std::wstring& path) {
                 HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
                 if (hOut && hOut != INVALID_HANDLE_VALUE) {
                     DWORD written = 0;
-                    WriteFile(hOut, buf, static_cast<DWORD>(n + 1), &written, nullptr);
+                    if (WriteFile(hOut, buf, static_cast<DWORD>(n + 1), &written, nullptr) &&
+                        written == n + 1) rc = 0;
                 }
-                rc = 0;
             }
         }
         MFShutdown();
     }
-    if (SUCCEEDED(coHr)) CoUninitialize();
+    CoUninitialize();
     return rc;
 }
 
@@ -855,6 +853,16 @@ bool MediaFoundationPlayer::RetargetComposition(HWND newHostHwnd) {
 
     _hostHwnd = newHostHwnd;
     if (_notify) _notify->Attach(newHostHwnd);
+    // Retarget pending and running probes. If the result was already posted to a destroyed
+    // HWND, consumption below recovers it from shared state without waiting for a new probe.
+    if (_cropState) {
+        SrwLockGuard lock(_cropState->mtx);
+        _cropState->notifyHwnd = newHostHwnd;
+        const auto gen = _loadGeneration.load();
+        if (_cropState->generation == gen && gen != 0 && gen != _cropResolvedGen) {
+            PostMessageW(newHostHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(gen), 0);
+        }
+    }
 
     // The cached surface belongs to the old composition tree: rebuild it from the engine's live
     // swapchain so no visual keeps pointing at a destroyed target.
@@ -1024,7 +1032,7 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
     {
         SrwLockGuard lock(_cropState->mtx);
         _cropState->pendingPath = path;
-        _cropState->pendingNotifyHwnd = _hostHwnd;
+        _cropState->notifyHwnd = _hostHwnd;
         _cropState->pendingGen = generation;
         _cropState->hasPendingJob = true;
         if (!_cropState->workerRunning.load(std::memory_order_acquire)) {
@@ -1050,7 +1058,8 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
 }
 
 void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
-    if (_shuttingDown.load() || !_cropState || generation != _loadGeneration.load()) return;
+    if (_shuttingDown.load() || !_cropState || generation != _loadGeneration.load() ||
+        generation == _cropResolvedGen) return;
     MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
     {
         SrwLockGuard lock(_cropState->mtx);

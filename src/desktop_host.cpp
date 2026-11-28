@@ -106,7 +106,13 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         }
     }
 
-    const bool canAttachRaised = progmanRaised && (ctx.defView != nullptr);
+    // The raised layout parents the wallpaper to Progman and anchors it at SHELLDLL_DefView, so that
+    // anchor must be a sibling of the window being positioned. A DefView found by the EnumWindows
+    // fallback above can belong to a WorkerW of the classic layout instead; using it as an anchor
+    // inside Progman violates the z-order contract and leaves the wallpaper stacked against the
+    // wrong window (typically behind the icons or invisible). Treat that state as classic.
+    const bool defViewIsProgmanChild = ctx.defView != nullptr && GetParent(ctx.defView) == progman;
+    const bool canAttachRaised = progmanRaised && defViewIsProgmanChild;
     const bool canAttachClassic = !canAttachRaised && (ctx.workerW != nullptr);
     if (!canAttachRaised && !canAttachClassic) {
         // Explorer is still initializing Progman/SHELLDLL_DefView/WorkerW; let caller retry shortly.
@@ -157,18 +163,17 @@ bool IsWallpaperProperlyAttached(HWND wallpaperHwnd) {
 
 bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
     if (!g_isRaisedDesktop || !wallpaperHwnd || !IsWindow(wallpaperHwnd)) return false;
-    if (!g_cachedProgman || !IsWindow(g_cachedProgman)) return false;
+    if (!g_cachedProgman || !IsWindow(g_cachedProgman) || GetParent(wallpaperHwnd) != g_cachedProgman) return false;
 
-    HWND defView = (g_cachedDefView && IsWindow(g_cachedDefView))
+    HWND defView = (g_cachedDefView && GetParent(g_cachedDefView) == g_cachedProgman)
         ? g_cachedDefView
         : FindWindowExW(g_cachedProgman, nullptr, L"SHELLDLL_DefView", nullptr);
     if (!defView) return false;
     g_cachedDefView = defView;
 
     if (GetWindow(defView, GW_HWNDNEXT) != wallpaperHwnd) {
-        SetWindowPos(wallpaperHwnd, defView, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        return true;
+        return SetWindowPos(wallpaperHwnd, defView, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING) != FALSE;
     }
     return false;
 }

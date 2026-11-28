@@ -212,6 +212,19 @@ struct TaskbarManager::TapAttachContext {
     }
 };
 
+// A healthy attach means the TAP living in the given explorer.exe still owns its XAML
+// diagnostics site. The TAP resets its Ready event when that site is torn down via
+// SetSite(nullptr) *without* an Explorer restart, so the event doubles as a liveness flag.
+// Without this check the manager would keep publishing into a listener that no longer
+// exists (xamlTapActive stays true forever, which also disables the keep-alive retries).
+bool TaskbarManager::IsTapAttachedFor(DWORD explorerPid) const {
+    if (!_tapCtx || explorerPid == 0) return false;
+    if (!_tapCtx->xamlTapActive.load(std::memory_order_acquire)) return false;
+    if (_tapCtx->tapExplorerPid.load(std::memory_order_acquire) != explorerPid) return false;
+    if (!_tapReadyEvt || _tapReadyEvtPid != explorerPid) return false;
+    return WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0;
+}
+
 void TaskbarManager::ReapAttachThreads() {
     for (auto it = _tapAttachThreads.begin(); it != _tapAttachThreads.end(); ) {
         if (!*it || WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
@@ -424,7 +437,13 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, bool publishState)
         _tapCtx->consecutiveFailures.fetch_add(1);
         return false;
     }
-    if (_tapCtx->xamlTapActive.load() && _tapCtx->tapExplorerPid.load() == explorerPid) return true;
+    if (IsTapAttachedFor(explorerPid)) return true;
+    if (_tapCtx->xamlTapActive.load()) {
+        // Still flagged as attached but the TAP no longer signals Ready, i.e. its XAML
+        // diagnostics site was released inside the same Explorer process. Re-attach
+        // instead of reporting success to a caller that would then push into the void.
+        _tapCtx->xamlTapActive.store(false, std::memory_order_release);
+    }
 
     // Bind Ready event to this specific explorerPid so restarted Explorer never inherits a stale ready signal (BUG-03)
     EnsureTapReadyEventForPid(explorerPid);
@@ -621,12 +640,18 @@ void TaskbarManager::Shutdown(bool endingSession) {
 }
 
 bool TaskbarManager::NeedsKeepAliveTimer() const {
-    if (!_initialized || !_config.enabled || _sessionLocked) return false;
-    // Once attached, Explorer restart recovery is driven by TaskbarCreated.
-    return _tapCtx && !_tapCtx->xamlTapActive.load() && _tapCtx->consecutiveFailures.load() < 5u;
+    if (!_initialized || !_config.enabled || _sessionLocked || !_tapCtx) return false;
+    // Healthy attach: keep a slow liveness watch instead of dropping the timer, so a TAP
+    // that releases its XAML diagnostics site inside the same Explorer process is noticed
+    // and re-attached rather than silently swallowing every later style update.
+    if (IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire))) return true;
+    return _tapCtx->consecutiveFailures.load() < 5u;
 }
 
 UINT TaskbarManager::KeepAliveIntervalMs() const {
+    if (_tapCtx && IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire))) {
+        return 60000u; // Liveness poll only; attach/retry cadence is handled below.
+    }
     const auto now = GetTickCount64();
     if (_nextTapRetryTick <= now) return 2500u;
     return static_cast<UINT>(std::clamp(_nextTapRetryTick - now, 2500ull, 60000ull));
@@ -741,6 +766,8 @@ void TaskbarManager::OnSessionLockChanged(bool locked) {
     _sessionLocked = locked;
     if (!_initialized) return;
     if (locked) {
+        // The Peek hook is suspended while locked; its matching end event may be lost.
+        _peekActive = false;
         ShutdownAppVisibility();
         StopStartMenuGuardTimer();
         CancelTransitionReassert();
@@ -968,7 +995,13 @@ bool TaskbarManager::SyncExplorerTapState(bool throttled, bool publishBeforeAtta
         OnTaskbarCreated();
         return true;
     }
-    if (!_tapCtx->xamlTapActive.load() && !_tapCtx->IsAttachInProgress()) {
+    // Healthy attach: nothing to do. Otherwise drop a stale "attached" flag (same Explorer
+    // process, but the TAP released its XAML diagnostics site) so the retry path below runs.
+    if (IsTapAttachedFor(livePid)) return false;
+    if (_tapCtx->xamlTapActive.load()) {
+        _tapCtx->xamlTapActive.store(false, std::memory_order_release);
+    }
+    if (!_tapCtx->IsAttachInProgress()) {
         const uint32_t fails = _tapCtx->consecutiveFailures.load(std::memory_order_acquire);
         if (throttled) {
             // Stop auto-retrying after 5 consecutive failures until Explorer restarts or user updates settings (OPT-3)
@@ -1003,6 +1036,13 @@ void TaskbarManager::TickKeepAlive() {
 void TaskbarManager::SyncDynamicSubscriptions() {
     const bool needMaxHooks = _config.enabled && _config.dynamicMaximized;
     const bool needStart = _config.enabled && _config.dynamicStart && !_sessionLocked;
+
+    // The peek hook is only registered while a dynamic style needs it. When it is not,
+    // no PeekEnd can ever arrive, so a latched peek would silently pin every taskbar to
+    // the desktop style for the rest of the session.
+    if (!needMaxHooks && !needStart) {
+        _peekActive = false;
+    }
 
     if (!needMaxHooks) {
         for (auto& info : _taskbars) {

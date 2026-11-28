@@ -58,10 +58,11 @@ std::wstring ToPortablePath(const std::filesystem::path& fullPath);
 std::filesystem::path ResolvePortablePath(const std::wstring& storedPath);
 std::vector<std::filesystem::path> ListLocalWallpapers();
 
-AppSettings LoadSettings();
-void SaveSettings(const AppSettings& s);
+// A missing configuration is normal; an unreadable one must not be overwritten with defaults.
+bool LoadSettings(AppSettings& settings);
+bool SaveSettings(const AppSettings& s);
 void CleanInterruptedImports();
-void SyncAutoStartRegistry(bool enabled);
+bool SyncAutoStartRegistry(bool enabled);
 void AppendLog(const std::wstring& msg);
 
 } // namespace leapaper

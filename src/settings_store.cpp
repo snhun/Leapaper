@@ -5,8 +5,10 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <cwctype>
 #include <string_view>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -34,6 +36,12 @@ static int ParseIntOrDefault(std::string_view s, int fallback, int minVal, int m
     return std::clamp(v, minVal, maxVal);
 }
 
+static bool ParseBoolOrDefault(std::string_view value, bool fallback) {
+    if (value == "1" || value == "true") return true;
+    if (value == "0" || value == "false") return false;
+    return fallback;
+}
+
 // Supported containers, in the order they appear in the picker filter. Adding a format here is
 // enough: both the OPENFILENAME filter and the library scan are derived from this table.
 static constexpr const wchar_t* kSupportedVideoExtensions[] = {
@@ -51,19 +59,13 @@ bool IsSupportedVideoExtension(std::wstring_view extensionWithDotLowercase) {
 const wchar_t* VideoFileDialogFilter() {
     static const std::wstring kFilter = []() -> std::wstring {
         std::wstring patterns;
-        std::wstring names;
         for (const wchar_t* ext : kSupportedVideoExtensions) {
-            if (!names.empty()) {
-                names.push_back(L';');
-                patterns.push_back(L';');
-            }
-            names.push_back(L'*');
-            names.append(ext);
+            if (!patterns.empty()) patterns.push_back(L';');
             patterns.push_back(L'*');
             patterns.append(ext);
         }
         // OPENFILENAME expects "label\0pattern\0label\0pattern\0\0".
-        std::wstring filter = L"Video Files (" + names + L")";
+        std::wstring filter = L"Video Files (" + patterns + L")";
         filter.push_back(L'\0');
         filter.append(patterns);
         filter.push_back(L'\0');
@@ -82,7 +84,7 @@ const std::wstring& GetCurrentExePath() {
         while (buf.size() <= 32768) {
             DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
             if (n == 0) return {};
-            if (n < buf.size() - 1) {
+            if (n < buf.size()) {
                 buf.resize(n);
                 return buf;
             }
@@ -99,12 +101,6 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
     const std::wstring& exePath = GetCurrentExePath();
     if (exePath.empty()) return false;
 
-    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-    HANDLE hRead = nullptr;
-    HANDLE hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, pipeBufferSize)) return false;
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
     std::wstring cmdLine;
     cmdLine.reserve(exePath.size() + args.size() + 4);
     cmdLine.push_back(L'"');
@@ -115,47 +111,37 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
         cmdLine.append(args);
     }
 
-    // Restrict handle inheritance strictly to hWrite via PROC_THREAD_ATTRIBUTE_HANDLE_LIST so
-    // concurrent helper spawns on different threads can never inherit each other's pipe handles.
-    STARTUPINFOEXW siEx{};
-    siEx.StartupInfo.cb = sizeof(siEx.StartupInfo);
-    siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    siEx.StartupInfo.hStdOutput = hWrite;
-    siEx.StartupInfo.hStdError = nullptr;
-    siEx.StartupInfo.hStdInput = nullptr;
-
+    // Never fall back to broad handle inheritance: a second helper retaining the write
+    // end of this pipe could keep the reader blocked after its own child has exited.
     SIZE_T attrSize = 0;
-    std::vector<uintptr_t> attrBuf;
-    bool hasAttrList = false;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
-    if (attrSize > 0) {
-        attrBuf.resize((attrSize + sizeof(uintptr_t) - 1) / sizeof(uintptr_t));
-        auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-        if (InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
-            if (UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                          &hWrite, sizeof(HANDLE), nullptr, nullptr)) {
-                siEx.StartupInfo.cb = sizeof(siEx);
-                siEx.lpAttributeList = attrList;
-                hasAttrList = true;
-            } else {
-                DeleteProcThreadAttributeList(attrList);
-            }
-        }
-    }
+    if (attrSize == 0) return false;
+    std::vector<uintptr_t> attrBuf((attrSize + sizeof(uintptr_t) - 1) / sizeof(uintptr_t));
+    auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) return false;
 
+    HANDLE hRead = nullptr;
+    HANDLE hWrite = nullptr;
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     PROCESS_INFORMATION pi{};
-    const DWORD flags = creationFlags | (hasAttrList ? EXTENDED_STARTUPINFO_PRESENT : 0u);
-    const BOOL created = CreateProcessW(
-        exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
-        flags, nullptr, nullptr, &siEx.StartupInfo, &pi);
-
-    if (hasAttrList) {
-        DeleteProcThreadAttributeList(siEx.lpAttributeList);
+    BOOL created = FALSE;
+    if (CreatePipe(&hRead, &hWrite, &sa, pipeBufferSize) &&
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0) &&
+        UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  &hWrite, sizeof(HANDLE), nullptr, nullptr)) {
+        STARTUPINFOEXW siEx{};
+        siEx.StartupInfo.cb = sizeof(siEx);
+        siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siEx.StartupInfo.hStdOutput = hWrite;
+        siEx.lpAttributeList = attrList;
+        created = CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+                                 creationFlags | EXTENDED_STARTUPINFO_PRESENT,
+                                 nullptr, nullptr, &siEx.StartupInfo, &pi);
     }
-    CloseHandle(hWrite);
-
+    DeleteProcThreadAttributeList(attrList);
+    if (hWrite) CloseHandle(hWrite);
     if (!created) {
-        CloseHandle(hRead);
+        if (hRead) CloseHandle(hRead);
         return false;
     }
 
@@ -167,20 +153,20 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
 }
 
 std::string WideToUtf8(std::wstring_view w) {
-    if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (w.empty() || w.size() > std::numeric_limits<int>::max()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
     if (len <= 0) return {};
     std::string s(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr)) return {};
     return s;
 }
 
 std::wstring Utf8ToWide(std::string_view s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (s.empty() || s.size() > std::numeric_limits<int>::max()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (len <= 0) return {};
     std::wstring w(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), w.data(), len)) return {};
     return w;
 }
 
@@ -199,7 +185,7 @@ bool ReadSmallTextFile(const fs::path& path, std::string& out, int retries, bool
             if (outMissing) *outMissing = true;
             return false;
         }
-        if (attempt >= retries) return false;
+        if (attempt >= retries || (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION)) return false;
         Sleep(30);
     }
 
@@ -225,7 +211,10 @@ bool ReadSmallTextFile(const fs::path& path, std::string& out, int retries, bool
         offset += chunk;
     }
     CloseHandle(file);
-    out.resize(offset);
+    if (offset != total) {
+        out.clear();
+        return false;
+    }
     return true;
 }
 
@@ -331,22 +320,19 @@ fs::path ResolvePortablePath(const std::wstring& storedPath) {
 std::vector<fs::path> ListLocalWallpapers() {
     std::vector<std::pair<fs::path, fs::file_time_type>> items;
     std::error_code ec;
-    auto dir = GetWallpapersDir();
-    if (!fs::exists(dir, ec) || ec) return {};
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(GetWallpapersDir(), ec), end; !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
-        std::error_code fileEc;
-        if (!entry.is_regular_file(fileEc) || fileEc) continue;
         auto ext = entry.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-        if (IsSupportedVideoExtension(ext)) {
-            std::error_code timeEc;
-            auto mtime = entry.last_write_time(timeEc);
-            items.emplace_back(entry.path(), timeEc ? fs::file_time_type::min() : mtime);
-        }
+        if (!IsSupportedVideoExtension(ext)) continue;
+        std::error_code fileEc;
+        if (!entry.is_regular_file(fileEc) || fileEc) continue;
+        const auto mtime = entry.last_write_time(fileEc);
+        items.emplace_back(entry.path(), fileEc ? fs::file_time_type::min() : mtime);
     }
     std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
-        return a.second > b.second;
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
     });
     std::vector<fs::path> out;
     out.reserve(items.size());
@@ -356,8 +342,8 @@ std::vector<fs::path> ListLocalWallpapers() {
     return out;
 }
 
-AppSettings LoadSettings() {
-    AppSettings s;
+bool LoadSettings(AppSettings& s) {
+    s = AppSettings{};
     const fs::path cfgPath = GetConfigFile();
     std::string content;
     bool missing = false;
@@ -365,7 +351,7 @@ AppSettings LoadSettings() {
         if (!missing) {
             AppendLog(L"SettingsStore: settings.ini exists but could not be opened; using in-memory defaults without overwriting.");
         }
-        return s;
+        return missing;
     }
 
     std::string_view rest(content);
@@ -394,26 +380,31 @@ AppSettings LoadSettings() {
             else if (v == "en-US") s.language = L"en-US";
             else if (v == "system") s.language = L"system";
         }
-        else if (k == "autoStart") s.autoStart = (v == "1" || v == "true");
-        else if (k == "mute") s.mute = (v == "1" || v == "true");
+        else if (k == "autoStart") s.autoStart = ParseBoolOrDefault(v, s.autoStart);
+        else if (k == "mute") s.mute = ParseBoolOrDefault(v, s.mute);
         else if (k == "volume") s.volume = ParseIntOrDefault(v, s.volume, 0, 100);
-        else if (k == "pauseOnFullscreen") s.pauseOnFullscreen = (v == "1" || v == "true");
-        else if (k == "pauseOnMaximized") s.pauseOnMaximized = (v == "1" || v == "true");
-        else if (k == "pauseOnBattery") s.pauseOnBattery = (v == "1" || v == "true");
-        else if (k == "activeWallpaper") s.activeWallpaper = Utf8ToWide(v);
-        else if (k == "taskbarEnabled") s.taskbarEnabled = (v == "1" || v == "true");
+        else if (k == "pauseOnFullscreen") s.pauseOnFullscreen = ParseBoolOrDefault(v, s.pauseOnFullscreen);
+        else if (k == "pauseOnMaximized") s.pauseOnMaximized = ParseBoolOrDefault(v, s.pauseOnMaximized);
+        else if (k == "pauseOnBattery") s.pauseOnBattery = ParseBoolOrDefault(v, s.pauseOnBattery);
+        else if (k == "activeWallpaper") {
+            if (v.empty()) s.activeWallpaper.clear();
+            else if (auto path = Utf8ToWide(v); !path.empty() && path.find(L'\0') == std::wstring::npos) {
+                s.activeWallpaper = std::move(path);
+            }
+        }
+        else if (k == "taskbarEnabled") s.taskbarEnabled = ParseBoolOrDefault(v, s.taskbarEnabled);
         else if (k == "taskbarDesktopStyle") s.taskbarDesktopStyle = ParseIntOrDefault(v, s.taskbarDesktopStyle, 0, 3);
         else if (k == "taskbarMaximizedStyle") s.taskbarMaximizedStyle = ParseIntOrDefault(v, s.taskbarMaximizedStyle, 0, 3);
         else if (k == "taskbarStartStyle") s.taskbarStartStyle = ParseIntOrDefault(v, s.taskbarStartStyle, 0, 3);
         else if (k == "taskbarIconStyle") s.taskbarIconStyle = ParseIntOrDefault(v, s.taskbarIconStyle, 0, 2);
-        else if (k == "taskbarDynamicMaximized") s.taskbarDynamicMaximized = (v == "1" || v == "true");
-        else if (k == "taskbarDynamicStart") s.taskbarDynamicStart = (v == "1" || v == "true");
-        else if (k == "taskbarHideLine") s.taskbarHideLine = (v == "1" || v == "true");
+        else if (k == "taskbarDynamicMaximized") s.taskbarDynamicMaximized = ParseBoolOrDefault(v, s.taskbarDynamicMaximized);
+        else if (k == "taskbarDynamicStart") s.taskbarDynamicStart = ParseBoolOrDefault(v, s.taskbarDynamicStart);
+        else if (k == "taskbarHideLine") s.taskbarHideLine = ParseBoolOrDefault(v, s.taskbarHideLine);
     }
-    return s;
+    return true;
 }
 
-void SaveSettings(const AppSettings& s) {
+bool SaveSettings(const AppSettings& s) {
     std::string out;
     out.reserve(512);
     auto appendStr = [&](std::string_view k, std::string_view v) {
@@ -450,9 +441,9 @@ void SaveSettings(const AppSettings& s) {
     appendBool("taskbarDynamicStart", s.taskbarDynamicStart);
     appendBool("taskbarHideLine", s.taskbarHideLine);
 
-    if (!WriteAtomicTextFile(GetConfigFile(), out, true)) {
-        AppendLog(L"SettingsStore: failed to commit settings.ini; kept the previous file.");
-    }
+    if (WriteAtomicTextFile(GetConfigFile(), out, true)) return true;
+    AppendLog(L"SettingsStore: failed to commit settings.ini; kept the previous file.");
+    return false;
 }
 
 void CleanInterruptedImports() {
@@ -476,38 +467,35 @@ void CleanInterruptedImports() {
     }
 }
 
-void SyncAutoStartRegistry(bool enabled) {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
-        return;
-
-    DWORD curBytes = 0;
-    DWORD curType = 0;
-    bool exists = false;
-    std::wstring curVal;
-    if (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType, nullptr, &curBytes) == ERROR_SUCCESS &&
-        curType == REG_SZ && curBytes >= sizeof(wchar_t)) {
-        curVal.resize(curBytes / sizeof(wchar_t), L'\0');
-        if (RegQueryValueExW(hKey, L"Leapaper", nullptr, &curType,
-                             reinterpret_cast<LPBYTE>(curVal.data()), &curBytes) == ERROR_SUCCESS) {
-            while (!curVal.empty() && curVal.back() == L'\0') curVal.pop_back();
-            exists = true;
-        }
+bool SyncAutoStartRegistry(bool enabled) {
+    constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr wchar_t valueName[] = L"Leapaper";
+    HKEY key = nullptr;
+    if (!enabled) {
+        const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, runKey, 0, KEY_SET_VALUE, &key);
+        if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return true;
+        if (opened != ERROR_SUCCESS) return false;
+        const LSTATUS removed = RegDeleteValueW(key, valueName);
+        RegCloseKey(key);
+        return removed == ERROR_SUCCESS || removed == ERROR_FILE_NOT_FOUND;
     }
 
-    if (enabled) {
-        const std::wstring& exePath = GetCurrentExePath();
-        if (!exePath.empty()) {
-            std::wstring cmd = L"\"" + exePath + L"\"";
-            if (!exists || _wcsicmp(curVal.c_str(), cmd.c_str()) != 0) {
-                RegSetValueExW(hKey, L"Leapaper", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
-                               static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-            }
-        }
-    } else if (exists) {
-        RegDeleteValueW(hKey, L"Leapaper");
-    }
-    RegCloseKey(hKey);
+    const auto& exePath = GetCurrentExePath();
+    if (exePath.empty()) return false;
+    const std::wstring command = L"\"" + exePath + L"\"";
+    // Windows documents a 260-character maximum command line for Run/RunOnce.
+    if (command.size() > MAX_PATH) return false;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, runKey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                        nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    wchar_t current[MAX_PATH + 1]{};
+    DWORD bytes = sizeof(current);
+    const DWORD commandBytes = static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t));
+    const bool unchanged = RegGetValueW(key, nullptr, valueName, RRF_RT_REG_SZ, nullptr, current, &bytes) == ERROR_SUCCESS &&
+                           bytes == commandBytes && _wcsicmp(current, command.c_str()) == 0;
+    const bool ok = unchanged || RegSetValueExW(key, valueName, 0, REG_SZ,
+                                               reinterpret_cast<const BYTE*>(command.c_str()), commandBytes) == ERROR_SUCCESS;
+    RegCloseKey(key);
+    return ok;
 }
 
 void AppendLog(const std::wstring& msg) {

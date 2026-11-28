@@ -1,6 +1,9 @@
 name: Build & Release
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -10,57 +13,62 @@ on:
       publish_release:
         description: '构建后发布 GitHub Release'
         type: boolean
-        default: true
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: build-release-${{ github.ref }}
+  group: build-release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: 构建便携版 (${{ matrix.arch }})
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            rid: win-x64
-
+    name: 构建便携版 (x64)
+    runs-on: windows-2025
     env:
-      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_VERSION: ${{ inputs.version || '0.0.0' }}
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
+      artifact: ${{ steps.pkg.outputs.pkg_name }}
     steps:
       - name: 拉取代码
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: 配置 CMake
         shell: pwsh
         run: |
           $ver = $env:RELEASE_VERSION.TrimStart('v', 'V')
-          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw '版本号格式应为 x.y.z（如 1.0.0）' }
+          if ($ver -notmatch '\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\z' -or
+              ($ver.Split('.') | Where-Object { [int]$_ -gt 65535 })) {
+            throw '版本号须为 x.y.z，每段须在 0–65535 且不带前导零（如 1.0.0）'
+          }
           "NORMALIZED_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
-          cmake -S . -B build-${{ matrix.arch }} -A ${{ matrix.arch }} -DLEAPAPER_VERSION="$ver"
+          cmake -S . -B build-x64 -A x64 -DLEAPAPER_VERSION="$ver"
 
       - name: 编译 Release
         shell: pwsh
-        run: |
-          cmake --build build-${{ matrix.arch }} --config Release --parallel
+        run: cmake --build build-x64 --config Release --parallel
+
+      - name: 运行回归检查
+        shell: pwsh
+        run: ctest --test-dir build-x64 -C Release --output-on-failure --no-tests=error
 
       - name: 打包便携 ZIP 与校验值
         id: pkg
         shell: pwsh
         run: |
           $ver = $env:NORMALIZED_VERSION
-          $pkgName = "Leapaper-$ver-${{ matrix.rid }}-portable"
+          $pkgName = "Leapaper-$ver-win-x64-portable"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
           "pkg_name=$pkgName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
 
           $stage = "artifacts/stage/Leapaper"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "build-${{ matrix.arch }}/Release/Leapaper.exe" "$stage/Leapaper.exe" -Force
-          Copy-Item "build-${{ matrix.arch }}/Release/LeapaperTaskbarTAP.dll" "$stage/LeapaperTaskbarTAP.dll" -Force
+          Copy-Item "build-x64/Release/Leapaper.exe" "$stage/Leapaper.exe" -Force
+          Copy-Item "build-x64/Release/LeapaperTaskbarTAP.dll" "$stage/LeapaperTaskbarTAP.dll" -Force
 
           $exeKb = [Math]::Round((Get-Item "$stage/Leapaper.exe").Length / 1KB, 1)
           $dllKb = [Math]::Round((Get-Item "$stage/LeapaperTaskbarTAP.dll").Length / 1KB, 1)
@@ -105,20 +113,39 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pkg.outputs.pkg_name }}
-          path: artifacts/stage
-          compression-level: 9
+          path: release-assets
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14
 
+  release:
+    name: 发布便携版
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载已校验的发布文件
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-assets
+
+      - name: 复核发布文件校验值
+        working-directory: release-assets
+        run: sha256sum --check SHA256SUMS.txt
+
       - name: 发布 GitHub Release
-        if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v${{ env.NORMALIZED_VERSION }}
-          name: 跃然壁纸 (Leapaper) v${{ env.NORMALIZED_VERSION }}
+          tag_name: v${{ needs.build.outputs.version }}
+          name: 跃然壁纸 (Leapaper) v${{ needs.build.outputs.version }}
           draft: false
           prerelease: false
           make_latest: true
           generate_release_notes: false
+          fail_on_unmatched_files: true
           body: |
             **跃然壁纸（Leapaper）**是一款面向 Windows 11 x64 的轻量级本地动态壁纸与任务栏美化便携软件，基于原生 C++20、Win32、Media Foundation 与 DirectComposition 构建，零第三方运行库依赖，解压即用。
 
