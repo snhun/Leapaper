@@ -36,7 +36,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-推送到 `main` 或提交 PR 会自动构建 x64 Release、运行无界面回归检查，并上传包含便携 ZIP 和 `SHA256SUMS.txt` 的构建产物。也可手动触发 **Build & Release**；仅显式勾选发布选项才会创建 GitHub Release。
+构建与发布工作流 **Build & Release** 只能手动触发：在 Actions 页面选择该工作流并填写版本号，即可构建 x64 Release、运行无界面回归检查，并上传包含便携 ZIP 和 `SHA256SUMS.txt` 的构建产物；只有勾选发布选项时才会创建 GitHub Release。推送代码或提交 PR 都不会触发任何工作流。
 
 请以普通用户身份运行（不要以管理员身份启动），以便与 Explorer 保持同一完整性级别。CI 不修改桌面或任务栏；播放、显示器变化和 Explorer 恢复仍需在交互式 Windows 桌面验证。
 

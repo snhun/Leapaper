@@ -1,9 +1,7 @@
 name: Build & Release
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  # Manual only: no push/PR triggers, so nothing builds or publishes unless started by hand.
   workflow_dispatch:
     inputs:
       version:
@@ -19,8 +17,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-release-${{ github.ref }}
+  # Manual runs are deliberate; queue a second one instead of killing a Release upload midway.
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -120,7 +119,7 @@ jobs:
 
   release:
     name: 发布便携版
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+    if: ${{ inputs.publish_release }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
