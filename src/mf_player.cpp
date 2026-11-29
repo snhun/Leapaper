@@ -1438,9 +1438,12 @@ void MediaFoundationPlayer::TearDown() {
     }
     if (!_cropProbeThreads.empty()) {
         const DWORD count = static_cast<DWORD>(std::min<size_t>(_cropProbeThreads.size(), MAXIMUM_WAIT_OBJECTS));
-        if (WaitForMultipleObjects(count, _cropProbeThreads.data(), TRUE, 1500) == WAIT_TIMEOUT) {
-            // Probe threads only touch shared_ptr state and post through IsWindow(), so a straggler
-            // stays safe; just make the stall diagnosable.
+        // TearDown() runs on the UI thread (app exit, host swap, device-lost rebuild), so the join is
+        // capped at the same 500 ms the import worker gets. Bumping the generation above already makes
+        // a running probe abandon its helper child within one 50 ms slice, so this only covers the
+        // handle bookkeeping; a straggler stays safe because probe threads touch nothing but shared_ptr
+        // state and post through IsWindow().
+        if (WaitForMultipleObjects(count, _cropProbeThreads.data(), TRUE, 500) == WAIT_TIMEOUT) {
             AppendLog(L"Border crop probe thread still running at teardown; continuing.");
         }
         for (HANDLE h : _cropProbeThreads) {

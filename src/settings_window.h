@@ -53,6 +53,7 @@ private:
     COLORREF AccentColor() const;
     COLORREF BorderColor() const;
     COLORREF FieldBorderColor() const;   // outline of a drop-down field; darker than a card edge
+    COLORREF ListBgColor() const;        // library list surface (brush and SetBkColor must agree)
     // Surface behind a drop-down field: the status strip sits on the page, everything else on a card.
     // The field itself is always card-coloured, so its rounded corners fall on the right surface.
     COLORREF ComboSurfaceColor(HWND combo) const;
@@ -106,6 +107,7 @@ private:
     bool _isDark = false;
     bool _syncing = false;
     bool _inModalDialog = false;
+    bool _closeAfterModal = false;  // WM_CLOSE arrived while the picker was modal: close once it returns
     HANDLE _pickerProcess = nullptr;
     bool _layingOut = false;
     bool _sessionEnding = false;

@@ -242,6 +242,12 @@ COLORREF SettingsWindow::FieldBorderColor() const {
     return _isDark ? RGB(74, 84, 100) : RGB(198, 205, 216);
 }
 
+COLORREF SettingsWindow::ListBgColor() const {
+    // Slightly recessed against the card so the library box reads as an input field. The brush and
+    // the WM_CTLCOLORLISTBOX background both come from here, so they can never drift apart.
+    return _isDark ? RGB(26, 30, 38) : RGB(250, 251, 253);
+}
+
 COLORREF SettingsWindow::ComboSurfaceColor(HWND combo) const {
     // Only the language picker lives on the window background (the status strip); every other field
     // sits on a card. The fill behind its rounded corners has to match, or they show as square.
@@ -260,7 +266,7 @@ void SettingsWindow::RebuildThemeBrushes() {
     if (_disabledGlyphPen) { DeleteObject(_disabledGlyphPen); _disabledGlyphPen = nullptr; }
     _bgBrush          = CreateSolidBrush(BgColor());
     _cardBgBrush      = CreateSolidBrush(CardBgColor());
-    _listBgBrush      = CreateSolidBrush(_isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
+    _listBgBrush      = CreateSolidBrush(ListBgColor());
     _cardBorderPen    = CreatePen(PS_SOLID, 1, BorderColor());
     // Accent is reserved for real state: keyboard focus rings and checked boxes. Nothing in the
     // static layout is framed with it, so the cue never fades into the decoration.
@@ -982,7 +988,9 @@ void SettingsWindow::PrepareForAppExit() {
 }
 
 void SettingsWindow::ShowOrActivate() {
-    if (!_app || _sessionEnding) return;
+    // While the file picker is modal, this window is disabled and the picker owns the interaction:
+    // re-showing or foregrounding it would steal activation from the open dialog.
+    if (!_app || _sessionEnding || _inModalDialog) return;
 
     static bool s_iccInitialized = false;
     if (!s_iccInitialized) {
@@ -1624,12 +1632,18 @@ void SettingsWindow::OnChooseVideo() {
         _inModalDialog = false;
     }
 
+    // A close request that arrived while the picker was modal was deferred, not dropped: honour it
+    // now that nothing owns the interaction any more.
+    const bool closeWhenDone = std::exchange(_closeAfterModal, false);
+
     // Session end / window teardown can happen while the dialog's modal loop is running: in that case
     // _app and the controls may already be going away, so do not touch anything else.
-    if (_sessionEnding || chosenPath.empty() || chosenPath.find(L'\0') != std::wstring::npos ||
-        !_hwnd || !IsWindow(_hwnd) || !_app) return;
+    if (_sessionEnding || !_hwnd || !IsWindow(_hwnd)) return;
 
-    _app->ImportWallpaper(fs::path(chosenPath));
+    if (!chosenPath.empty() && chosenPath.find(L'\0') == std::wstring::npos && _app) {
+        _app->ImportWallpaper(fs::path(chosenPath));
+    }
+    if (closeWhenDone && _hwnd && IsWindow(_hwnd)) DestroyWindow(_hwnd);
 }
 
 void SettingsWindow::OnCheckCodecs() {
@@ -1663,6 +1677,7 @@ void SettingsWindow::ResetChildHandles() {
     // The helper process (if any) is terminated by PrepareForAppExit(); the handle itself is owned
     // and closed by OnChooseVideo's wait loop, so only the tracking pointer is dropped here.
     _pickerProcess = nullptr;
+    _closeAfterModal = false;
     _fontIsZh = false;
     _listItemH = 0;
     _plan = LayoutPlan{};
@@ -2057,7 +2072,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_CTLCOLORLISTBOX: {
         HDC hdc = (HDC)wParam;
         SetTextColor(hdc, TextColor());
-        SetBkColor(hdc, _isDark ? RGB(26, 30, 38) : RGB(250, 251, 253));
+        SetBkColor(hdc, ListBgColor());
         return (LRESULT)_listBgBrush;
     }
 
@@ -2129,7 +2144,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         if (lines == 0) return 0;
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        const int step = S(30) * static_cast<int>(std::min<UINT>(lines, 20));
+        // "One screen at a time" reports WHEEL_PAGESCROLL instead of a line count; any other value is
+        // the user's lines-per-notch setting (up to 100), which must not be silently clamped.
+        const int step = (lines == WHEEL_PAGESCROLL)
+            ? std::max<int>(S(64), _viewH - S(40))
+            : S(30) * static_cast<int>(std::min<UINT>(lines, 100));
         const int amount = (delta * step) / WHEEL_DELTA;
         const bool shift = (LOWORD(wParam) & MK_SHIFT) != 0;
         // Shift+wheel pans sideways where there is a horizontal scrollbar; on a screen that only
@@ -2277,7 +2296,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 
     case WM_CLOSE:
-        if (_inModalDialog) return 0;  // let the modal call stack finish first
+        if (_inModalDialog) {
+            // The picker owns a modal loop on this thread, so the window cannot go away yet; remember
+            // the request and close as soon as the dialog returns (see OnChooseVideo).
+            _closeAfterModal = true;
+            return 0;
+        }
         DestroyWindow(hwnd);
         return 0;
 
@@ -2285,8 +2309,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         _libraryFiles.clear();
         _libraryFiles.shrink_to_fit();
         _libraryActiveIdx = -1;
-        _lastCodecResult.codecs.clear();
-        _lastCodecResult.codecs.shrink_to_fit();
+        // Reset the whole result: a stale "media services unavailable" verdict must not survive into
+        // the next time this window is created from the tray.
+        _lastCodecResult = CodecCheckResult{};
         _appliedLang.clear();
         _plan = LayoutPlan{};
         _layoutValid = false;

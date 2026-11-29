@@ -709,6 +709,10 @@ public:
             _xamlDiag.Reset();
             _site.Reset();
             ReleaseSiteClaim();
+            // Every other abort path clears this latch; without it StartTapInitOnce() would refuse
+            // to start another coordinator and the TAP could never attach again in this Explorer
+            // session (the host keeps retrying the ready event forever).
+            g_initStarted.store(false, std::memory_order_release);
             return E_FAIL;
         }
         g_siteReady.store(true, std::memory_order_release);
@@ -876,7 +880,9 @@ public:
         const auto state = mode == kApplyNormal ? ReadSharedStateEx(st) : ReadResult::Unavailable;
         // A writer still publishing a new configuration is not a restore request.
         if (state == ReadResult::Busy) return;
-        if (state == ReadResult::Ok && st.expectedTapHash != GetSelfTapHash()) return;
+        // 0 means "unknown build" in the shared header (see the watcher's identical guard below);
+        // treating it as a mismatch here would silently ignore every update from such a host.
+        if (state == ReadResult::Ok && st.expectedTapHash != 0 && st.expectedTapHash != GetSelfTapHash()) return;
         const bool isRestore = (state != ReadResult::Ok || st.restoreAll || st.hostExiting || !st.enabled);
         if (isRestore) {
             st.enabled = 0;
@@ -1298,6 +1304,11 @@ private:
                         site->_uiWindows.erase(it);
                     }
                 }
+                // The owner thread is tearing its window down (thread exit, taskbar re-host): release
+                // its XAML entries and queued drops here, on that thread, like the posted kMsgDestroyDispatch
+                // path does. Otherwise those apartment-affine objects stay pinned in this DLL and are
+                // eventually released from whichever thread drops the last site reference.
+                site->CleanupThreadEntriesOnUiThread(tid);
                 site->Release();
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
