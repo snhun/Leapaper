@@ -36,6 +36,9 @@ static constexpr UINT_PTR TIMER_REATTACH_RETRY = 6;
 static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 7;
 static constexpr UINT_PTR TIMER_IMPORT_COMPLETION = 8;
 
+// A copy that has not moved a byte for this long is treated as stuck (dead share, offline drive).
+static constexpr ULONGLONG kImportStallTimeoutMs = 120000ull;
+
 // Shell "peek" (Aero Peek start/end) event range, shared by the hook registration and the router.
 static constexpr DWORD kEventSystemPeekStart = 0x0021;
 static constexpr DWORD kEventSystemPeekEnd   = 0x0022;
@@ -74,12 +77,17 @@ struct ImportJob {
     HWND notify = nullptr;
     std::atomic<bool> cancelled{false};
     std::atomic<bool> finished{false};
+    // CopyFileExW only reports progress while data actually moves, so a dead share can block it for
+    // ever without a single callback. This stamp is what lets the 1 Hz fallback notice a stuck job.
+    std::atomic<ULONGLONG> lastProgressTick{GetTickCount64()};
     bool succeeded = false; // Published by finished (release/acquire).
 };
 
 DWORD CALLBACK CheckImportCancellation(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
                                         DWORD, DWORD, HANDLE, HANDLE, LPVOID context) {
-    return static_cast<ImportJob*>(context)->cancelled.load() ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+    auto* job = static_cast<ImportJob*>(context);
+    job->lastProgressTick.store(GetTickCount64(), std::memory_order_relaxed);
+    return job->cancelled.load() ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
 }
 
 unsigned __stdcall CopyWallpaper(void* param) {
@@ -104,7 +112,10 @@ unsigned __stdcall CopyWallpaper(void* param) {
         // No exception may unwind across the CRT thread entry point.
     }
     job.finished.store(true, std::memory_order_release);
-    PostMessageW(job.notify, WM_IMPORT_COPY_DONE, 0, 0);
+    // The window can already be gone when a slow copy outlives Shutdown(); posting by HWND value
+    // would then land on whatever window reused the handle.
+    const HWND notify = job.notify;
+    if (notify && IsWindow(notify)) PostMessageW(notify, WM_IMPORT_COPY_DONE, 0, 0);
     return 0;
 }
 
@@ -373,7 +384,22 @@ private:
     }
 
     void FinishImportIfReady() {
-        if (!_importJob || !_importJob->finished.load(std::memory_order_acquire)) return;
+        if (!_importJob) return;
+        if (!_importJob->finished.load(std::memory_order_acquire)) {
+            // A copy that stops making progress can never be cancelled (the progress callback is not
+            // called while it is blocked), and while the job stays current every later import
+            // request is dropped. Abandon it after two quiet minutes and keep the feature usable;
+            // the orphaned worker keeps its own reference, so it cannot touch a freed job.
+            const ULONGLONG lastProgress = _importJob->lastProgressTick.load(std::memory_order_relaxed);
+            if (GetTickCount64() - lastProgress < kImportStallTimeoutMs) return;
+            _importJob->cancelled.store(true);
+            AppendLog(L"Wallpaper import: copy made no progress for 2 minutes; abandoning the job.");
+            if (_importThread) CloseHandle(std::exchange(_importThread, nullptr));
+            _importJob.reset();
+            if (_trayHwnd) KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
+            StartQueuedImport();
+            return;
+        }
         const auto job = std::move(_importJob);
         CloseHandle(std::exchange(_importThread, nullptr));
         KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
