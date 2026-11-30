@@ -8,6 +8,7 @@ bool IsWallpaperProperlyAttached(HWND wallpaperHwnd);
 bool EnsureDesktopZOrder(HWND wallpaperHwnd);
 HWND GetCachedProgman();
 void SuspendSystemSlideshowIfActive();
+void RecheckSystemSlideshow();
 void RestoreSystemSlideshow();
 void RefreshDesktopAfterDetach();
 void ResetDesktopHostCache();
