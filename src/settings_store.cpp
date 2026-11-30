@@ -16,6 +16,13 @@ namespace leapaper {
 
 static SrwLock g_logMtx;
 
+// Filled by GetDataRoot() when one of the data directories cannot be created. The report has to
+// be deferred: the log directory is one of the directories created there, so it can only be told
+// once initialization has finished (see ReportDataRootProblemOnce).
+static std::error_code g_dataRootError;
+static std::wstring g_dataRootErrorPath;
+static bool g_dataRootErrorReported = false;
+
 static std::string_view TrimAsciiWhitespace(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
         s.remove_prefix(1);
@@ -219,7 +226,14 @@ bool ReadSmallTextFile(const fs::path& path, std::string& out, int retries, bool
 }
 
 bool WriteAtomicTextFile(const fs::path& dst, std::string_view bytes, bool flushToDisk) {
+    // The temporary carries the process and thread id: a file left behind by a crashed run is
+    // unique to that run, so a later write never resumes another writer's partial file and the
+    // startup sweep can recognise the name (`<name>.<pid>.<tid>.tmp`) without guessing.
     fs::path tmp = dst;
+    tmp += L".";
+    tmp += std::to_wstring(GetCurrentProcessId());
+    tmp += L'.';
+    tmp += std::to_wstring(GetCurrentThreadId());
     tmp += L".tmp";
     HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
@@ -266,10 +280,18 @@ const fs::path& GetAppRoot() {
 const fs::path& GetDataRoot() {
     static const fs::path kData = []() {
         auto dataDir = GetAppRoot() / L"data";
-        std::error_code ec;
-        fs::create_directories(dataDir / L"config", ec);
-        fs::create_directories(dataDir / L"wallpapers", ec);
-        fs::create_directories(dataDir / L"logs", ec);
+        // A read-only or virtualized install directory makes every later write fail; keep the first
+        // failure instead of discarding it, so the cause can be reported once instead of silently
+        // degrading to "settings are not saved".
+        const fs::path dirs[] = { dataDir / L"config", dataDir / L"wallpapers", dataDir / L"logs" };
+        for (const auto& dir : dirs) {
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            if (ec && !g_dataRootError) {
+                g_dataRootError = ec;
+                g_dataRootErrorPath = dir.wstring();
+            }
+        }
         return dataDir;
     }();
     return kData;
@@ -278,6 +300,15 @@ const fs::path& GetDataRoot() {
 fs::path GetConfigFile() { return GetDataRoot() / L"config" / L"settings.ini"; }
 fs::path GetWallpapersDir() { return GetDataRoot() / L"wallpapers"; }
 fs::path GetLogsDir() { return GetDataRoot() / L"logs"; }
+
+// Logs the deferred data-directory failure exactly once. Must not be called while GetDataRoot() is
+// still initializing: AppendLog() resolves GetLogsDir() itself.
+static void ReportDataRootProblemOnce() {
+    if (!g_dataRootError || g_dataRootErrorReported) return;
+    g_dataRootErrorReported = true;
+    AppendLog(L"SettingsStore: cannot create data directory " + g_dataRootErrorPath + L" (error " +
+              std::to_wstring(g_dataRootError.value()) + L"); settings and logs cannot be saved.");
+}
 
 static bool IsRelativeInsideRoot(const fs::path& rel) {
     if (rel.empty() || rel == L".") return false;
@@ -342,9 +373,72 @@ std::vector<fs::path> ListLocalWallpapers() {
     return out;
 }
 
+// A settings.ini written by PowerShell's ">" redirection or by Notepad's "Unicode" save option is
+// UTF-16. Parsing those bytes as they are matches no key at all while still looking like a
+// successful load, and the next save would then overwrite the user's file with defaults.
+enum class IniEncoding { Utf8, Utf16Le, Utf16Be };
+
+static IniEncoding DetectIniEncoding(std::string_view bytes) {
+    const auto byteAt = [&](size_t i) { return static_cast<unsigned char>(bytes[i]); };
+    if (bytes.size() >= 2) {
+        if (byteAt(0) == 0xFF && byteAt(1) == 0xFE) return IniEncoding::Utf16Le;
+        if (byteAt(0) == 0xFE && byteAt(1) == 0xFF) return IniEncoding::Utf16Be;
+    }
+    // Without a byte-order mark: an ASCII/UTF-8 INI holds no NUL byte at all, while a UTF-16LE one
+    // puts one on every second byte, so a high NUL ratio in the head of the file identifies it.
+    // Sampling the head keeps a large file cheap.
+    const size_t sample = std::min<size_t>(bytes.size(), 512);
+    if (sample >= 4) {
+        size_t zeros = 0;
+        for (size_t i = 0; i < sample; ++i) {
+            if (byteAt(i) == 0x00) ++zeros;
+        }
+        if (zeros * 4 >= sample) return IniEncoding::Utf16Le;
+    }
+    return IniEncoding::Utf8;
+}
+
+// Decodes UTF-16 code units with a source encoding this file can name, without relying on the
+// host's endianness. Returns false when the text cannot be converted to valid UTF-8.
+static bool DecodeUtf16Ini(std::string_view bytes, bool bigEndian, std::string& outUtf8) {
+    std::wstring wide(bytes.size() / 2, L'\0');
+    for (size_t i = 0; i < wide.size(); ++i) {
+        const unsigned char first = static_cast<unsigned char>(bytes[2 * i]);
+        const unsigned char second = static_cast<unsigned char>(bytes[2 * i + 1]);
+        const unsigned lo = bigEndian ? second : first;
+        const unsigned hi = bigEndian ? first : second;
+        wide[i] = static_cast<wchar_t>(lo | (hi << 8));
+    }
+    if (wide.empty()) {  // a file that holds nothing but a byte-order mark
+        outUtf8.clear();
+        return true;
+    }
+    outUtf8 = WideToUtf8(wide);
+    return !outUtf8.empty();
+}
+
+// Keeps a settings.ini this build could not trust: the next save must not erase the only copy, so
+// the file is left untouched and a `.bad` copy is kept next to it for inspection.
+static void PreserveUntrustedConfig(const fs::path& cfgPath, const wchar_t* reason) {
+    fs::path badPath = cfgPath;
+    badPath += L".bad";
+    std::error_code copyEc;
+    fs::copy_file(cfgPath, badPath, fs::copy_options::overwrite_existing, copyEc);
+    std::wstring line = L"SettingsStore: ";
+    line += reason;
+    if (copyEc) {
+        line += L" The file was left untouched (copying it to settings.ini.bad failed).";
+    } else {
+        line += L" The file was left untouched and copied to settings.ini.bad.";
+    }
+    AppendLog(line);
+}
+
 bool LoadSettings(AppSettings& s) {
     s = AppSettings{};
     const fs::path cfgPath = GetConfigFile();
+    ReportDataRootProblemOnce();
+
     std::string content;
     bool missing = false;
     if (!ReadSmallTextFile(cfgPath, content, 3, &missing)) {
@@ -355,6 +449,20 @@ bool LoadSettings(AppSettings& s) {
     }
 
     std::string_view rest(content);
+    std::string decodedUtf8;  // keeps the decoded text of a UTF-16 file alive for `rest`
+    const IniEncoding encoding = DetectIniEncoding(rest);
+    if (encoding != IniEncoding::Utf8) {
+        // A byte-order mark describes the encoding, it is not part of the text.
+        const bool hasBom = rest.size() >= 2 &&
+            ((static_cast<unsigned char>(rest[0]) == 0xFF && static_cast<unsigned char>(rest[1]) == 0xFE) ||
+             (static_cast<unsigned char>(rest[0]) == 0xFE && static_cast<unsigned char>(rest[1]) == 0xFF));
+        if (hasBom) rest.remove_prefix(2);
+        if (!DecodeUtf16Ini(rest, encoding == IniEncoding::Utf16Be, decodedUtf8)) {
+            PreserveUntrustedConfig(cfgPath, L"settings.ini is UTF-16 encoded but could not be decoded.");
+            return false;
+        }
+        rest = decodedUtf8;
+    }
     if (rest.size() >= 3 &&
         static_cast<unsigned char>(rest[0]) == 0xEF &&
         static_cast<unsigned char>(rest[1]) == 0xBB &&
@@ -362,6 +470,8 @@ bool LoadSettings(AppSettings& s) {
         rest.remove_prefix(3);
     }
 
+    const bool hasPayload = rest.find_first_not_of(" \t\r\n") != std::string_view::npos;
+    size_t recognized = 0;
     while (!rest.empty()) {
         const size_t nl = rest.find('\n');
         std::string_view line = (nl == std::string_view::npos) ? rest : rest.substr(0, nl);
@@ -375,6 +485,7 @@ bool LoadSettings(AppSettings& s) {
         const std::string_view v = TrimAsciiWhitespace(line.substr(eq + 1));
         if (k.empty()) continue;
 
+        bool known = true;
         if (k == "language") {
             if (v == "zh-CN") s.language = L"zh-CN";
             else if (v == "en-US") s.language = L"en-US";
@@ -400,8 +511,37 @@ bool LoadSettings(AppSettings& s) {
         else if (k == "taskbarDynamicMaximized") s.taskbarDynamicMaximized = ParseBoolOrDefault(v, s.taskbarDynamicMaximized);
         else if (k == "taskbarDynamicStart") s.taskbarDynamicStart = ParseBoolOrDefault(v, s.taskbarDynamicStart);
         else if (k == "taskbarHideLine") s.taskbarHideLine = ParseBoolOrDefault(v, s.taskbarHideLine);
+        else known = false;
+        if (known) ++recognized;
+    }
+    // Not a single known key: the file is truncated, in an encoding this build does not understand
+    // or was written by a different version. Reporting success would let the caller overwrite it
+    // with defaults, so treat it like an unreadable file and keep the bytes for inspection.
+    if (recognized == 0 && hasPayload) {
+        PreserveUntrustedConfig(cfgPath, L"settings.ini has no key this build recognises.");
+        return false;
+    }
+    if (encoding != IniEncoding::Utf8) {
+        AppendLog(L"SettingsStore: settings.ini was UTF-16 encoded; it was decoded and will be saved as UTF-8.");
     }
     return true;
+}
+
+// Copies the on-disk settings.ini once per process, right before the first overwrite: a ruined
+// write can then be rolled back by one version. At most one flag test is added to later saves.
+static void BackupConfigBeforeFirstSave(const fs::path& cfgPath) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    std::error_code existsEc;
+    if (!fs::exists(cfgPath, existsEc) || existsEc) return;  // first run: nothing to keep yet
+    fs::path bakPath = cfgPath;
+    bakPath += L".bak";
+    std::error_code copyEc;
+    fs::copy_file(cfgPath, bakPath, fs::copy_options::overwrite_existing, copyEc);
+    if (copyEc) {
+        AppendLog(L"SettingsStore: could not back up settings.ini before saving it (settings.ini.bak).");
+    }
 }
 
 bool SaveSettings(const AppSettings& s) {
@@ -441,8 +581,15 @@ bool SaveSettings(const AppSettings& s) {
     appendBool("taskbarDynamicStart", s.taskbarDynamicStart);
     appendBool("taskbarHideLine", s.taskbarHideLine);
 
-    if (WriteAtomicTextFile(GetConfigFile(), out, true)) return true;
-    AppendLog(L"SettingsStore: failed to commit settings.ini; kept the previous file.");
+    const fs::path cfgPath = GetConfigFile();
+    BackupConfigBeforeFirstSave(cfgPath);
+    if (WriteAtomicTextFile(cfgPath, out, true)) return true;
+    if (g_dataRootError) {
+        AppendLog(L"SettingsStore: data directory " + g_dataRootErrorPath + L" is unavailable (error " +
+                  std::to_wstring(g_dataRootError.value()) + L"); settings.ini was not written.");
+    } else {
+        AppendLog(L"SettingsStore: failed to commit settings.ini; kept the previous file.");
+    }
     return false;
 }
 
@@ -460,6 +607,30 @@ void CleanInterruptedImports() {
         const auto ids = std::wstring_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
         const auto split = ids.find(L'-');
         if (split == std::wstring_view::npos || !isNumber(ids.substr(0, split)) || !isNumber(ids.substr(split + 1))) continue;
+        const auto attr = GetFileAttributesW(it->path().c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            DeleteFileW(it->path().c_str());
+        }
+    }
+
+    // WriteAtomicTextFile() names its temporary `<file>.<pid>.<tid>.tmp`; a crash leaves that file
+    // behind and nothing else removes it. Only names of that exact shape (plus the two fixed names
+    // older builds used) are deleted, so a *.tmp file a user put there is never touched.
+    const auto isAtomicTempName = [&](std::wstring_view name) {
+        if (name == L"settings.ini.tmp" || name == L"crop_cache.ini.tmp") return true;
+        if (!name.ends_with(suffix)) return false;
+        const auto stem = name.substr(0, name.size() - suffix.size());
+        const auto tidDot = stem.rfind(L'.');
+        if (tidDot == std::wstring_view::npos || tidDot == 0 || tidDot + 1 >= stem.size()) return false;
+        const auto pidPart = stem.substr(0, tidDot);
+        const auto pidDot = pidPart.rfind(L'.');
+        if (pidDot == std::wstring_view::npos || pidDot == 0 || pidDot + 1 >= pidPart.size()) return false;
+        return isNumber(pidPart.substr(pidDot + 1)) && isNumber(stem.substr(tidDot + 1));
+    };
+    std::error_code cfgEc;
+    for (fs::directory_iterator it(GetConfigFile().parent_path(), cfgEc), end; !cfgEc && it != end; it.increment(cfgEc)) {
+        const auto name = it->path().filename().wstring();
+        if (!isAtomicTempName(name)) continue;
         const auto attr = GetFileAttributesW(it->path().c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
             DeleteFileW(it->path().c_str());
@@ -498,25 +669,63 @@ bool SyncAutoStartRegistry(bool enabled) {
     return ok;
 }
 
+// Rotate at 256 KiB. The check compares the cached byte count, so the real file size is queried at
+// most once per 256 KiB written instead of once per line.
+static constexpr std::uintmax_t kLogRotateBytes = 262144;
+
+// AppendLog() state, guarded by g_logMtx: how many bytes this process has written (so a stat per
+// line is unnecessary) and the one-shot rotation warning.
+struct LogFileState {
+    std::uintmax_t bytes = 0;
+    bool bytesKnown = false;
+    bool rotateFailureReported = false;
+};
+static LogFileState g_logState;
+
 void AppendLog(const std::wstring& msg) {
     SrwLockGuard lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
-    std::error_code ecSize;
-    const auto logSize = fs::file_size(logPath, ecSize);
-    if (!ecSize && logSize > 262144) {
-        auto oldLog = GetLogsDir() / L"leapaper.log.old";
-        MoveFileExW(logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING);
+    // The real size is read once at startup and again only when the cached count passes the limit.
+    if (!g_logState.bytesKnown) {
+        std::error_code ecSize;
+        const auto logSize = fs::file_size(logPath, ecSize);
+        g_logState.bytes = ecSize ? 0 : logSize;
+        g_logState.bytesKnown = true;
+    }
+    DWORD rotateError = 0;  // non-zero: rotation failed (reported once, see below)
+    if (g_logState.bytes > kLogRotateBytes) {
+        std::error_code ecSize;
+        const auto logSize = fs::file_size(logPath, ecSize);
+        if (ecSize) {
+            g_logState.bytes = 0;  // rotated or removed elsewhere; start counting from scratch
+        } else {
+            g_logState.bytes = logSize;
+            if (g_logState.bytes > kLogRotateBytes) {
+                auto oldLog = GetLogsDir() / L"leapaper.log.old";
+                if (!MoveFileExW(logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING) &&
+                    !g_logState.rotateFailureReported) {
+                    // Reported once only: calling AppendLog() here would recurse into this same
+                    // lock and file, so the diagnostic is appended to the line being written.
+                    g_logState.rotateFailureReported = true;
+                    rotateError = GetLastError();
+                }
+                // Count from zero again either way: after a failure the counter restart backs the
+                // attempt off by another 256 KiB, so a log held open elsewhere (a rename that keeps
+                // failing) cannot turn into one failed rename - and one stat - per line.
+                g_logState.bytes = 0;
+            }
+        }
     }
     HANDLE file = CreateFileW(
         logPath.c_str(), FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
         std::error_code dirEc;
         fs::create_directories(logPath.parent_path(), dirEc);
         file = CreateFileW(
             logPath.c_str(), FILE_APPEND_DATA,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     if (file == INVALID_HANDLE_VALUE) return;
@@ -532,8 +741,19 @@ void AppendLog(const std::wstring& msg) {
     if (tsLen > 0) line.append(ts, static_cast<size_t>(tsLen));
     line.append(body);
     line.push_back('\n');
+    if (rotateError != 0) {
+        if (tsLen > 0) line.append(ts, static_cast<size_t>(tsLen));
+        line.append("AppendLog: log rotation failed (error ");
+        line.append(std::to_string(rotateError));
+        line.append("); the log file keeps growing.\n");
+    }
     DWORD written = 0;
-    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    if (!WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) ||
+        written != static_cast<DWORD>(line.size())) {
+        g_logState.bytesKnown = false;  // partial/failed write: re-read the real size next line
+    } else {
+        g_logState.bytes += written;
+    }
     CloseHandle(file);
 }
 
