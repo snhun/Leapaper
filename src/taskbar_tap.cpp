@@ -68,6 +68,17 @@ constexpr UINT kMsgApplyTapState   = WM_APP + 0x21;
 constexpr UINT kMsgDestroyDispatch = WM_APP + 0x22;
 constexpr UINT kMsgDrainDrops      = WM_APP + 0x23;
 
+// Bounded self-retry for an apply that collided with a writer publishing a new configuration
+// (shared state "busy"). The timer id encodes the retry index, so no per-thread state is needed,
+// at most one timer is armed per window, and the whole range is killed with the window.
+constexpr UINT_PTR kApplyRetryTimerFirst = 0x7A70;
+constexpr UINT_PTR kApplyRetryTimerLast  = 0x7A73; // exclusive: at most 3 retries
+constexpr UINT kApplyRetryDelayMs = 20u;
+
+// Entries whose apply path has been short-circuited are probed for liveness at most once per
+// interval per UI thread (see ProbeStaleEntries).
+constexpr uint64_t kEntryLivenessSweepMs = 30000ull;
+
 std::atomic<int> g_inFlightDiagAttempts{ 0 };
 
 constexpr WPARAM kApplyNormal            = 0;
@@ -112,22 +123,13 @@ class SmallMap {
 public:
     using Storage = std::vector<std::pair<K, V>>;
     using iterator = typename Storage::iterator;
-    using const_iterator = typename Storage::const_iterator;
 
     iterator begin() { return _items.begin(); }
     iterator end() { return _items.end(); }
-    const_iterator begin() const { return _items.begin(); }
-    const_iterator end() const { return _items.end(); }
     size_t size() const { return _items.size(); }
     void clear() { _items.clear(); }
 
     iterator find(const K& key) {
-        for (auto it = _items.begin(); it != _items.end(); ++it) {
-            if (it->first == key) return it;
-        }
-        return _items.end();
-    }
-    const_iterator find(const K& key) const {
         for (auto it = _items.begin(); it != _items.end(); ++it) {
             if (it->first == key) return it;
         }
@@ -737,8 +739,16 @@ public:
         if (mutationType == Remove) {
             const DWORD curTid = GetCurrentThreadId();
             std::vector<HWND> notifyDropHwnds;
+            // Entries owned by this thread that has no dispatch window would be queued in
+            // _pendingDrops with nothing able to post the drain message, and would stay pinned for
+            // the rest of the session. Restore those in place, after _mtx is released.
+            PendingDrops localDrops{};
             {
                 leapaper::SrwLockGuard lock(_mtx);
+                auto hasDrainTarget = [&](DWORD ownerTid) {
+                    auto uit = _uiWindows.find(ownerTid);
+                    return uit != _uiWindows.end() && uit->second && IsWindow(uit->second);
+                };
                 auto queueNotify = [&](DWORD ownerTid) {
                     auto uit = _uiWindows.find(ownerTid);
                     if (uit != _uiWindows.end() && uit->second && IsWindow(uit->second) &&
@@ -749,13 +759,31 @@ public:
                 auto dropFillEntry = [&](std::shared_ptr<FillEntry>&& entry) {
                     if (!entry) return;
                     const DWORD ownerTid = entry->uiThreadId ? entry->uiThreadId : curTid;
+                    if (ownerTid == curTid && !hasDrainTarget(ownerTid)) {
+                        localDrops.fills.push_back(std::move(entry));
+                        return;
+                    }
                     _pendingDrops[ownerTid].fills.push_back(std::move(entry));
                     queueNotify(ownerTid);
                 };
                 auto dropStrokeEntry = [&](std::shared_ptr<StrokeEntry>&& entry) {
                     if (!entry) return;
                     const DWORD ownerTid = entry->uiThreadId ? entry->uiThreadId : curTid;
+                    if (ownerTid == curTid && !hasDrainTarget(ownerTid)) {
+                        localDrops.strokes.push_back(std::move(entry));
+                        return;
+                    }
                     _pendingDrops[ownerTid].strokes.push_back(std::move(entry));
+                    queueNotify(ownerTid);
+                };
+                auto dropRootEntry = [&](std::shared_ptr<ThemeRootEntry>&& entry) {
+                    if (!entry) return;
+                    const DWORD ownerTid = entry->uiThreadId ? entry->uiThreadId : curTid;
+                    if (ownerTid == curTid && !hasDrainTarget(ownerTid)) {
+                        localDrops.roots.push_back(std::move(entry));
+                        return;
+                    }
+                    _pendingDrops[ownerTid].roots.push_back(std::move(entry));
                     queueNotify(ownerTid);
                 };
                 auto it = _handleToKey.find(element.Handle);
@@ -772,9 +800,7 @@ public:
                     }
                     if (auto r = _themeRoots.find(targetKey); r != _themeRoots.end()) {
                         removedRoot = true;
-                        const DWORD ownerTid = r->second->uiThreadId ? r->second->uiThreadId : curTid;
-                        _pendingDrops[ownerTid].roots.push_back(std::move(r->second));
-                        queueNotify(ownerTid);
+                        dropRootEntry(std::move(r->second));
                         _themeRoots.erase(r);
                     }
                     if (removedRoot) {
@@ -807,6 +833,13 @@ public:
                         }
                     }
                 }
+            }
+            if (!localDrops.fills.empty() || !localDrops.strokes.empty() || !localDrops.roots.empty()) {
+                // Same work the kMsgDrainDrops handler would have done on this thread; no factories
+                // are needed because an entry on a thread without a dispatch window was never
+                // applied (every apply is driven by a window message/timer), so its OriginalProperty
+                // snapshots are empty and only the ComPtrs are released here.
+                RestoreDroppedEntries(localDrops, nullptr);
             }
             for (HWND h : notifyDropHwnds) {
                 PostMessageW(h, kMsgDrainDrops, 0, 0);
@@ -875,11 +908,16 @@ public:
         return S_OK;
     }
 
-    void ApplyCurrentOnUiThread(DWORD tid, WPARAM mode) {
+    void ApplyCurrentOnUiThread(DWORD tid, WPARAM mode, int retryAttempt = 0) {
         leapaper::TapSharedState st{};
         const auto state = mode == kApplyNormal ? ReadSharedStateEx(st) : ReadResult::Unavailable;
-        // A writer still publishing a new configuration is not a restore request.
-        if (state == ReadResult::Busy) return;
+        // A writer still publishing a new configuration is not a restore request. Nothing was
+        // applied here, and the watcher marks a generation as applied as soon as the message was
+        // posted, so re-post this apply on a short timer instead of dropping the update.
+        if (state == ReadResult::Busy) {
+            ScheduleApplyRetry(tid, retryAttempt);
+            return;
+        }
         // 0 means "unknown build" in the shared header (see the watcher's identical guard below);
         // treating it as a mismatch here would silently ignore every update from such a host.
         if (state == ReadResult::Ok && st.expectedTapHash != 0 && st.expectedTapHash != GetSelfTapHash()) return;
@@ -895,6 +933,8 @@ public:
         std::vector<std::shared_ptr<FillEntry>> fillsRef;
         std::vector<std::shared_ptr<StrokeEntry>> strokesRef;
         std::vector<std::shared_ptr<ThemeRootEntry>> rootsRef;
+        const uint64_t nowTick = GetTickCount64();
+        bool runLivenessSweep = false;
         {
             leapaper::SrwLockGuard lock(_mtx);
             fillsRef.reserve(_fills.size());
@@ -909,6 +949,11 @@ public:
             for (const auto& [h, entry] : _themeRoots) {
                 if (entry && entry->uiThreadId == tid) rootsRef.push_back(entry);
             }
+            // Dead entries are otherwise invisible: the steady-state early-return paths above never
+            // touch the XAML object, so only an explicit probe can notice a closed element.
+            uint64_t& lastSweep = _lastLivenessSweepTick[tid];
+            runLivenessSweep = (nowTick - lastSweep >= kEntryLivenessSweepMs);
+            if (runLivenessSweep) lastSweep = nowTick;
         }
 
         DrainPendingDropsOnUiThread(tid);
@@ -996,6 +1041,9 @@ public:
         std::vector<std::shared_ptr<ThemeRootEntry>> droppedDeadRoots;
         std::vector<std::shared_ptr<FillEntry>> droppedDeadFills;
         std::vector<std::shared_ptr<StrokeEntry>> droppedDeadStrokes;
+        if (runLivenessSweep && !isRestore) {
+            ProbeStaleEntries(fillsRef, strokesRef, nowTick, deadFills, deadStrokes);
+        }
         if (!deadRoots.empty() || !deadFills.empty() || !deadStrokes.empty()) {
             leapaper::SrwLockGuard lock(_mtx);
             for (InstanceHandle k : deadRoots) {
@@ -1137,6 +1185,7 @@ private:
         DWORD uiThreadId = 0;
         uint32_t lastAppliedStyle = UINT32_MAX;
         uint32_t lastForceNonce = 0;
+        uint64_t lastSeenTick = 0; // GetTickCount64() of the last touch/liveness probe
         int lastIsDark = -1;
         int lastIconStyle = -1;
         int lastDarkFrost = -1;
@@ -1152,6 +1201,7 @@ private:
         DWORD uiThreadId = 0;
         int lastWantShow = -1;
         uint32_t lastForceNonce = 0;
+        uint64_t lastSeenTick = 0; // GetTickCount64() of the last touch/liveness probe
     };
 
     struct ThemeRootEntry {
@@ -1233,6 +1283,9 @@ private:
                 factoriesToDrop = std::move(fit->second);
                 _uiFactories.erase(fit);
             }
+            if (auto sit = _lastLivenessSweepTick.find(tid); sit != _lastLivenessSweepTick.end()) {
+                _lastLivenessSweepTick.erase(sit);
+            }
             for (auto hit = _handleToKey.begin(); hit != _handleToKey.end(); ) {
                 const InstanceHandle k = hit->second;
                 if (_fills.find(k) == _fills.end() &&
@@ -1259,6 +1312,18 @@ private:
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         auto* site = reinterpret_cast<LeapaperTapSite*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_TIMER) {
+            const UINT_PTR timerId = static_cast<UINT_PTR>(wParam);
+            if (timerId >= kApplyRetryTimerFirst && timerId < kApplyRetryTimerLast) {
+                KillTimer(hwnd, timerId);
+                if (site && !site->_retired.load(std::memory_order_acquire)) {
+                    site->ApplyCurrentOnUiThread(
+                        GetCurrentThreadId(), kApplyNormal,
+                        static_cast<int>(timerId - kApplyRetryTimerFirst) + 1);
+                }
+                return 0;
+            }
+        }
         if (msg == kMsgApplyTapState) {
             if (site) {
                 const DWORD tid = GetCurrentThreadId();
@@ -1296,6 +1361,10 @@ private:
         }
         if (msg == WM_NCDESTROY) {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            // A pending busy-retry timer must never outlive this window.
+            for (UINT_PTR timerId = kApplyRetryTimerFirst; timerId < kApplyRetryTimerLast; ++timerId) {
+                KillTimer(hwnd, timerId);
+            }
             if (site) {
                 const DWORD tid = GetCurrentThreadId();
                 {
@@ -1373,6 +1442,30 @@ private:
         for (HWND h : hwnds) {
             PostMessageW(h, kMsgDestroyDispatch, 0, 0);
         }
+    }
+
+    // The dispatch window of this UI thread, if it is still alive (used by the busy-retry timer).
+    HWND FindUiWindowForThread(DWORD tid) {
+        leapaper::SrwLockGuard lock(_mtx);
+        auto it = _uiWindows.find(tid);
+        if (it == _uiWindows.end() || !it->second || !IsWindow(it->second)) return nullptr;
+        return it->second;
+    }
+
+    // Arm a one-shot timer that re-runs the apply on the same UI thread. Bounded by the timer id
+    // range (kApplyRetryTimerFirst..kApplyRetryTimerLast) and never armed for a retired site, so
+    // a writer that stays busy cannot turn this into an unbounded re-post loop. If there is no
+    // dispatch window (or SetTimer fails) the update is dropped exactly as before.
+    void ScheduleApplyRetry(DWORD tid, int retryAttempt) {
+        if (retryAttempt < 0 ||
+            retryAttempt >= static_cast<int>(kApplyRetryTimerLast - kApplyRetryTimerFirst)) {
+            return;
+        }
+        if (_retired.load(std::memory_order_acquire)) return;
+        HWND hwnd = FindUiWindowForThread(tid);
+        if (!hwnd) return;
+        SetTimer(hwnd, kApplyRetryTimerFirst + static_cast<UINT_PTR>(retryAttempt),
+                 kApplyRetryDelayMs, nullptr);
     }
 
     void WalkSubtree(WUX::IDependencyObject* node, WUXM::IVisualTreeHelperStatics* vth, int depth,
@@ -1787,6 +1880,9 @@ private:
                 return true;
             }
         }
+        // Past this point the entry is touched through XAML, which is the liveness signal that keeps
+        // the periodic sweep off this entry for another interval.
+        entry.lastSeenTick = GetTickCount64();
 
         if (effStyle == leapaper::TAP_STYLE_NORMAL) {
             // Release cached effect factories only on disable/restore/exit; keep them across transient
@@ -1943,6 +2039,7 @@ private:
         const int wantShow = (effBorder != 0) ? 1 : 0;
         const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
         if (!forced && !st.hostExiting && !st.restoreAll && entry.lastWantShow == wantShow) return true;
+        entry.lastSeenTick = GetTickCount64();
         const HRESULT hr = wantShow ? entry.originalOpacity.Restore()
             : ApplyOpacity(entry.ui.Get(), entry.originalOpacity, factories, 0.0);
         if (SUCCEEDED(hr)) {
@@ -1950,6 +2047,41 @@ private:
             entry.lastForceNonce = st.forceNonce;
         }
         return !IsDeadObjectHr(hr);
+    }
+
+    // Low-frequency liveness probe for entries whose apply path has been short-circuited (TB-02).
+    // Only the cheapest read that fails on a closed XAML object is used, and dead keys are appended
+    // to deadFills/deadStrokes so the caller's existing removal path reclaims them. Entries are
+    // never removed here, so the normal apply logic and its early-exit conditions are untouched.
+    static void ProbeStaleEntries(
+        const std::vector<std::shared_ptr<FillEntry>>& fillsRef,
+        const std::vector<std::shared_ptr<StrokeEntry>>& strokesRef,
+        uint64_t nowTick,
+        std::vector<InstanceHandle>& deadFills,
+        std::vector<InstanceHandle>& deadStrokes) {
+        for (const auto& entry : fillsRef) {
+            if (!entry || nowTick - entry->lastSeenTick < kEntryLivenessSweepMs) continue;
+            HRESULT hr = E_FAIL;
+            if (entry->fillShape) {
+                ComPtr<WUXM::IBrush> liveFill;
+                hr = entry->fillShape->get_Fill(&liveFill);
+            } else if (entry->fillUi) {
+                WUX::Visibility vis = WUX::Visibility_Visible;
+                hr = entry->fillUi->get_Visibility(&vis);
+            }
+            if (IsDeadObjectHr(hr)) deadFills.push_back(entry->key);
+            else entry->lastSeenTick = GetTickCount64();
+        }
+        for (const auto& entry : strokesRef) {
+            if (!entry || nowTick - entry->lastSeenTick < kEntryLivenessSweepMs) continue;
+            HRESULT hr = E_FAIL;
+            if (entry->ui) {
+                double opacity = 1.0;
+                hr = entry->ui->get_Opacity(&opacity);
+            }
+            if (IsDeadObjectHr(hr)) deadStrokes.push_back(entry->key);
+            else entry->lastSeenTick = GetTickCount64();
+        }
     }
 
     bool DispatchUpdate(WPARAM mode, uint64_t session = 0) {
@@ -2204,6 +2336,7 @@ private:
     SmallMap<InstanceHandle, std::shared_ptr<ThemeRootEntry>> _themeRoots;
     SmallMap<DWORD, PendingDrops> _pendingDrops;
     SmallMap<DWORD, std::shared_ptr<UiThreadFactories>> _uiFactories;
+    SmallMap<DWORD, uint64_t> _lastLivenessSweepTick;
 
     leapaper::SrwLock _ipcMtx;
     HANDLE _ipcMap = nullptr;
