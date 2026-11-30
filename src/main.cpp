@@ -714,7 +714,9 @@ private:
     void ApplyPauseState(bool immediateTrim = false) {
         const bool paused = IsEffectivelyPaused();
         // Let pause/resume go straight to Media Engine before optional shell maintenance.
-        _player.SetPaused(paused || !HasActiveWallpaper());
+        // _attachTimedOut means the host gave up: the frame is not visible, so decoding it only
+        // burns power. AttachWallpaperWithRetry() clears the flag before it re-applies this state.
+        _player.SetPaused(paused || !HasActiveWallpaper() || _attachTimedOut);
         if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
             (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
             AttachWallpaperWithRetry(true);
