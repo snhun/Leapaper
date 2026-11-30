@@ -17,6 +17,10 @@ static HWND g_cachedProgman = nullptr;
 static HWND g_cachedDefView = nullptr;
 static HWND g_cachedWorkerW = nullptr;
 static bool g_isRaisedDesktop = false;
+// Layout probe bookkeeping for the 0x052C handshake (see AttachWindowToDesktop).
+static HWND g_layoutProbedProgman = nullptr;
+static constexpr int kMaxLayoutProbeAttempts = 3;
+static int g_layoutProbeAttempts = 0;
 
 struct EnumCtx {
     HWND defView = nullptr;
@@ -85,12 +89,23 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     // On a freshly restarted Win11 24H2/25H2 explorer.exe, Progman may not have spawned its
     // child WorkerW wallpaper layer yet until 0x052C is sent.
     if (!ctx.defView || !ctx.workerW) {
-        DWORD_PTR result = 0;
-        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_BLOCK | SMTO_ABORTIFHUNG, 150, &result);
-        progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
-        if (progmanRaised) {
-            ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-            ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+        // 0x052C makes Explorer rebuild its wallpaper layer: one cross-process round trip that also
+        // blocks this thread while it runs (SMTO_BLOCK) and re-enters through our Progman reorder
+        // hook. AttachWindowToDesktop is called from every retry/watchdog tick, so bound it to a
+        // few attempts per Progman instead of re-sending it on each attempt.
+        if (g_layoutProbedProgman != progman) {
+            g_layoutProbedProgman = progman;
+            g_layoutProbeAttempts = 0;
+        }
+        if (g_layoutProbeAttempts < kMaxLayoutProbeAttempts) {
+            ++g_layoutProbeAttempts;
+            DWORD_PTR result = 0;
+            SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_BLOCK | SMTO_ABORTIFHUNG, 150, &result);
+            progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+            if (progmanRaised) {
+                ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+                ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+            }
         }
         if (!ctx.defView) {
             EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
@@ -225,6 +240,15 @@ void SuspendSystemSlideshowIfActive() {
     g_slideshowSuspended = SUCCEEDED(dw->Enable(FALSE));
 }
 
+// The "checked" latch above remembers a single look at the slideshow state. That is enough to keep
+// the periodic paths cheap, but the user can turn a slideshow on at any time afterwards, and until
+// this is cleared the new slideshow is never suspended. Re-check on the events that mean "the
+// desktop wallpaper changed", without touching the already-suspended decision.
+void RecheckSystemSlideshow() {
+    if (g_slideshowSuspended) return;
+    g_slideshowChecked = false;
+}
+
 void RestoreSystemSlideshow() {
     g_slideshowSuspended = false;
     g_slideshowChecked = false;
@@ -256,6 +280,9 @@ void ResetDesktopHostCache() {
     g_cachedDefView = nullptr;
     g_cachedWorkerW = nullptr;
     g_isRaisedDesktop = false;
+    // A new Explorer session needs a fresh layout probe.
+    g_layoutProbedProgman = nullptr;
+    g_layoutProbeAttempts = 0;
     // Explorer may have re-enabled the slideshow; recheck on next attachment.
     g_slideshowSuspended = false;
     g_slideshowChecked = false;

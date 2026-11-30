@@ -32,9 +32,16 @@ static constexpr UINT_PTR TIMER_EVAL_DEBOUNCE = 2;
 static constexpr UINT_PTR TIMER_IDLE_TRIM = 3;
 static constexpr UINT_PTR TIMER_RESUME_POLL = 4;
 static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
-static constexpr UINT_PTR TIMER_REATTACH_RETRY = 7;
-static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 8;
-static constexpr UINT_PTR TIMER_IMPORT_COMPLETION = 9;
+static constexpr UINT_PTR TIMER_REATTACH_RETRY = 6;
+static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 7;
+static constexpr UINT_PTR TIMER_IMPORT_COMPLETION = 8;
+
+// A copy that has not moved a byte for this long is treated as stuck (dead share, offline drive).
+static constexpr ULONGLONG kImportStallTimeoutMs = 120000ull;
+
+// Shell "peek" (Aero Peek start/end) event range, shared by the hook registration and the router.
+static constexpr DWORD kEventSystemPeekStart = 0x0021;
+static constexpr DWORD kEventSystemPeekEnd   = 0x0022;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_SETTINGS = 2001,
@@ -70,12 +77,17 @@ struct ImportJob {
     HWND notify = nullptr;
     std::atomic<bool> cancelled{false};
     std::atomic<bool> finished{false};
+    // CopyFileExW only reports progress while data actually moves, so a dead share can block it for
+    // ever without a single callback. This stamp is what lets the 1 Hz fallback notice a stuck job.
+    std::atomic<ULONGLONG> lastProgressTick{GetTickCount64()};
     bool succeeded = false; // Published by finished (release/acquire).
 };
 
 DWORD CALLBACK CheckImportCancellation(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
                                         DWORD, DWORD, HANDLE, HANDLE, LPVOID context) {
-    return static_cast<ImportJob*>(context)->cancelled.load() ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+    auto* job = static_cast<ImportJob*>(context);
+    job->lastProgressTick.store(GetTickCount64(), std::memory_order_relaxed);
+    return job->cancelled.load() ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
 }
 
 unsigned __stdcall CopyWallpaper(void* param) {
@@ -100,7 +112,10 @@ unsigned __stdcall CopyWallpaper(void* param) {
         // No exception may unwind across the CRT thread entry point.
     }
     job.finished.store(true, std::memory_order_release);
-    PostMessageW(job.notify, WM_IMPORT_COPY_DONE, 0, 0);
+    // The window can already be gone when a slow copy outlives Shutdown(); posting by HWND value
+    // would then land on whatever window reused the handle.
+    const HWND notify = job.notify;
+    if (notify && IsWindow(notify)) PostMessageW(notify, WM_IMPORT_COPY_DONE, 0, 0);
     return 0;
 }
 
@@ -221,7 +236,7 @@ public:
         // Keep the existing host and composition tree for ordinary source switches.
         if (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd)) AttachWallpaperWithRetry(false);
         ApplyPauseState();
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
+        SyncSettingsAll(true);
         return true;
     }
 
@@ -230,7 +245,7 @@ public:
         _manualPaused = !_manualPaused;
         if (!_manualPaused) EvaluateAutoPause(false);
         ApplyPauseState();
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+        SyncSettingsStatus();
     }
 
     void SetAutoStart(bool enabled) override {
@@ -241,7 +256,7 @@ public:
         } else {
             AppendLog(L"AutoStart: failed to update the Windows Run key.");
         }
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(false);
+        SyncSettingsAll(false);
     }
 
     void SetVolumeLive(int volume, bool persist) override {
@@ -266,7 +281,7 @@ public:
         }
         if (languageChanged) {
             UpdateTrayIconAndTip();
-            if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(false);
+            SyncSettingsAll(false);
         }
     }
 
@@ -369,7 +384,22 @@ private:
     }
 
     void FinishImportIfReady() {
-        if (!_importJob || !_importJob->finished.load(std::memory_order_acquire)) return;
+        if (!_importJob) return;
+        if (!_importJob->finished.load(std::memory_order_acquire)) {
+            // A copy that stops making progress can never be cancelled (the progress callback is not
+            // called while it is blocked), and while the job stays current every later import
+            // request is dropped. Abandon it after two quiet minutes and keep the feature usable;
+            // the orphaned worker keeps its own reference, so it cannot touch a freed job.
+            const ULONGLONG lastProgress = _importJob->lastProgressTick.load(std::memory_order_relaxed);
+            if (GetTickCount64() - lastProgress < kImportStallTimeoutMs) return;
+            _importJob->cancelled.store(true);
+            AppendLog(L"Wallpaper import: copy made no progress for 2 minutes; abandoning the job.");
+            if (_importThread) CloseHandle(std::exchange(_importThread, nullptr));
+            _importJob.reset();
+            if (_trayHwnd) KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
+            StartQueuedImport();
+            return;
+        }
         const auto job = std::move(_importJob);
         CloseHandle(std::exchange(_importThread, nullptr));
         KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
@@ -415,11 +445,11 @@ private:
         _wallpaperError = true;
         UpdateTrayIconAndTip();
         SyncHealthWatchdog();
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+        SyncSettingsStatus();
     }
 
     bool PreparePlayer() {
-        if ((!_hostHwnd || !IsWindow(_hostHwnd)) && !CreateHostWindow()) return false;
+        if (!HasLiveHostWindow() && !CreateHostWindow()) return false;
         if (!_player.Initialize(_hostHwnd, _settings.mute, _settings.volume)) return false;
         _hostNeedsRebind = false;
         return true;
@@ -432,7 +462,10 @@ private:
     }
 
     void StartBackgroundServices() {
-        if (_backgroundStarted) return;
+        // _shutdownDone guards the case where a queued WM_START_BACKGROUND is dispatched after
+        // WM_ENDSESSION already ran Shutdown(): the shell has been restored and must not be
+        // re-initialized by a late message.
+        if (_backgroundStarted || _shutdownDone) return;
         _backgroundStarted = true;
         _taskbar.Initialize(_trayHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
         if (_sessionLocked || _systemSuspended) _taskbar.OnSessionLockChanged(true);
@@ -492,8 +525,6 @@ private:
         _autoPauseHooksActive  = needAutoPause;
 
         constexpr DWORD kFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        constexpr DWORD kEventSystemPeekStart = 0x0021;
-        constexpr DWORD kEventSystemPeekEnd   = 0x0022;
 
         auto syncHook = [&](HWINEVENTHOOK& h, bool want, DWORD minEvt, DWORD maxEvt) {
             if (want) {
@@ -571,7 +602,7 @@ private:
     }
 
     bool EnsureHostAttached(bool recreateDCompTarget) {
-        if ((!_hostHwnd || !IsWindow(_hostHwnd)) && !CreateHostWindow()) return false;
+        if (!HasLiveHostWindow() && !CreateHostWindow()) return false;
 
         _suppressSizeBind = true;
         const bool attached = AttachWindowToDesktop(_hostHwnd);
@@ -604,6 +635,10 @@ private:
                 _reattachTimerActive = false;
             }
             _reattachRetries = 0;
+            if (_attachTimedOut) {
+                _attachTimedOut = false;
+                UpdateTrayIconAndTip();
+            }
             EvaluateAutoPause(false);
             _player.SetPaused(IsEffectivelyPaused());
             return;
@@ -638,7 +673,7 @@ private:
         RestoreSystemSlideshow();
         RefreshDesktopAfterDetach();
         ApplyPauseState();
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncFromController(true);
+        SyncSettingsAll(true);
     }
 
     void OnWallpaperFirstFrame() {
@@ -652,7 +687,7 @@ private:
         if (_hostAttached && !IsEffectivelyPaused()) SuspendSystemSlideshowIfActive();
         UpdateTrayIconAndTip();
         SyncHealthWatchdog();
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+        SyncSettingsStatus();
     }
 
     void UpdateTrayIconAndTip() {
@@ -660,7 +695,7 @@ private:
 
         // Hover text names the app and its current state, so the tray icon alone answers "is the
         // wallpaper actually running?" without opening anything.
-        const char* statusKey = _wallpaperError ? "StatusFailed" :
+        const char* statusKey = (_wallpaperError || _attachTimedOut) ? "StatusFailed" :
             !HasActiveWallpaper() ? "StatusIdle" :
             IsEffectivelyPaused() ? "StatusPaused" :
             IsWallpaperLoading() ? "StatusLoading" : "StatusRunning";
@@ -679,7 +714,9 @@ private:
     void ApplyPauseState(bool immediateTrim = false) {
         const bool paused = IsEffectivelyPaused();
         // Let pause/resume go straight to Media Engine before optional shell maintenance.
-        _player.SetPaused(paused || !HasActiveWallpaper());
+        // _attachTimedOut means the host gave up: the frame is not visible, so decoding it only
+        // burns power. AttachWallpaperWithRetry() clears the flag before it re-applies this state.
+        _player.SetPaused(paused || !HasActiveWallpaper() || _attachTimedOut);
         if (!paused && HasActiveWallpaper() && !_reattachTimerActive &&
             (!_hostAttached || !IsWallpaperProperlyAttached(_hostHwnd))) {
             AttachWallpaperWithRetry(true);
@@ -748,7 +785,7 @@ private:
         _taskbar.OnSessionLockChanged(false);
         SyncTaskbarKeepAliveTimer();
         ApplyPauseState();
-        if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+        SyncSettingsStatus();
     }
 
     void ScheduleDebouncedEval() {
@@ -771,7 +808,7 @@ private:
             _autoPaused = shouldPause;
             if (applyImmediately) {
                 ApplyPauseState();
-                if (_settingsWnd && _settingsWnd->IsOpen()) _settingsWnd->SyncStatusOnly();
+                SyncSettingsStatus();
             }
         }
     }
@@ -816,8 +853,6 @@ private:
     static void CALLBACK UnifiedWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
         if (!g_instance || g_instance->_sessionLocked || g_instance->_systemSuspended) return;
 
-        constexpr DWORD kEventSystemPeekStart = 0x0021;
-        constexpr DWORD kEventSystemPeekEnd   = 0x0022;
         const bool isSystemGlobalEvt = (event == EVENT_SYSTEM_FOREGROUND ||
                                         event == kEventSystemPeekStart ||
                                         event == kEventSystemPeekEnd);
@@ -870,6 +905,16 @@ private:
     }
 
     static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCDESTROY) {
+            // Explorer destroys the host window together with its parent on restart. Drop the handle
+            // so a recycled HWND value can never be mistaken for ours (see HasLiveHostWindow()).
+            if (g_instance && hwnd == g_instance->_hostHwnd) {
+                g_instance->_hostHwnd = nullptr;
+                g_instance->_hostAttached = false;
+                g_instance->_hostNeedsRebind = true;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
         if (msg == WM_NCHITTEST) return HTTRANSPARENT;
         if (msg == WM_ERASEBKGND) return 1;
         if (msg == WM_PAINT) {
@@ -928,7 +973,7 @@ private:
             if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
                 g_instance->AttachWallpaperWithRetry(true);
                 g_instance->ApplyPauseState();
-                if (g_instance->_settingsWnd->IsOpen()) g_instance->_settingsWnd->SyncStatusOnly();
+                SyncSettingsStatus();
             }
             return 0;
         }
@@ -955,11 +1000,11 @@ private:
                 g_instance->ShowTrayContextMenu();
             } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
                 // Left click is the only pointer action the icon offers; open settings with it.
-                g_instance->_settingsWnd->ShowOrActivate();
+                OpenSettings();
             }
             return 0;
         case WM_WAKE_SETTINGS:
-            g_instance->_settingsWnd->ShowOrActivate();
+            OpenSettings();
             return 0;
         case WM_START_VISIBILITY:
             g_instance->_taskbar.OnStartMenuVisibilityChanged(wParam != 0);
@@ -973,6 +1018,9 @@ private:
             return 0;
         case WM_SETTINGCHANGE:
             if (wParam == SPI_SETDESKWALLPAPER) {
+                // The user may have just switched the desktop background to a slideshow; allow one
+                // more check so it gets suspended instead of painting over the video wallpaper.
+                RecheckSystemSlideshow();
                 if (g_instance->_hostAttached && g_instance->_player.HasPresentedFrame()) SuspendSystemSlideshowIfActive();
                 if (!g_instance->IsEffectivelyPaused() && IsWindowVisible(g_instance->_hostHwnd)) {
                     if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
@@ -988,7 +1036,7 @@ private:
                 if (g_instance->HasActiveWallpaper()) {
                     g_instance->AttachWallpaperWithRetry(true);
                     g_instance->ApplyPauseState();
-                    if (g_instance->_settingsWnd->IsOpen()) g_instance->_settingsWnd->SyncStatusOnly();
+                    SyncSettingsStatus();
                 }
                 g_instance->_taskbar.OnDisplayChange();
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -1023,13 +1071,22 @@ private:
                     if (g_instance->HasActiveWallpaper()) {
                         g_instance->EvaluateAutoPause(false);
                         g_instance->ApplyPauseState();
-                        if (g_instance->_settingsWnd->IsOpen()) g_instance->_settingsWnd->SyncStatusOnly();
+                        SyncSettingsStatus();
                     }
                 } else if (++g_instance->_reattachRetries >= 20) {
                     KillTimer(hwnd, TIMER_REATTACH_RETRY);
                     g_instance->_reattachTimerActive = false;
                     g_instance->_reattachRetries = 0;
                     AppendLog(L"Timed out re-attaching wallpaper host after Explorer/display change.");
+                    // The frame cannot be seen any more, so stop decoding instead of leaving the
+                    // tray showing "loading" forever and burning power on an invisible wallpaper.
+                    // The watchdog keeps retrying in the background and clears this once a host
+                    // window is attached again.
+                    g_instance->_attachTimedOut = true;
+                    g_instance->_player.SetPaused(true);
+                    g_instance->UpdateTrayIconAndTip();
+                    g_instance->SyncHealthWatchdog();
+                    SyncSettingsStatus();
                 }
             } else if (wParam == TIMER_WATCHDOG) {
                 g_instance->EnsureSessionNotification();
@@ -1052,8 +1109,11 @@ private:
             return 0;
         case WM_POWERBROADCAST:
             if (wParam == PBT_APMPOWERSTATUSCHANGE) {
-                if (g_instance->_settings.pauseOnBattery &&
-                    IsOnBatteryPower() != g_instance->_pausedByBattery) {
+                // _pausedByBattery already folds in the pauseOnBattery switch, so compare against
+                // the same expression; otherwise every AC/battery transition re-evaluates while
+                // the feature is disabled.
+                const bool byBattery = g_instance->_settings.pauseOnBattery && IsOnBatteryPower();
+                if (byBattery != g_instance->_pausedByBattery) {
                     g_instance->EvaluateAutoPause();
                 }
             } else if (wParam == PBT_APMSUSPEND) {
@@ -1082,7 +1142,7 @@ private:
             return 0;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
-            case IDM_OPEN_SETTINGS: g_instance->_settingsWnd->ShowOrActivate(); break;
+            case IDM_OPEN_SETTINGS: OpenSettings(); break;
             case IDM_PAUSE: g_instance->ToggleManualPause(); break;
             case IDM_MUTE:
                 g_instance->_settings.mute = !g_instance->_settings.mute;
@@ -1110,6 +1170,32 @@ private:
     }
 
     static inline LeapaperApp* g_instance = nullptr;
+
+    // A stale HWND value can be recycled by another process while Explorer rebuilds the desktop.
+    // IsWindow() alone would then return TRUE for a window that is not ours, and SetParent /
+    // SetWindowLongPtr / SetWindowPos below are all valid across processes - so verify ownership.
+    bool HasLiveHostWindow() const {
+        if (!_hostHwnd || !IsWindow(_hostHwnd)) return false;
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(_hostHwnd, &ownerPid);
+        return ownerPid == GetCurrentProcessId();
+    }
+
+    // The tray window exists both before the settings window is constructed and after it was
+    // frozen for exit, so every static callback must tolerate a missing/closed settings window.
+    static bool SettingsOpen() {
+        return g_instance && g_instance->_settingsWnd && g_instance->_settingsWnd->IsOpen();
+    }
+    static void SyncSettingsStatus() {
+        if (SettingsOpen()) g_instance->_settingsWnd->SyncStatusOnly();
+    }
+    static void SyncSettingsAll(bool refreshLibrary) {
+        if (SettingsOpen()) g_instance->_settingsWnd->SyncFromController(refreshLibrary);
+    }
+    static void OpenSettings() {
+        if (g_instance && g_instance->_settingsWnd) g_instance->_settingsWnd->ShowOrActivate();
+    }
+
     HINSTANCE _hInst;
     HWND _hostHwnd = nullptr;
     HWND _trayHwnd = nullptr;
@@ -1151,6 +1237,7 @@ private:
     bool _sessionRegistered = false;
     bool _wallpaperLoaded = false;
     bool _wallpaperError = false;
+    bool _attachTimedOut = false;
     bool _canPersistSettings = true;
     bool _preferencesDirty = false;
     bool _pauseApplied = false;
@@ -1172,7 +1259,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         if (argc >= 2 && wcscmp(argv[1], L"--probe-crop") == 0) {
-            std::wstring path = argc == 3 ? argv[2] : L"";
+            if (argc != 3) {
+                // Exact contract: "--probe-crop <video path>". Report misuse instead of silently
+                // probing an empty path.
+                LocalFree(argv);
+                return 2;
+            }
+            std::wstring path(argv[2]);
             LocalFree(argv);
             return leapaper::RunBorderCropProbeSubprocess(path);
         }
@@ -1181,7 +1274,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 LocalFree(argv);
                 return 1;
             }
-            HWND ownerHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(wcstoull(argv[2], nullptr, 16)));
+            wchar_t* parseEnd = nullptr;
+            const unsigned long long ownerValue = wcstoull(argv[2], &parseEnd, 16);
+            if (parseEnd == argv[2] || *parseEnd != L'\0') {
+                LocalFree(argv);
+                return 1;
+            }
+            HWND ownerHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(ownerValue));
             std::wstring lang(argv[3]);
             LocalFree(argv);
             return leapaper::RunVideoFilePickerSubprocess(ownerHwnd, lang);
@@ -1192,11 +1291,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\Leapaper.Native.SingleInstance");
     const DWORD mutexErr = GetLastError();
     if (mutexErr == ERROR_ALREADY_EXISTS || (!hMutex && mutexErr == ERROR_ACCESS_DENIED)) {
-        if (HWND existing = FindWindowW(L"LeapaperTrayOwnerClass", L"LeapaperTray")) {
-            PostMessageW(existing, leapaper::WM_WAKE_SETTINGS, 0, 0);
+        // The first instance creates its tray window a few tens of milliseconds after taking the
+        // mutex, so a second launch (double click, startup entry, scheduled task) must retry
+        // briefly instead of dropping the wake request silently.
+        HWND existing = nullptr;
+        for (int attempt = 0; attempt < 30 && !existing; ++attempt) {
+            existing = FindWindowW(L"LeapaperTrayOwnerClass", L"LeapaperTray");
+            if (!existing) Sleep(100);
         }
+        if (existing) PostMessageW(existing, leapaper::WM_WAKE_SETTINGS, 0, 0);
         if (hMutex) CloseHandle(hMutex);
-        return 0;
+        // Distinguishable exit code for scripts/task schedulers: 0 = wake delivered.
+        return existing ? 0 : 2;
     }
 
     if (!hMutex) return 1;

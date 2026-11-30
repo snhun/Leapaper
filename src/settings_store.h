@@ -58,9 +58,15 @@ std::wstring ToPortablePath(const std::filesystem::path& fullPath);
 std::filesystem::path ResolvePortablePath(const std::wstring& storedPath);
 std::vector<std::filesystem::path> ListLocalWallpapers();
 
-// A missing configuration is normal; an unreadable one must not be overwritten with defaults.
+// A missing configuration is normal: defaults are used and the first save may create the file.
+// `false` means the file is present but must not be trusted - unreadable, an encoding that cannot
+// be decoded, or not a single known key - and the caller must not overwrite it. In those cases the
+// bytes are left untouched and a `settings.ini.bad` copy is kept next to it.
 bool LoadSettings(AppSettings& settings);
+// Writes atomically and keeps a one-version `settings.ini.bak` of the file it replaces (copied
+// once per process, before the first overwrite).
 bool SaveSettings(const AppSettings& s);
+// Removes temporaries left behind by an interrupted import or an interrupted atomic write.
 void CleanInterruptedImports();
 bool SyncAutoStartRegistry(bool enabled);
 void AppendLog(const std::wstring& msg);

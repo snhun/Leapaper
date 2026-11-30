@@ -2,7 +2,6 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <cerrno>
-#include <cstdint>
 #include <cwchar>
 
 namespace leapaper {
@@ -35,7 +34,7 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
             if (now < cache[i].expireTick) {
                 if (!cache[i].valid) return false;
                 const errno_t err = wcsncpy_s(outName, outCap, cache[i].name, _TRUNCATE);
-                return err == 0 || err == STRUNCATE;
+                return err == 0;
             }
             slot = i;
             break;
@@ -55,7 +54,9 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
             const wchar_t* base = wcsrchr(path, L'\\');
             const wchar_t* name = base ? (base + 1) : path;
             const errno_t err = wcsncpy_s(baseBuf, 64, name, _TRUNCATE);
-            ok = (err == 0 || err == STRUNCATE);
+            // A truncated base name must not be cached as a usable identity: comparing it with
+            // _wcsicmp could match an unrelated process whose name happens to share the prefix.
+            ok = (err == 0);
         }
         CloseHandle(proc);
     }
@@ -74,7 +75,7 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
     if (ok) {
         wcsncpy_s(cache[slot].name, 64, baseBuf, _TRUNCATE);
         const errno_t err = wcsncpy_s(outName, outCap, baseBuf, _TRUNCATE);
-        return err == 0 || err == STRUNCATE;
+        return err == 0;
     }
     cache[slot].name[0] = L'\0';
     return false;

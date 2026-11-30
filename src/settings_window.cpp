@@ -175,6 +175,19 @@ bool IsOwnerDrawComboId(int id) {
            id == ID_CMB_TB_START || id == ID_CMB_TB_ICON_STYLE;
 }
 
+// WM_COMMAND/WM_HSCROLL ignore input while the window re-reads the controller, so the flag must be
+// released on every exit path: an exception thrown by the refresh would otherwise leave the page
+// silently dropping every later control change. The previous value is restored, so a nested sync
+// keeps the outer guard in place.
+struct SyncingScope {
+    explicit SyncingScope(bool& target) : flag(target), wasSet(target) { flag = true; }
+    ~SyncingScope() { flag = wasSet; }
+    SyncingScope(const SyncingScope&) = delete;
+    SyncingScope& operator=(const SyncingScope&) = delete;
+    bool& flag;
+    bool wasSet;
+};
+
 } // namespace
 
 SettingsWindow::SettingsWindow(HINSTANCE hInst, IAppController* app)
@@ -333,23 +346,27 @@ void SettingsWindow::RecreateFonts() {
     setFont(_lblSecGeneral, newBold);
     setFont(_chkAutoStart, newReg);
 
-    // One field height and one list item height for every combo. The combo class draws a fixed frame
-    // around the item height; measure that frame once and ask for a field that makes the closed
-    // field exactly kRowH tall, so a picker lines up with the label of its row at every DPI instead
-    // of sitting a few pixels high on scaled screens.
+    // One field height and one list item height for every combo. The combo class draws a frame around
+    // the item height and only the class knows how thick it is, so measure it once: with a known item
+    // height the window is item + frame and nothing else. The edge metric is the fallback for the
+    // case where no picker exists yet. Asking for "kRowH minus the frame" makes the closed field
+    // exactly kRowH tall, so a picker lines up with the label of its row at every DPI instead of
+    // sitting a few pixels high on scaled screens.
+    int frameH = 2 * std::max<int>(1, GetSystemMetricsForDpi(SM_CYEDGE, _dpi));
     HWND probe = nullptr;
     for (HWND c : { _cmbLang, _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
         if (c) { probe = c; break; }
     }
-    int fieldH = S(kComboFieldH);
     if (probe) {
-        SendMessageW(probe, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), static_cast<LPARAM>(fieldH));
+        const int probeItemH = S(kComboFieldH);
+        SendMessageW(probe, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), static_cast<LPARAM>(probeItemH));
         RECT probeRc{};
         if (GetWindowRect(probe, &probeRc)) {
-            const int frame = static_cast<int>(probeRc.bottom - probeRc.top) - fieldH;
-            if (frame > 0) fieldH = std::max<int>(S(12), S(kRowH) - frame);
+            const int measured = static_cast<int>(probeRc.bottom - probeRc.top) - probeItemH;
+            if (measured > 0) frameH = measured;
         }
     }
+    const int fieldH = std::max<int>(S(12), S(kRowH) - frameH);
     for (HWND c : { _cmbLang, _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
         if (!c) continue;
         SendMessageW(c, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), static_cast<LPARAM>(fieldH));
@@ -410,48 +427,48 @@ void SettingsWindow::CreateControls() {
 
     _lblStatus = CreateWindowW(L"STATIC",   L"", kLabelStyle | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _lblLang   = CreateWindowW(L"STATIC",   L"", kRightLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _cmbLang   = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_LANG, _hInst, nullptr);
+    _cmbLang   = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CMB_LANG), _hInst, nullptr);
 
     _lblSecWp   = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _lblCurWp   = CreateWindowW(L"STATIC", L"", kLabelStyle | SS_PATHELLIPSIS, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _btnImport  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_IMPORT, _hInst, nullptr);
-    _btnPause   = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_PAUSE, _hInst, nullptr);
-    _btnOpenDir = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_OPENDIR, _hInst, nullptr);
+    _btnImport  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_IMPORT), _hInst, nullptr);
+    _btnPause   = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_PAUSE), _hInst, nullptr);
+    _btnOpenDir = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_OPENDIR), _hInst, nullptr);
     _lblLib     = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _listLib    = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY,
-                                  0, 0, 10, 10, _hwnd, (HMENU)ID_LIST_LIB, _hInst, nullptr);
+                                  0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_LIST_LIB), _hInst, nullptr);
 
     _lblSecTaskbar = CreateWindowW(L"STATIC",   L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _chkTbEnable   = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_ENABLE, _hInst, nullptr);
-    _cmbTbDesktop  = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_DESKTOP, _hInst, nullptr);
-    _chkTbHideLine = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_HIDE_LINE, _hInst, nullptr);
+    _chkTbEnable   = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_TB_ENABLE), _hInst, nullptr);
+    _cmbTbDesktop  = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CMB_TB_DESKTOP), _hInst, nullptr);
+    _chkTbHideLine = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_TB_HIDE_LINE), _hInst, nullptr);
     _lblTbIconStyle = CreateWindowW(L"STATIC",  L"", kRightLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _cmbTbIconStyle = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_ICON_STYLE, _hInst, nullptr);
-    _chkTbDynMax   = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_DYN_MAX, _hInst, nullptr);
-    _cmbTbMax      = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_MAX, _hInst, nullptr);
-    _chkTbDynStart = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_TB_DYN_START, _hInst, nullptr);
-    _cmbTbStart    = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CMB_TB_START, _hInst, nullptr);
+    _cmbTbIconStyle = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CMB_TB_ICON_STYLE), _hInst, nullptr);
+    _chkTbDynMax   = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_TB_DYN_MAX), _hInst, nullptr);
+    _cmbTbMax      = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CMB_TB_MAX), _hInst, nullptr);
+    _chkTbDynStart = CreateWindowW(L"BUTTON",   L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_TB_DYN_START), _hInst, nullptr);
+    _cmbTbStart    = CreateWindowW(L"COMBOBOX", L"", kComboStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CMB_TB_START), _hInst, nullptr);
 
     _lblSecAudioPerf = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _chkMute   = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MUTE, _hInst, nullptr);
+    _chkMute   = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_MUTE), _hInst, nullptr);
     _trkVol    = CreateWindowW(TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                               0, 0, 10, 10, _hwnd, (HMENU)ID_TRK_VOL, _hInst, nullptr);
+                               0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_TRK_VOL), _hInst, nullptr);
     SendMessageW(_trkVol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     _lblVolVal = CreateWindowW(L"STATIC", L"35%", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _chkFull   = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_FULL, _hInst, nullptr);
-    _chkMax    = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_MAX, _hInst, nullptr);
-    _chkBat    = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_BAT, _hInst, nullptr);
+    _chkFull   = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_FULL), _hInst, nullptr);
+    _chkMax    = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_MAX), _hInst, nullptr);
+    _chkBat    = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_BAT), _hInst, nullptr);
 
     _lblSecCodec     = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _btnCheckCodec   = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_CHECK_CODEC, _hInst, nullptr);
-    _btnInstallCodec = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_BTN_INSTALL_CODEC, _hInst, nullptr);
+    _btnCheckCodec   = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_CHECK_CODEC), _hInst, nullptr);
+    _btnInstallCodec = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_INSTALL_CODEC), _hInst, nullptr);
     EnableWindow(_btnInstallCodec, FALSE);
     // Missing codec lists are concatenated at runtime, so let the label ellipsize instead of clipping.
     _lblCodecStatus  = CreateWindowW(L"STATIC", L"", kLabelStyle | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS,
                                      0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
 
     _lblSecGeneral = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _chkAutoStart  = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, (HMENU)ID_CHK_AUTOSTART, _hInst, nullptr);
+    _chkAutoStart  = CreateWindowW(L"BUTTON", L"", kCheckStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), _hInst, nullptr);
 
     RecreateFonts();
     RegisterTabStops();
@@ -473,7 +490,7 @@ void SettingsWindow::RegisterTabStops() {
     }
 }
 
-void SettingsWindow::FocusStep(bool backwards) {
+void SettingsWindow::FocusStep(bool backwards) const {
     const int n = static_cast<int>(_tabStops.size());
     if (n == 0) return;
     const HWND cur = GetFocus();
@@ -567,16 +584,16 @@ void SettingsWindow::LayoutAllControls() {
     if (_layingOut) {
         // A DPI change can arrive while the window is being resized below; remember to redo the
         // measurement instead of leaving a layout built for the previous monitor.
-        _layoutDirty = true;
+        _layoutPending = true;
         return;
     }
     _layingOut = true;
     for (int pass = 0; pass < 3; ++pass) {
-        _layoutDirty = false;
+        _layoutPending = false;
         RebuildLayout();
         UpdateScrollMetrics();
         ApplyPlacements();
-        if (!_layoutDirty) break;
+        if (!_layoutPending) break;
     }
     _layingOut = false;
 }
@@ -1312,7 +1329,7 @@ void SettingsWindow::SyncStatusOnly() {
 void SettingsWindow::SyncFromController(bool refreshLibrary) {
     if (!_hwnd || !IsWindow(_hwnd) || !_app) return;
     if (_sessionEnding) return;
-    _syncing = true;
+    SyncingScope syncing(_syncing);
     const auto& s = _app->Settings();
 
     SetCheckState(_chkMute, s.mute);
@@ -1336,7 +1353,6 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     ApplyLocalization();
     UpdateTaskbarControlStates();
     if (refreshLibrary) RefreshLibrary();
-    _syncing = false;
 }
 
 void SettingsWindow::UpdateMuteLabel() {
@@ -1637,10 +1653,12 @@ void SettingsWindow::OnChooseVideo() {
     const bool closeWhenDone = std::exchange(_closeAfterModal, false);
 
     // Session end / window teardown can happen while the dialog's modal loop is running: in that case
-    // _app and the controls may already be going away, so do not touch anything else.
+    // the controls may already be going away, so do not touch anything else.
     if (_sessionEnding || !_hwnd || !IsWindow(_hwnd)) return;
 
-    if (!chosenPath.empty() && chosenPath.find(L'\0') == std::wstring::npos && _app) {
+    // _app is set once by the constructor and never cleared, so the guard at the top of this function
+    // already covers it.
+    if (!chosenPath.empty() && chosenPath.find(L'\0') == std::wstring::npos) {
         _app->ImportWallpaper(fs::path(chosenPath));
     }
     if (closeWhenDone && _hwnd && IsWindow(_hwnd)) DestroyWindow(_hwnd);
@@ -1859,7 +1877,27 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-    return self ? self->HandleMessage(hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    // No C++ exception may unwind through the Win32 dispatcher: it would terminate the process with
+    // the window still registered and its GDI objects unreleased. The per-function guards restore
+    // their own flags while unwinding; the ones a half-finished message can leave set are reset here
+    // so the page keeps reacting instead of silently ignoring every later control change.
+    try {
+        return self->HandleMessage(hwnd, msg, wParam, lParam);
+    } catch (...) {
+        self->_syncing = false;
+        self->_layingOut = false;
+        if (self->_inModalDialog) {
+            self->_inModalDialog = false;
+            if (self->_hwnd && IsWindow(self->_hwnd)) {
+                EnableWindow(self->_hwnd, TRUE);
+                if (std::exchange(self->_closeAfterModal, false)) {
+                    PostMessageW(self->_hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+        return 0;
+    }
 }
 
 LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1929,7 +1967,6 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_DISPLAYCHANGE:
-    case WM_EXITSIZEMOVE:
         if (!_sessionEnding && _layoutValid && UpdateScrollMetrics()) ApplyPlacements();
         return 0;
 
@@ -1974,16 +2011,17 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (!dis || !IsOwnerDrawComboId(static_cast<int>(dis->CtlID))) break;
 
+        // Only drop-down list items arrive here: ControlSubclassProc() paints the closed field itself
+        // (WM_PAINT/WM_PRINTCLIENT -> PaintComboField), so the combo never sends WM_DRAWITEM with
+        // ODS_COMBOBOXEDIT or itemID -1 for it.
         HDC hdc = dis->hDC;
         const bool selected = (dis->itemState & ODS_SELECTED) != 0;
         const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-        const bool inEdit   = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
-        const bool focused  = (dis->itemState & ODS_FOCUS) != 0;
 
         COLORREF bg;
         if (disabled) {
             bg = _isDark ? RGB(30, 34, 42) : RGB(244, 246, 249);
-        } else if (selected && !inEdit) {
+        } else if (selected) {
             bg = _isDark ? RGB(52, 92, 150) : RGB(224, 238, 255);
         } else {
             bg = _isDark ? RGB(36, 41, 52) : RGB(255, 255, 255);
@@ -1992,47 +2030,27 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         FillRectColor(hdc, dis->rcItem, bg);
 
-        // The closed field is painted by PaintComboField(), but a combo can still ask for it as
-        // itemID -1 (for example while the list is being closed); draw the current selection so the
-        // field is never left blank.
-        UINT itemId = dis->itemID;
-        if (itemId == static_cast<UINT>(-1)) {
-            const LRESULT sel = SendMessageW(dis->hwndItem, CB_GETCURSEL, 0, 0);
-            if (sel >= 0 && sel != CB_ERR) itemId = static_cast<UINT>(sel);
-        }
-        if (itemId != static_cast<UINT>(-1)) {
-            const LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, itemId, 0);
-            if (len > 0 && len < 512) {
-                wchar_t stackText[256]{};
-                std::wstring heapText;
-                wchar_t* textBuf = stackText;
-                if (static_cast<size_t>(len) >= std::size(stackText)) {
-                    heapText.resize(static_cast<size_t>(len) + 1, L'\0');
-                    textBuf = heapText.data();
-                }
-                if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, itemId, reinterpret_cast<LPARAM>(textBuf)) != CB_ERR) {
-                    RECT textRc = dis->rcItem;
-                    textRc.left  += S(5);
-                    textRc.right -= S(2);
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, fg);
-                    HGDIOBJ oldFont = SelectObject(hdc, static_cast<int>(dis->CtlID) == ID_CMB_LANG ? _fontSmall : _fontRegular);
-                    DrawTextW(hdc, textBuf, static_cast<int>(len), &textRc,
-                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(hdc, oldFont);
-                }
+        const UINT itemId = dis->itemID;
+        const LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, itemId, 0);
+        if (len > 0 && len < 512) {
+            wchar_t stackText[256]{};
+            std::wstring heapText;
+            wchar_t* textBuf = stackText;
+            if (static_cast<size_t>(len) >= std::size(stackText)) {
+                heapText.resize(static_cast<size_t>(len) + 1, L'\0');
+                textBuf = heapText.data();
             }
-        }
-
-        // Keyboard users need to see which combo has focus: the themed field draws no focus cue of
-        // its own once the background is owner-drawn.
-        if (focused && inEdit && !disabled) {
-            RECT fr = dis->rcItem;
-            HGDIOBJ oldPen = SelectObject(hdc, _accentPen);
-            HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            Rectangle(hdc, fr.left + S(1), fr.top + S(1), fr.right - S(1), fr.bottom - S(1));
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
+            if (SendMessageW(dis->hwndItem, CB_GETLBTEXT, itemId, reinterpret_cast<LPARAM>(textBuf)) != CB_ERR) {
+                RECT textRc = dis->rcItem;
+                textRc.left  += S(5);
+                textRc.right -= S(2);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, fg);
+                HGDIOBJ oldFont = SelectObject(hdc, static_cast<int>(dis->CtlID) == ID_CMB_LANG ? _fontSmall : _fontRegular);
+                DrawTextW(hdc, textBuf, static_cast<int>(len), &textRc,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(hdc, oldFont);
+            }
         }
         return TRUE;
     }

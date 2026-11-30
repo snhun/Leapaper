@@ -327,6 +327,12 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
                 if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
                     std::error_code rmEc;
                     fs::remove(entry.path(), rmEc);
+                    if (rmEc) {
+                        // Expected while an older Explorer still maps the file, but silent failure
+                        // left a directory that never gets reclaimed and no trace at all.
+                        AppendLog(L"TaskbarManager: could not remove stale staged DLL " + fn +
+                                  L", err=" + std::to_wstring(rmEc.value()));
+                    }
                 }
             }
 
@@ -344,6 +350,9 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         }
 
         if (arg->waitOldRetire && arg->dupRestoredEvt && arg->dupStopEvt && !isStale()) {
+            // The restored event is manual-reset and stays signaled after the first retire, so it
+            // must be cleared here or every later wait returns at once and never waits for anything.
+            ResetEvent(arg->dupRestoredEvt);
             // Give any retiring older TAP DLL build time to restore & unadvise before hot-swapping.
             HANDLE retireHandles[2]{ arg->dupStopEvt, arg->dupRestoredEvt };
             if (WaitForMultipleObjects(2, retireHandles, FALSE, 1000) == WAIT_OBJECT_0 || isStale()) {
@@ -374,7 +383,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             FreeLibrary(hTap);
             arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
             AppendLog(L"TaskbarManager: LeapaperTapHookProc export missing in " + stageDll.wstring() +
-                      L" (size=" + std::to_wstring(srcSize) + L").");
+                      L" (size=" + (hasSrcSize ? std::to_wstring(srcSize) : std::wstring(L"unknown")) + L").");
             finishToken();
             return 0;
         }
@@ -429,7 +438,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
     return 0;
 }
 
-bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, bool publishState) {
+bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, PublishPolicy publish) {
     if (!explorerPid || !_tapCtx || _sessionLocked) return false;
     ReapAttachThreads();
     if (_tapCtx->IsAttachInProgress()) return false;
@@ -454,7 +463,7 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, bool publishState)
     const bool alreadyReady = WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0;
 
     // Publish actual monitor styles before the Explorer UI starts the TAP, including on a retry.
-    if (publishState || _tapGeneration == 0) {
+    if (publish == PublishPolicy::Always || _tapGeneration == 0) {
         if (!_taskbars.empty()) RefreshAllAttributes();
         else if (_tapGeneration == 0) PushTapState({ _config.desktopStyle, !_config.hideTaskbarLine }, false);
     }
@@ -641,16 +650,20 @@ void TaskbarManager::Shutdown(bool endingSession) {
 
 bool TaskbarManager::NeedsKeepAliveTimer() const {
     if (!_initialized || !_config.enabled || _sessionLocked || !_tapCtx) return false;
-    // Healthy attach: keep a slow liveness watch instead of dropping the timer, so a TAP
-    // that releases its XAML diagnostics site inside the same Explorer process is noticed
-    // and re-attached rather than silently swallowing every later style update.
-    if (IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire))) return true;
-    return _tapCtx->consecutiveFailures.load() < 5u;
+    // Never surrender the timer. A healthy attach keeps a slow liveness watch (so a TAP that
+    // releases its XAML diagnostics site is noticed and re-attached), and an unhealthy one must
+    // keep a slow recovery poll: killing the timer after five failures left the rest of the
+    // session with no periodic recovery path at all, which boot-time races hit immediately.
+    // KeepAliveIntervalMs() slows the cadence down instead of dropping the timer.
+    return true;
 }
 
 UINT TaskbarManager::KeepAliveIntervalMs() const {
     if (_tapCtx && IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire))) {
         return 60000u; // Liveness poll only; attach/retry cadence is handled below.
+    }
+    if (_tapCtx && _tapCtx->consecutiveFailures.load(std::memory_order_acquire) >= 5u) {
+        return 60000u; // Retry budget exhausted: keep polling slowly instead of giving up for good.
     }
     const auto now = GetTickCount64();
     if (_nextTapRetryTick <= now) return 2500u;
@@ -696,7 +709,7 @@ void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
     // rebuild the visual tree during a theme transition without changing HWNDs.
     // Publish first when Explorer is unchanged, or let SyncExplorerTapState reset on PID swap.
     RefreshAllAttributes(true);
-    if (SyncExplorerTapState(false, false)) {
+    if (SyncExplorerTapState(false, PublishPolicy::OnFirstPush)) {
         return;
     }
     ScheduleTransitionReassert();
@@ -977,7 +990,7 @@ void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
     SetStartMenuOpenState(visible, visible ? QueryStartMenuMonitor() : nullptr, startHwnd, true);
 }
 
-bool TaskbarManager::SyncExplorerTapState(bool throttled, bool publishBeforeAttach) {
+bool TaskbarManager::SyncExplorerTapState(bool throttled, PublishPolicy publish) {
     if (!_tapCtx) return false;
     HWND liveMainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD livePid = 0;
@@ -1011,13 +1024,19 @@ bool TaskbarManager::SyncExplorerTapState(bool throttled, bool publishBeforeAtta
             static constexpr ULONGLONG kBackoffMs[5] = { 2000u, 5000u, 15000u, 60000u, 60000u };
             _nextTapRetryTick = now + kBackoffMs[std::min<uint32_t>(fails, 4u)];
         }
-        EnsureXamlTapAttached(livePid, publishBeforeAttach);
+        EnsureXamlTapAttached(livePid, publish);
     }
     return false;
 }
 
 void TaskbarManager::TickKeepAlive() {
     if (!NeedsKeepAliveTimer()) return;
+    // A slow tick is the only recovery chance left once the retry budget is exhausted, so relax
+    // it by one step here to let SyncExplorerTapState() attempt an attach again.
+    if (!IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire)) &&
+        _tapCtx->consecutiveFailures.load(std::memory_order_acquire) >= 5u) {
+        _tapCtx->consecutiveFailures.fetch_sub(1, std::memory_order_acq_rel);
+    }
     if (SyncExplorerTapState(true)) return;
 
     bool missingTaskbar = _taskbars.empty();
@@ -1246,7 +1265,7 @@ void TaskbarManager::ResetState(bool attach) {
     InitTapIpc();
     RefreshAllAttributes(true);
     if (attach && xamlExplorerPid != 0) {
-        EnsureXamlTapAttached(xamlExplorerPid, false);
+        EnsureXamlTapAttached(xamlExplorerPid, PublishPolicy::OnFirstPush);
     }
 }
 

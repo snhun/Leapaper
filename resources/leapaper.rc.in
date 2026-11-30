@@ -20,11 +20,11 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "Yaxshi"
+            VALUE "CompanyName", "snhun"
             VALUE "FileDescription", "跃然壁纸"
             VALUE "FileVersion", "@LEAPAPER_VER_4@"
             VALUE "InternalName", "Leapaper"
-            VALUE "LegalCopyright", "snhun@qq.com"
+            VALUE "LegalCopyright", "Copyright (c) 2026 snhun@qq.com"
             VALUE "OriginalFilename", "Leapaper.exe"
             VALUE "ProductName", "跃然壁纸"
             VALUE "ProductVersion", "@LEAPAPER_VER_4@"
