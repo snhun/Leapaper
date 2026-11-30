@@ -91,8 +91,15 @@ private:
     void ReapAttachThreads();
     void EnsureTapReadyEventForPid(DWORD explorerPid);
     bool IsTapAttachedFor(DWORD explorerPid) const;
-    bool SyncExplorerTapState(bool throttled, bool publishBeforeAttach = true);
-    bool EnsureXamlTapAttached(DWORD explorerPid, bool publishState = true);
+    // Whether a call pushes the current style into the shared state before the attach attempt.
+    // The old publishState/publishBeforeAttach bool pair meant "not really a bool" and was easy
+    // to flip by mistake, so both parameters are now one named policy.
+    // Always: publish even when a generation was already published by the caller.
+    // OnFirstPush: publish only while nothing has been published yet (_tapGeneration == 0).
+    enum class PublishPolicy { Always, OnFirstPush };
+
+    bool SyncExplorerTapState(bool throttled, PublishPolicy publish = PublishPolicy::Always);
+    bool EnsureXamlTapAttached(DWORD explorerPid, PublishPolicy publish = PublishPolicy::Always);
     void PushTapState(const Appearance& app, bool restoreAll, bool force = false, bool hostExiting = false,
                       std::span<const TapMonitorEntry> monitorEntries = {});
     static DWORD WINAPI TapAttachThreadProc(LPVOID param);
