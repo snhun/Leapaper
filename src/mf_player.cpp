@@ -48,7 +48,10 @@ static ComPtr<IDXGIAdapter1> FindAdapterForMonitor(HMONITOR targetMon) {
 static void DiscardQueuedEngineMessages(HWND hwnd) {
     if (!hwnd) return;
     MSG pending{};
-    for (int i = 0; i < 64; ++i) {
+    // PeekMessage(PM_REMOVE) returns the OLDEST queued message first, so stopping after 64 would
+    // keep exactly the newest - and most likely still relevant - leftovers of the outgoing source.
+    // Drain the whole engine range instead, with a hard bound so a runaway producer cannot stall us.
+    for (int i = 0; i < 512; ++i) {
         if (!PeekMessageW(&pending, hwnd, WM_MF_BIND_SURFACE, WM_MF_ERROR, PM_REMOVE)) break;
     }
 }
@@ -60,6 +63,27 @@ static bool LoopTraceEnabled() {
         return GetEnvironmentVariableW(L"LEAPAPER_TRACE_LOOP", raw, ARRAYSIZE(raw)) == 1 && raw[0] == L'1';
     }();
     return enabled;
+}
+
+// DirectComposition has no rebuild path of its own here: if Commit()/SetContent() start failing
+// (device loss, driver update) the desktop keeps whatever was last composed. The HRESULTs used to be
+// dropped silently, which made that state indistinguishable from "nothing to draw". Report the first
+// failure of each call site once so the log explains a stale wallpaper.
+static void ReportDCompFailure(HRESULT hr, const wchar_t* op) {
+    if (SUCCEEDED(hr)) return;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static bool reported = false;
+    bool log = false;
+    AcquireSRWLockExclusive(&lock);
+    if (!reported) {
+        reported = true;
+        log = true;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (log) {
+        AppendLog(L"DirectComposition: " + std::wstring(op) + L" failed, hr=" +
+                  std::to_wstring(static_cast<unsigned long>(hr)) + L"; composition may stay stale.");
+    }
 }
 
 class DCompEngineNotify final : public IMFMediaEngineNotify {
@@ -482,7 +506,13 @@ static bool ProbeVideoBordersInProcess(
             if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
                 const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
                 if (scan0 && absPitch >= minRowBytes) {
-                    MeasureFrameBars(scan0, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
+                    // A negative pitch means the buffer is stored bottom-up. MeasureFrameBars walks
+                    // from the top row downwards, so anchor at the last stored row exactly like the
+                    // Lock() fallback below does; otherwise it would read before the buffer.
+                    const BYTE* topRow = (pitch > 0)
+                        ? scan0
+                        : (scan0 + static_cast<ptrdiff_t>(h - 1u) * (-static_cast<ptrdiff_t>(pitch)));
+                    MeasureFrameBars(topRow, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
                     measured = true;
                 }
                 buf2d->Unlock2D();
@@ -559,6 +589,10 @@ static bool ProbeVideoBordersViaHelper(
     args += L"--probe-crop \"";
     args += jobPath;
     args += L"\"";
+
+    // The caller already checked the generation, but Shutdown() can slip in between that check and
+    // the spawn; re-validate right before creating the child so exit never leaves an orphan probe.
+    if (activeGen.load() != jobGen) return false;
 
     HelperProcessPipe child{};
     if (!SpawnSelfWithStdoutPipe(args, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, 1024, child)) {
@@ -639,8 +673,9 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
                 if (state->activeGen.load() != jobGen) continue;
                 state->generation = jobGen;
                 state->rect = nr;
-                if (state->notifyHwnd) {
-                    PostMessageW(state->notifyHwnd, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
+                const HWND notify = state->notifyHwnd;
+                if (notify && IsWindow(notify)) {
+                    PostMessageW(notify, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
                 }
             }
         }
@@ -787,9 +822,6 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     hr = factory->CreateInstance(0, attrs.Get(), &baseEngine);
     if (FAILED(hr) || FAILED(baseEngine.As(&_engineEx))) {
         AppendLog(L"IMFMediaEngineEx creation failed.");
-        baseEngine.Reset();
-        attrs.Reset();
-        factory.Reset();
         return failInit();
     }
 
@@ -1345,20 +1377,25 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
             // Keep the previous surface alive until the new one is proven usable: a failed
             // CreateSurfaceFromHandle must not leave the visual permanently empty.
             ComPtr<IUnknown> newSurface;
-            if (SUCCEEDED(_dcompDevice->CreateSurfaceFromHandle(hSwapchain, &newSurface)) && newSurface &&
-                SUCCEEDED(_dcompVisual->SetContent(newSurface.Get()))) {
-                _dcompSurface = newSurface;
-                _lastBoundHandle = hSwapchain;
+            const HRESULT surfaceHr = _dcompDevice->CreateSurfaceFromHandle(hSwapchain, &newSurface);
+            ReportDCompFailure(surfaceHr, L"CreateSurfaceFromHandle");
+            if (SUCCEEDED(surfaceHr) && newSurface) {
+                const HRESULT contentHr = _dcompVisual->SetContent(newSurface.Get());
+                ReportDCompFailure(contentHr, L"SetContent");
+                if (SUCCEEDED(contentHr)) {
+                    _dcompSurface = newSurface;
+                    _lastBoundHandle = hSwapchain;
+                }
             }
         }
-        if (_dcompSurface) _dcompDevice->Commit();
+        if (_dcompSurface) ReportDCompFailure(_dcompDevice->Commit(), L"Commit");
     } else if (forceUpdate || updatedStream) {
-        _dcompDevice->Commit();
+        ReportDCompFailure(_dcompDevice->Commit(), L"Commit");
     }
 }
 
 void MediaFoundationPlayer::CommitSurface() {
-    if (_dcompDevice) _dcompDevice->Commit();
+    if (_dcompDevice) ReportDCompFailure(_dcompDevice->Commit(), L"Commit");
 }
 
 void MediaFoundationPlayer::TrimGpuMemory() {
@@ -1375,6 +1412,9 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
     if (paused) {
         CancelLoopMarker();
         if (_engineEx) _engineEx->Pause();
+        // Pausing is also the moment the desktop stops being redrawn, so return the driver's
+        // internal caches now; the idle path used to do this only on lock/sleep.
+        TrimGpuMemory();
         return;
     }
     if (_appShutdown.load()) return;
