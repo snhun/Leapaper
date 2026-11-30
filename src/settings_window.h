@@ -68,12 +68,13 @@ private:
     void RebuildLayout();
     void ApplyPlacements();     // scroll offset only: no text measuring, no GDI object churn
     bool UpdateScrollMetrics();
-    void InvalidateLayout() { _layoutValid = false; _layoutDirty = true; }
+    // The cached plan no longer matches the current text/DPI; the next LayoutAllControls() rebuilds it.
+    void InvalidateLayout() { _layoutValid = false; }
     void ScrollTo(int y);
     void ScrollToX(int x);
     void EnsureControlVisible(HWND ctrl);
     void RegisterTabStops();
-    void FocusStep(bool backwards);
+    void FocusStep(bool backwards) const;
     void FocusFirstControl();
     void ApplyTitleBarDarkMode();
     void ApplyLocalization();
@@ -89,7 +90,7 @@ private:
     void OnInstallCodecs();
 
     HINSTANCE _hInst;
-    IAppController* _app;
+    IAppController* _app;   // set by the constructor and never cleared: never null after construction
     HWND _hwnd = nullptr;
     UINT _dpi = 96;
     HFONT _fontRegular = nullptr;
@@ -111,8 +112,8 @@ private:
     HANDLE _pickerProcess = nullptr;
     bool _layingOut = false;
     bool _sessionEnding = false;
-    bool _layoutValid = false;
-    bool _layoutDirty = false;
+    bool _layoutValid = false;    // the cached plan matches the current fonts and DPI
+    bool _layoutPending = false;  // another layout was requested while a pass was running
     bool _scrollV = false;
     bool _scrollH = false;
     int _scrollX = 0;
