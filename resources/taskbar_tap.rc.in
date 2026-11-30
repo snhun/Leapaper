@@ -1,0 +1,35 @@
+#pragma code_page(65001)
+#include <winresrc.h>
+
+// The TAP DLL is injected into explorer.exe, so a crash dump or a file-properties check has to be
+// able to name the exact build that was loaded. No icons: the DLL has no UI.
+LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @LEAPAPER_VER_COMMA@
+ PRODUCTVERSION @LEAPAPER_VER_COMMA@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "snhun"
+            VALUE "FileDescription", "跃然壁纸 任务栏透明 TAP"
+            VALUE "FileVersion", "@LEAPAPER_VER_4@"
+            VALUE "InternalName", "LeapaperTaskbarTAP"
+            VALUE "LegalCopyright", "Copyright (c) 2026 snhun@qq.com"
+            VALUE "OriginalFilename", "LeapaperTaskbarTAP.dll"
+            VALUE "ProductName", "跃然壁纸"
+            VALUE "ProductVersion", "@LEAPAPER_VER_4@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

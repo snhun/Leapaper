@@ -40,9 +40,11 @@ jobs:
         shell: pwsh
         run: |
           $ver = $env:RELEASE_VERSION.TrimStart('v', 'V')
-          if ($ver -notmatch '\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\z' -or
+          # Keep this in sync with the LEAPAPER_VERSION check in CMakeLists.txt: three or four
+          # numeric segments, each 0-65535, no leading zeros.
+          if ($ver -notmatch '\A(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4}))?\z' -or
               ($ver.Split('.') | Where-Object { [int]$_ -gt 65535 })) {
-            throw '版本号须为 x.y.z，每段须在 0–65535 且不带前导零（如 1.0.0）'
+            throw '版本号须为 x.y.z 或 x.y.z.w，每段须在 0–65535 且不带前导零（如 1.0.0 / 1.0.0.1）'
           }
           "NORMALIZED_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
           cmake -S . -B build-x64 -A x64 -DLEAPAPER_VERSION="$ver"
@@ -105,7 +107,10 @@ jobs:
 
           $zipKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  $pkgName.zip" | Out-File -FilePath "release-assets/SHA256SUMS.txt" -Encoding utf8NoBOM
+          # Write with an explicit "\n": Out-File emits CRLF on Windows, and the Linux
+          # "sha256sum --check" step would then look for a file name ending in "\r".
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'release-assets/SHA256SUMS.txt'), "$hash  $pkgName.zip`n")
           Write-Host "ZIP: $zipKb KB | SHA256: $hash"
 
       - name: 上传构建产物
@@ -133,7 +138,10 @@ jobs:
 
       - name: 复核发布文件校验值
         working-directory: release-assets
-        run: sha256sum --check SHA256SUMS.txt
+        run: |
+          # Tolerate a CRLF-encoded manifest from any tool that rewrites it.
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
 
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v3

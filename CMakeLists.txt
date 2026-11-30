@@ -48,6 +48,11 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/leapaper.rc"
     @ONLY
 )
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/taskbar_tap.rc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/taskbar_tap.rc"
+    @ONLY
+)
 
 add_executable(Leapaper WIN32
     src/main.cpp
@@ -110,6 +115,7 @@ target_link_libraries(Leapaper PRIVATE
 add_library(LeapaperTaskbarTAP SHARED
     src/taskbar_tap.cpp
     src/taskbar_tap.def
+    "${CMAKE_CURRENT_BINARY_DIR}/taskbar_tap.rc"
 )
 
 target_include_directories(LeapaperTaskbarTAP PRIVATE src)
@@ -136,10 +142,20 @@ target_link_libraries(LeapaperTaskbarTAP PRIVATE
 
 include(CTest)
 if (BUILD_TESTING)
-    # Helper checks never start the tray UI or touch Explorer on the CI runner.
-    add_test(NAME crop_missing_argument COMMAND Leapaper --probe-crop)
-    add_test(NAME crop_missing_video COMMAND Leapaper --probe-crop "${CMAKE_CURRENT_BINARY_DIR}/nonexistent-video.mp4")
-    add_test(NAME picker_missing_arguments COMMAND Leapaper --pick-video)
+    # Helper checks never start the tray UI or touch Explorer on the CI runner. Each one asserts the
+    # exact exit code, so a crash or a hang cannot masquerade as "rejected the arguments".
+    set(LEAPAPER_ASSERT_EXIT_CODE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AssertExitCode.cmake")
+
+    add_test(NAME crop_missing_argument COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=2 -DARG1=--probe-crop
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME crop_missing_video COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--probe-crop
+        "-DARG2=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-video.mp4"
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME picker_missing_arguments COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--pick-video
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
     set_tests_properties(crop_missing_argument crop_missing_video picker_missing_arguments
-        PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
+        PROPERTIES TIMEOUT 30)
 endif()
