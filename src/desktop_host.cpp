@@ -60,19 +60,17 @@ static BOOL CALLBACK EnumTopWindowsProc(HWND topHandle, LPARAM lParam) {
     return TRUE;
 }
 
-static bool IsShellOrDesktopWindow(HWND hwnd, wchar_t* outCls = nullptr, int outClsCap = 0) {
+// Fills outCls with the window class whenever it returns false; the caller reuses it.
+static bool IsShellOrDesktopWindow(HWND hwnd, wchar_t* outCls, int outClsCap) {
     if (!hwnd) return true;
     if (hwnd == g_cachedProgman || hwnd == g_cachedWorkerW || hwnd == g_cachedDefView ||
         hwnd == GetShellWindow() || hwnd == GetDesktopWindow()) {
         return true;
     }
-    wchar_t localBuf[64]{};
-    wchar_t* buf = (outCls && outClsCap > 0) ? outCls : localBuf;
-    int cap = (outCls && outClsCap > 0) ? outClsCap : 64;
-    if (GetClassNameW(hwnd, buf, cap) <= 0) {
+    if (GetClassNameW(hwnd, outCls, outClsCap) <= 0) {
         return true;
     }
-    return IsShellOrOverlayClassName(buf);
+    return IsShellOrOverlayClassName(outCls);
 }
 
 static RECT GetVisualWindowRect(HWND hwnd) {
@@ -263,6 +261,12 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     g_appliedVirtualRect = virtualRc;
     g_appliedParent = targetParent;
     g_geometryApplied = true;
+    // The probe budget only exists to stop retry/watchdog loops from re-sending 0x052C while the
+    // layout is not ready. Once an attach succeeded, give the next attach (unlock, display change,
+    // host lost) its own budget: on the classic layout each attach consumes one probe, so after
+    // three successful attaches Explorer could otherwise never be asked to rebuild a lost wallpaper
+    // WorkerW again until the watchdog reset the whole cache.
+    g_layoutProbeAttempts = 0;
     return true;
 }
 
@@ -339,7 +343,7 @@ void SuspendSystemSlideshowIfActive() {
     if (!(state & DSS_ENABLED) || !(state & DSS_SLIDESHOW)) {
         // A previous run may have suspended this same slideshow.
         g_slideshowSuspended = (state & DSS_SLIDESHOW) &&
-            GetFileAttributesW(NativePath(marker).c_str()) != INVALID_FILE_ATTRIBUTES;
+            GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
         return;
     }
     if (!WriteSlideshowMarker(marker)) {
@@ -362,7 +366,9 @@ void RecheckSystemSlideshow() {
 void RestoreSystemSlideshow() {
     g_slideshowSuspended = false;
     g_slideshowChecked = false;
-    const fs::path marker = GetSlideshowMarkerPath();
+    // Same extended form the marker was written with: on a deep portable folder a plain path is
+    // longer than MAX_PATH, the marker would look absent and the slideshow would stay disabled.
+    const auto marker = NativePath(GetSlideshowMarkerPath());
     if (GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES) return;
     Microsoft::WRL::ComPtr<IDesktopWallpaper> dw;
     if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dw)))) return;
@@ -499,7 +505,8 @@ static BOOL CALLBACK EnumCombinedOcclusionProc(HWND hwnd, LPARAM lParam) {
     }
 
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return TRUE;
 
     const bool maybeFs  = ctx->checkFullscreen && (ComputeOverlapRatio(rawRc, mi.rcMonitor) >= 0.95);

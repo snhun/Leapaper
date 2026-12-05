@@ -99,7 +99,7 @@ inline void FormatTapSessionRestoredEventName(uint64_t session, wchar_t* outBuf,
 inline void FormatTapReadyEventName(uint64_t dllHash, DWORD explorerPid, wchar_t* outBuf, size_t outCap) {
     if (!outBuf || outCap == 0) return;
     swprintf_s(
-        outBuf, outCap, L"%s%016llx_%lu",
+        outBuf, outCap, L"%ls%016llx_%lu",
         kTapReadyEvtPrefix,
         static_cast<unsigned long long>(dllHash),
         static_cast<unsigned long>(explorerPid));

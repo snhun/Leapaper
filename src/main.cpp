@@ -348,7 +348,7 @@ public:
             if (worker) CloseHandle(worker);
         }
         UnhookUnifiedWinEvents();
-        if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+        RemoveProgmanReorderHook();
         if (_trayHwnd) {
             KillTimer(_trayHwnd, TIMER_WATCHDOG);
             KillTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE);
@@ -618,7 +618,7 @@ private:
     }
 
     void InstallProgmanReorderHook() {
-        if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+        RemoveProgmanReorderHook();
         HWND progman = GetCachedProgman();
         if (!progman) return;
         DWORD pid = 0;
@@ -628,6 +628,10 @@ private:
                 EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr,
                 ProgmanReorderHookProc, pid, tid, WINEVENT_OUTOFCONTEXT);
         }
+    }
+
+    void RemoveProgmanReorderHook() {
+        if (_progmanHook) UnhookWinEvent(std::exchange(_progmanHook, nullptr));
     }
 
     void SyncTaskbarKeepAliveTimer() {
@@ -708,7 +712,7 @@ private:
             // SetParent or SetWindowPos can succeed even if composition retargeting fails.
             // Do not leave a visible empty host, or run a decoder for a frame no one can see.
             if (HasLiveHostWindow()) ShowWindow(_hostHwnd, SW_HIDE);
-            if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+            RemoveProgmanReorderHook();
             if (wasAttached) {
                 RestoreSystemSlideshow();
                 RefreshDesktopAfterDetach();
@@ -755,7 +759,7 @@ private:
         _manualPaused = _autoPaused = _pausedByBattery = false;
         StopHostRetry();
         _attachTimedOut = false;
-        if (_progmanHook) { UnhookWinEvent(_progmanHook); _progmanHook = nullptr; }
+        RemoveProgmanReorderHook();
         if (_hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
         _hostAttached = false;
         RestoreSystemSlideshow();
@@ -795,7 +799,18 @@ private:
         wcsncpy_s(_nid.szTip, desiredTip.c_str(), _TRUNCATE);
         _nid.hIcon = desiredIcon;
         if (_trayIconAdded) _trayIconAdded = Shell_NotifyIconW(NIM_MODIFY, &_nid) != FALSE;
-        if (!_trayIconAdded) _trayIconAdded = Shell_NotifyIconW(NIM_ADD, &_nid) != FALSE;
+        if (!_trayIconAdded) {
+            // A busy shell can time out NIM_ADD (ERROR_TIMEOUT) and still add the icon; every later
+            // NIM_ADD then fails as a duplicate, so the icon would never be updated again and the
+            // 5 s watchdog would keep retrying for ever. NIM_MODIFY succeeds only for an existing icon,
+            // so try it after a quick (non-timeout) failure; skipping it after a timeout avoids a
+            // second blocking round trip to a shell that is not answering.
+            SetLastError(ERROR_SUCCESS);
+            _trayIconAdded = Shell_NotifyIconW(NIM_ADD, &_nid) != FALSE;
+            if (!_trayIconAdded && GetLastError() != ERROR_TIMEOUT) {
+                _trayIconAdded = Shell_NotifyIconW(NIM_MODIFY, &_nid) != FALSE;
+            }
+        }
     }
 
     void ApplyPauseState(bool immediateTrim = false) {
@@ -1355,6 +1370,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         for (int attempt = 0; attempt < 30 && !existing; ++attempt) {
             existing = FindWindowW(L"LeapaperTrayOwnerClass", L"LeapaperTray");
             if (!existing) Sleep(100);
+        }
+        if (existing) {
+            // This launch came from the user, so it holds the foreground right; the running
+            // instance does not, and its SetForegroundWindow() would only flash the taskbar button.
+            // Hand the right over before waking it (a no-op if this process cannot grant it).
+            DWORD existingPid = 0;
+            GetWindowThreadProcessId(existing, &existingPid);
+            if (existingPid) AllowSetForegroundWindow(existingPid);
         }
         const bool delivered = existing && PostMessageW(existing, leapaper::WM_WAKE_SETTINGS, 0, 0);
         if (hMutex) CloseHandle(hMutex);

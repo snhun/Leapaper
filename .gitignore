@@ -4,3 +4,5 @@ artifacts/
 .vs/
 *.pdb
 *.log
+build-*/
+release-assets/

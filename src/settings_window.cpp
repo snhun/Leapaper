@@ -141,6 +141,15 @@ void PopulateIconStyleCombo(HWND combo, const std::wstring& lang, int selected) 
     SendMessageW(combo, CB_SETCURSEL, std::clamp(selected, 0, 2), 0);
 }
 
+// Deletes one owned GDI object and clears its handle, so releasing twice is a no-op.
+template <typename T>
+void DeleteGdiObject(T& obj) {
+    if (obj) {
+        DeleteObject(obj);
+        obj = nullptr;
+    }
+}
+
 bool IsClassName(HWND hwnd, const wchar_t* name) {
     wchar_t cls[64]{};
     if (!hwnd || !GetClassNameW(hwnd, cls, 64)) return false;
@@ -214,20 +223,27 @@ SettingsWindow::~SettingsWindow() {
 }
 
 void SettingsWindow::ReleaseGdiObjects() {
-    if (_fontRegular)      { DeleteObject(_fontRegular);      _fontRegular = nullptr; }
-    if (_fontBold)         { DeleteObject(_fontBold);         _fontBold = nullptr; }
-    if (_fontSmall)        { DeleteObject(_fontSmall);        _fontSmall = nullptr; }
-    if (_bgBrush)          { DeleteObject(_bgBrush);          _bgBrush = nullptr; }
-    if (_cardBgBrush)      { DeleteObject(_cardBgBrush);      _cardBgBrush = nullptr; }
-    if (_listBgBrush)      { DeleteObject(_listBgBrush);      _listBgBrush = nullptr; }
-    if (_cardBorderPen)    { DeleteObject(_cardBorderPen);    _cardBorderPen = nullptr; }
-    if (_accentPen)        { DeleteObject(_accentPen);        _accentPen = nullptr; }
-    if (_checkPen)         { DeleteObject(_checkPen);         _checkPen = nullptr; }
-    if (_disabledCheckPen) { DeleteObject(_disabledCheckPen); _disabledCheckPen = nullptr; }
-    if (_glyphPen)         { DeleteObject(_glyphPen);         _glyphPen = nullptr; }
-    if (_disabledGlyphPen) { DeleteObject(_disabledGlyphPen); _disabledGlyphPen = nullptr; }
-    if (_fieldStrokePen)   { DeleteObject(_fieldStrokePen);   _fieldStrokePen = nullptr; }
-    _fieldStrokeWidth = 0;
+    DeleteGdiObject(_fontRegular);
+    DeleteGdiObject(_fontBold);
+    DeleteGdiObject(_fontSmall);
+    ReleaseThemeObjects();
+}
+
+// Everything RebuildThemeBrushes() creates; shared by the rebuild and the final release so the two
+// lists cannot drift apart.
+void SettingsWindow::ReleaseThemeObjects() {
+    DeleteGdiObject(_bgBrush);
+    DeleteGdiObject(_cardBgBrush);
+    DeleteGdiObject(_listBgBrush);
+    DeleteGdiObject(_cardBorderPen);
+    DeleteGdiObject(_accentPen);
+    DeleteGdiObject(_checkPen);
+    DeleteGdiObject(_disabledCheckPen);
+    DeleteGdiObject(_glyphPen);
+    DeleteGdiObject(_disabledGlyphPen);
+    DeleteGdiObject(_fieldPen);
+    DeleteGdiObject(_fieldHotPen);
+    DeleteGdiObject(_fieldDisabledPen);
 }
 
 COLORREF SettingsWindow::BgColor() const {
@@ -280,15 +296,7 @@ COLORREF SettingsWindow::ComboSurfaceColor(HWND combo) const {
 }
 
 void SettingsWindow::RebuildThemeBrushes() {
-    if (_bgBrush)          { DeleteObject(_bgBrush);          _bgBrush = nullptr; }
-    if (_cardBgBrush)      { DeleteObject(_cardBgBrush);      _cardBgBrush = nullptr; }
-    if (_listBgBrush)      { DeleteObject(_listBgBrush);      _listBgBrush = nullptr; }
-    if (_cardBorderPen)    { DeleteObject(_cardBorderPen);    _cardBorderPen = nullptr; }
-    if (_accentPen)        { DeleteObject(_accentPen);        _accentPen = nullptr; }
-    if (_checkPen)         { DeleteObject(_checkPen);         _checkPen = nullptr; }
-    if (_disabledCheckPen) { DeleteObject(_disabledCheckPen); _disabledCheckPen = nullptr; }
-    if (_glyphPen)         { DeleteObject(_glyphPen);         _glyphPen = nullptr; }
-    if (_disabledGlyphPen) { DeleteObject(_disabledGlyphPen); _disabledGlyphPen = nullptr; }
+    ReleaseThemeObjects();
     _bgBrush          = CreateSolidBrush(BgColor());
     _cardBgBrush      = CreateSolidBrush(CardBgColor());
     _listBgBrush      = CreateSolidBrush(ListBgColor());
@@ -302,6 +310,14 @@ void SettingsWindow::RebuildThemeBrushes() {
     _disabledCheckPen = CreatePen(PS_SOLID, pen2, DisabledTextColor());
     _glyphPen         = CreatePen(PS_SOLID, pen1, MutedColor());
     _disabledGlyphPen = CreatePen(PS_SOLID, pen1, DisabledTextColor());
+    // Combo-field outlines wider than one pixel (DC_PEN cannot draw them). The non-focus states are
+    // fixed per theme/DPI, so they are built here instead of on each paint; focus reuses _accentPen,
+    // which has the same colour and width. At 1px PaintComboField() keeps the stock DC_PEN.
+    if (pen1 > 1) {
+        _fieldPen         = CreatePen(PS_SOLID, pen1, FieldBorderColor());
+        _fieldHotPen      = CreatePen(PS_SOLID, pen1, MixColor(FieldBorderColor(), TextColor(), 30));
+        _fieldDisabledPen = CreatePen(PS_SOLID, pen1, MixColor(FieldBorderColor(), CardBgColor(), 55));
+    }
 }
 
 void SettingsWindow::RecreateFonts() {
@@ -1044,7 +1060,8 @@ void SettingsWindow::ShowOrActivate() {
     GetCursorPos(&curPt);
     HMONITOR targetMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTOPRIMARY);
     RECT workArea{};
-    MONITORINFO mi{ sizeof(mi) };
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
     if (targetMon && GetMonitorInfoW(targetMon, &mi)) {
         workArea = mi.rcWork;
     } else {
@@ -1056,7 +1073,10 @@ void SettingsWindow::ShowOrActivate() {
         using PFN_GetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
         static const PFN_GetDpiForMonitor s_getDpiForMonitor = []() -> PFN_GetDpiForMonitor {
             HMODULE shcore = LoadLibraryExW(L"Shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            return shcore ? reinterpret_cast<PFN_GetDpiForMonitor>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+            // Cast through void(*)(): the documented way to retype a GetProcAddress result without
+            // tripping -Wcast-function-type (and accepted unchanged by MSVC).
+            const FARPROC proc = shcore ? GetProcAddress(shcore, "GetDpiForMonitor") : nullptr;
+            return proc ? reinterpret_cast<PFN_GetDpiForMonitor>(reinterpret_cast<void (*)()>(proc)) : nullptr;
         }();
         if (s_getDpiForMonitor) {
             UINT dpiX = 0, dpiY = 0;
@@ -1226,24 +1246,11 @@ void SettingsWindow::DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UIN
 }
 
 // The field outline is redrawn on every scroll step and on every focus/hover change. At high DPI the
-// hairline is 2px wide, which the stock DC_PEN cannot draw, so this used to create and destroy a pen
-// inside each paint. One cached pen, recreated only when the requested colour or width changes,
-// removes that allocation churn from the hot path: a scroll repaint of the page reuses it.
-HPEN SettingsWindow::FieldStrokePen(COLORREF color, int width) {
-    if (_fieldStrokePen && _fieldStrokeWidth == width && _fieldStrokeColor == color) return _fieldStrokePen;
-    if (_fieldStrokePen) {
-        DeleteObject(_fieldStrokePen);
-        _fieldStrokePen = nullptr;
-    }
-    if (HPEN pen = CreatePen(PS_SOLID, width, color)) {
-        _fieldStrokePen = pen;
-        _fieldStrokeColor = color;
-        _fieldStrokeWidth = width;
-    }
-    return _fieldStrokePen;
-}
-
-void SettingsWindow::PaintComboField(HWND combo, HDC hdc) {
+// hairline is 2px wide, which the stock DC_PEN cannot draw; the state pens for that case are built
+// with the theme (RebuildThemeBrushes) and only selected here, so a paint never allocates a pen. A
+// single colour-keyed cache used to be recreated whenever two neighbouring fields differed in state
+// (one focused, or the taskbar pickers disabled), i.e. on most repaints of the page.
+void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
     if (!combo || !hdc) return;
     RECT rc{};
     if (!GetClientRect(combo, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return;
@@ -1258,12 +1265,16 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) {
     // fixed inset from the right one, so every row starts its value at the same distance inside the
     // box and no value ever touches an edge. Focus recolours the outline only.
     COLORREF stroke = FieldBorderColor();
+    HPEN statePen = _fieldPen;
     if (disabled) {
         stroke = MixColor(stroke, CardBgColor(), 55);
+        statePen = _fieldDisabledPen;
     } else if (focused) {
         stroke = AccentColor();
+        statePen = _accentPen;
     } else if (hot) {
         stroke = MixColor(stroke, TextColor(), 30);
+        statePen = _fieldHotPen;
     }
 
     FillRectColor(hdc, rc, surface);  // rounded corners must fall back on the surface behind the field
@@ -1272,8 +1283,8 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) {
     const int radius = S(6);
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
     SetDCBrushColor(hdc, fill);
-    // penW == 1 keeps the stock DC_PEN (no owned object); wider hairlines come from the cached pen.
-    HPEN strokePen = (penW > 1) ? FieldStrokePen(stroke, penW) : nullptr;
+    // penW == 1 keeps the stock DC_PEN (no owned object); wider hairlines use the prebuilt state pen.
+    HPEN strokePen = (penW > 1) ? statePen : nullptr;
     HGDIOBJ oldPen = SelectObject(hdc, strokePen ? static_cast<HGDIOBJ>(strokePen) : GetStockObject(DC_PEN));
     if (!strokePen) SetDCPenColor(hdc, stroke);
     RoundRect(hdc, rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset, radius, radius);
@@ -1818,7 +1829,9 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
     }
     if (!self) return DefSubclassProc(hwnd, msg, wParam, lParam);
 
-    const bool isCombo = IsOwnerDrawComboId(GetDlgCtrlID(hwnd));
+    // RegisterTabStops() installs each subclass with the control's own ID as uIdSubclass; reading it
+    // back avoids a GetDlgCtrlID() call on every message (mouse moves, hit tests, paints).
+    const bool isCombo = IsOwnerDrawComboId(static_cast<int>(uIdSubclass));
 
     switch (msg) {
     case WM_SETFOCUS:
@@ -2213,7 +2226,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_VSCROLL: {
         if (_sessionEnding || !_scrollV) return 0;
-        SCROLLINFO si{ sizeof(si) };
+        SCROLLINFO si{};
+        si.cbSize = sizeof(si);
         si.fMask = SIF_ALL;
         if (!GetScrollInfo(hwnd, SB_VERT, &si)) return 0;
         int pos = si.nPos;
@@ -2252,7 +2266,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         // lParam == 0 is the window's own horizontal scrollbar (the trackbar passes its handle).
         if (lParam != 0 || !_scrollH) return 0;
-        SCROLLINFO si{ sizeof(si) };
+        SCROLLINFO si{};
+        si.cbSize = sizeof(si);
         si.fMask = SIF_ALL;
         if (!GetScrollInfo(hwnd, SB_HORZ, &si)) return 0;
         int pos = si.nPos;

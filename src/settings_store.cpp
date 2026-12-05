@@ -363,7 +363,10 @@ std::wstring ToPortablePath(const fs::path& fullPath) {
     // Anchor a relative input to the app root instead of the current working directory: a caller
     // may hand over "data/wallpapers/x.mp4" while the CWD is something else entirely, and the
     // canonical fallback below would then either escape the portable tree or miss it.
-    const fs::path absolute = fullPath.is_absolute() ? fullPath : (GetAppRoot() / fullPath);
+    // Normalizing first matters: lexically_relative() does not resolve "..", so
+    // "<root>/data/../../x.mp4" would yield "data/../../x.mp4", pass the first-element test below
+    // and be stored as a "portable" path that actually points outside the portable folder.
+    const fs::path absolute = (fullPath.is_absolute() ? fullPath : (GetAppRoot() / fullPath)).lexically_normal();
     // Fast lexical check avoids disk I/O for standard paths directly under GetAppRoot()
     auto lexRel = absolute.lexically_relative(GetAppRoot());
     if (IsRelativeInsideRoot(lexRel)) {
@@ -379,8 +382,10 @@ std::wstring ToPortablePath(const fs::path& fullPath) {
     std::error_code ec;
     auto target = fs::weakly_canonical(absolute, ec);
     if (ec) return fullPath.wstring();
-    auto rel = fs::relative(target, kCanonicalRoot, ec);
-    if (!ec && IsRelativeInsideRoot(rel)) {
+    // Both sides are already canonical; fs::relative() would canonicalize them again (two more
+    // rounds of per-component file-system queries) and then do exactly this lexical step.
+    auto rel = target.lexically_relative(kCanonicalRoot);
+    if (IsRelativeInsideRoot(rel)) {
         auto s = rel.wstring();
         std::replace(s.begin(), s.end(), L'\\', L'/');
         return s;
@@ -492,6 +497,20 @@ static void PreserveUntrustedConfig(const fs::path& cfgPath, const wchar_t* reas
     AppendLog(line);
 }
 
+// This build always writes UTF-8, but a hand-edited file saved as "ANSI" holds the wallpaper path
+// in the system code page. Rejecting it outright would drop the path, and the next save would then
+// erase it from the file for good; decoding it with the code page Notepad used is the only
+// reading that can still be right. Valid UTF-8 never reaches the fallback.
+static std::wstring DecodeIniPathValue(std::string_view v) {
+    if (auto wide = Utf8ToWide(v); !wide.empty()) return wide;
+    if (v.empty() || v.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return {};
+    const int len = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, v.data(), static_cast<int>(v.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, v.data(), static_cast<int>(v.size()), wide.data(), len)) return {};
+    return wide;
+}
+
 // Takes the file explicitly so the self-test can exercise parsing, decoding and the untrusted
 // path on throw-away files without touching the live settings.ini. The public entry point below
 // always passes GetConfigFile().
@@ -530,7 +549,15 @@ static bool LoadSettingsFromFile(const fs::path& cfgPath, AppSettings& s) {
         rest.remove_prefix(3);
     }
 
-    const bool hasPayload = rest.find_first_not_of(" \t\r\n") != std::string_view::npos;
+    // NUL counts as blank here: a file that holds nothing but NUL bytes (and whitespace) is what a
+    // power loss can leave behind when the size reached the disk but the data did not. It carries
+    // no setting at all, so loading defaults and letting the next save replace it loses nothing,
+    // whereas treating it as untrusted would block every save on every later start.
+    constexpr std::string_view kBlankBytes(" \t\r\n\0", 5);
+    const bool hasPayload = rest.find_first_not_of(kBlankBytes) != std::string_view::npos;
+    if (!hasPayload && rest.find('\0') != std::string_view::npos) {
+        AppendLog(L"SettingsStore: settings.ini held only NUL bytes (an interrupted write); using defaults.");
+    }
     size_t recognized = 0;
     while (!rest.empty()) {
         const size_t nl = rest.find('\n');
@@ -559,7 +586,7 @@ static bool LoadSettingsFromFile(const fs::path& cfgPath, AppSettings& s) {
         else if (k == "pauseOnBattery") s.pauseOnBattery = ParseBoolOrDefault(v, s.pauseOnBattery);
         else if (k == "activeWallpaper") {
             if (v.empty()) s.activeWallpaper.clear();
-            else if (auto path = Utf8ToWide(v); !path.empty() && path.find(L'\0') == std::wstring::npos) {
+            else if (auto path = DecodeIniPathValue(v); !path.empty() && path.find(L'\0') == std::wstring::npos) {
                 s.activeWallpaper = std::move(path);
             }
         }
@@ -747,6 +774,19 @@ struct LogFileState {
 };
 static LogFileState g_logState;
 
+// WideToUtf8() rejects the whole string on an unpaired surrogate. NTFS names may contain one, and
+// several log lines embed a file path, so a strict conversion would write an empty line exactly when
+// the path is the interesting part. A diagnostic only needs to stay readable: without
+// WC_ERR_INVALID_CHARS the conversion substitutes U+FFFD and is otherwise identical.
+static std::string LogTextToUtf8(std::wstring_view w) {
+    if (w.empty() || w.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string lossy(static_cast<size_t>(len), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), lossy.data(), len, nullptr, nullptr)) return {};
+    return lossy;
+}
+
 void AppendLog(const std::wstring& msg) {
     SrwLockGuard lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
@@ -803,7 +843,7 @@ void AppendLog(const std::wstring& msg) {
         ts, sizeof(ts), "[%04d-%02d-%02d %02d:%02d:%02d] ",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::string line;
-    const std::string body = WideToUtf8(msg);
+    const std::string body = LogTextToUtf8(msg);
     line.reserve(static_cast<size_t>(tsLen > 0 ? tsLen : 0) + body.size() + 1);
     if (tsLen > 0) line.append(ts, static_cast<size_t>(tsLen));
     line.append(body);
@@ -1030,7 +1070,13 @@ static int RunSettingsStoreSelfTest() {
         const fs::path outside = GetAppRoot().parent_path() / L"leapaper-selftest-outside.mp4";
         report.Check(fs::path(ToPortablePath(outside)).is_absolute(),
                      "a file outside the app root stays absolute");
+        const fs::path dotDotEscape = GetAppRoot() / L"data" / L".." / L".." / L"leapaper-selftest-outside.mp4";
+        report.Check(fs::path(ToPortablePath(dotDotEscape)).is_absolute(),
+                     "a path that leaves the app root through '..' is not stored as portable");
     }
+    report.Check(ToPortablePath(GetAppRoot() / L"data" / L"x" / L".." / L"wallpapers" / L"dots.mp4") ==
+                     L"data/wallpapers/dots.mp4",
+                 "a '..' that stays inside the app root is normalized away");
 
     // H. CleanInterruptedImports removes only the exact temporary shapes this build and the older
     //    builds produced, and never a user file or a directory.
@@ -1107,6 +1153,47 @@ static int RunSettingsStoreSelfTest() {
                  missingSettings.language == AppSettings{}.language,
                  "a missing settings file yields the compiled-in defaults");
     report.Check(!fs::exists(missingPath), "loading a missing configuration does not create the file");
+
+    // M. A file holding only NUL bytes (what a power loss can leave) carries no setting: defaults
+    //    are loaded and the file may be replaced, instead of blocking every later save.
+    const fs::path zeroPath = configDir / L"selftest-zero.ini";
+    report.Check(WriteRawTestFile(zeroPath, std::string(64, '\0')), "write the NUL-only fixture");
+    AppSettings zeroLoaded;
+    zeroLoaded.volume = -1;
+    report.Check(LoadSettingsFromFile(zeroPath, zeroLoaded) && zeroLoaded.volume == AppSettings{}.volume,
+                 "a NUL-only settings file loads defaults and stays writable");
+    std::string zeroWithJunk(64, '\0');
+    zeroWithJunk += "junk";
+    report.Check(WriteRawTestFile(zeroPath, zeroWithJunk), "write the NUL-and-junk fixture");
+    report.Check(!LoadSettingsFromFile(zeroPath, zeroLoaded), "NUL bytes plus unknown text stay untrusted");
+
+    // N. A wallpaper path that is not valid UTF-8 (an "ANSI" save) is decoded with the system code
+    //    page instead of being dropped. The expectation is computed with the same code page, so the
+    //    check holds on any runner (on a UTF-8 code page the bytes stay invalid and the path empty).
+    const std::string ansiValue = "data/wallpapers/\xC4\xE3.mp4";
+    std::wstring ansiExpected;
+    if (const int n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansiValue.data(),
+                                          static_cast<int>(ansiValue.size()), nullptr, 0); n > 0) {
+        ansiExpected.resize(static_cast<size_t>(n));
+        MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansiValue.data(), static_cast<int>(ansiValue.size()),
+                            ansiExpected.data(), n);
+    }
+    const fs::path ansiPath = configDir / L"selftest-ansi.ini";
+    report.Check(WriteRawTestFile(ansiPath, "activeWallpaper=" + ansiValue + "\nvolume=13\n"), "write the ANSI fixture");
+    AppSettings ansiLoaded;
+    report.Check(LoadSettingsFromFile(ansiPath, ansiLoaded) && ansiLoaded.volume == 13 &&
+                 ansiLoaded.activeWallpaper == ansiExpected,
+                 "a non-UTF-8 wallpaper path is decoded with the system code page");
+
+    // O. A log message with an unpaired surrogate (legal in an NTFS name) is still written.
+    std::wstring loneSurrogate = L"SettingsStore self-test lone surrogate ";
+    loneSurrogate.push_back(static_cast<wchar_t>(0xD800));
+    loneSurrogate += L" tail";
+    AppendLog(loneSurrogate);
+    logBytes.clear();
+    report.Check(ReadSmallTextFile(logPath, logBytes, 3) &&
+                 logBytes.find("self-test lone surrogate \xEF\xBF\xBD tail") != std::string::npos,
+                 "a log line with an unpaired surrogate keeps its text");
 
     if (report.failures != 0) {
         std::fprintf(stderr, "settings self-test: %d check(s) failed\n", report.failures);

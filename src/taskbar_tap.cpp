@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cwchar>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -297,6 +298,18 @@ static void ResolveIslandTargets(HWND islandHwnd, uint64_t& outTaskbarHwnd, uint
     outMonitorId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mon));
 }
 
+// True only when the island's root window is known and is not a taskbar. The IPC contract
+// already defines a taskbar island's root (ResolveIslandTargets) as the exact Shell_TrayWnd /
+// Shell_SecondaryTrayWnd HWND; an island without a resolvable window keeps the old behaviour.
+static bool IsKnownNonTaskbarIsland(HWND islandHwnd) {
+    if (!islandHwnd || !IsWindow(islandHwnd)) return false;
+    HWND root = GetAncestor(islandHwnd, GA_ROOT);
+    if (!root) root = islandHwnd;
+    wchar_t cls[64]{};
+    if (GetClassNameW(root, cls, ARRAYSIZE(cls)) <= 0) return false;
+    return wcscmp(cls, L"Shell_TrayWnd") != 0 && wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0;
+}
+
 static void ResolveMonitorAppearance(
     const leapaper::TapSharedState& st,
     uint64_t taskbarHwnd,
@@ -521,8 +534,11 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     // - Acrylic: 30.0px deep diffusion composited in-shader (CLSID_D2D1Flood + CLSID_D2D1Composite SOURCE_OVER)
     const float blurRadius = isAcrylic ? 30.0f : 5.0f;
     const UINT32 optMode   = isAcrylic ? D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED : D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED;
+    // nothrow: an allocation failure must surface as "no effect" instead of a C++ exception
+    // unwinding through Explorer's XAML/COM frames (std::terminate inside explorer.exe).
     ComPtr<BlurEffectNode> blurNode;
-    blurNode.Attach(new BlurEffectNode(CLSID_D2D1GaussianBlur));
+    blurNode.Attach(new (std::nothrow) BlurEffectNode(CLSID_D2D1GaussianBlur));
+    if (!blurNode) return nullptr;
     blurNode->AddProperty(MakeFloatProp(pv, blurRadius));
     blurNode->AddProperty(MakeUInt32Prop(pv, optMode));
     blurNode->AddProperty(MakeUInt32Prop(pv, D2D1_BORDER_MODE_HARD));
@@ -540,7 +556,8 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     blurNode.As(&blurSrc);
 
     ComPtr<BlurEffectNode> floodNode;
-    floodNode.Attach(new BlurEffectNode(CLSID_D2D1Flood));
+    floodNode.Attach(new (std::nothrow) BlurEffectNode(CLSID_D2D1Flood));
+    if (!floodNode) return nullptr;
     // CLSID_D2D1Flood forwards raw channels into D2D1_COMPOSITE_MODE_SOURCE_OVER, which expects premultiplied RGBA.
     if (darkFrost) {
         constexpr float a = 0.40f;
@@ -553,7 +570,8 @@ static ComPtr<WUC::ICompositionEffectFactory> CreateBackdropEffectFactory(
     floodNode.As(&floodSrc);
 
     ComPtr<BlurEffectNode> compFloodNode;
-    compFloodNode.Attach(new BlurEffectNode(CLSID_D2D1Composite));
+    compFloodNode.Attach(new (std::nothrow) BlurEffectNode(CLSID_D2D1Composite));
+    if (!compFloodNode) return nullptr;
     compFloodNode->AddProperty(MakeUInt32Prop(pv, D2D1_COMPOSITE_MODE_SOURCE_OVER));
     compFloodNode->AddSource(blurSrc);
     compFloodNode->AddSource(floodSrc);
@@ -686,15 +704,17 @@ public:
             // gone), which is also the only case where the claim can outlive this call.
             BeginUiWindowTeardown();
             ComPtr<IVisualTreeService3> vtsToUnadvise;
+            ComPtr<IXamlDiagnostics> diagToRelease;
             {
                 leapaper::SrwLockGuard lock(_mtx);
                 _handleToKey.clear();
                 vtsToUnadvise = std::move(_vts);
+                diagToRelease = std::move(_xamlDiag);
             }
             if (vtsToUnadvise) {
                 vtsToUnadvise->UnadviseVisualTreeChange(this);
             }
-            _xamlDiag.Reset();
+            diagToRelease.Reset();
             _site.Reset();
             {
                 leapaper::SrwLockGuard lock(_mtx);
@@ -721,28 +741,52 @@ public:
         _ownsSiteClaim = true;
 
         _site = pUnkSite;
-        pUnkSite->QueryInterface(IID_PPV_ARGS(&_xamlDiag));
+        // _xamlDiag is read by OnVisualTreeChange on every XAML UI thread, so it is published and
+        // retired under _mtx like _vts (a callback on another taskbar thread must never observe a
+        // ComPtr that SetSite is resetting at the same time).
+        ComPtr<IXamlDiagnostics> localDiag;
+        pUnkSite->QueryInterface(IID_PPV_ARGS(&localDiag));
         ComPtr<IVisualTreeService3> localVts;
         bool advised = false;
         if (SUCCEEDED(pUnkSite->QueryInterface(IID_PPV_ARGS(&localVts))) && localVts) {
-            if (!_xamlDiag) localVts.As(&_xamlDiag);
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                _vts = localVts;
-            }
+            if (!localDiag) localVts.As(&localDiag);
+        }
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            _xamlDiag = localDiag;
+            _vts = localVts;
+        }
+        if (localVts) {
             advised = SUCCEEDED(localVts->AdviseVisualTreeChange(this));
         }
 
-        if (!advised || !_xamlDiag || !StartWatcher()) {
+        if (!advised || !localDiag || !StartWatcher()) {
+            // AdviseVisualTreeChange starts replaying the live tree right away, so dispatch windows,
+            // registered entries (with kMsgApplyTapState already queued) and even a signalled ready
+            // event can exist by now. Tear
+            // them down exactly like SetSite(nullptr) does: block further applies, let each window
+            // clean up on its own thread, and keep the claim until they have acked. Dropping the
+            // claim right away would leave those windows applying overrides with no watcher left
+            // to restore them, and would pin this site (each window holds a reference) for good.
+            _detaching.store(true, std::memory_order_release);
+            ResetReadyEvent(); // a replayed BackgroundFill may already have signalled it
+            BeginUiWindowTeardown();
             ComPtr<IVisualTreeService3> vtsToUnadvise;
+            ComPtr<IXamlDiagnostics> diagToRelease;
             {
                 leapaper::SrwLockGuard lock(_mtx);
+                _handleToKey.clear();
                 vtsToUnadvise = std::move(_vts);
+                diagToRelease = std::move(_xamlDiag);
             }
             if (advised && vtsToUnadvise) vtsToUnadvise->UnadviseVisualTreeChange(this);
-            _xamlDiag.Reset();
+            diagToRelease.Reset();
             _site.Reset();
-            ReleaseSiteClaim();
+            {
+                leapaper::SrwLockGuard lock(_mtx);
+                _siteDetached = true;
+                if (_teardownWindows.empty()) ReleaseSiteClaim();
+            }
             // Every other abort path clears this latch; without it StartTapInitOnce() would refuse
             // to start another coordinator and the TAP could never attach again in this Explorer
             // session (the host keeps retrying the ready event forever).
@@ -879,7 +923,7 @@ public:
             return S_OK;
         }
 
-        if (mutationType != Add || !_xamlDiag) return S_OK;
+        if (mutationType != Add) return S_OK;
 
         const bool interestingName = element.Name &&
             (wcscmp(element.Name, L"BackgroundFill") == 0 ||
@@ -890,11 +934,15 @@ public:
             wcsstr(element.Type, L"TaskbarBackground") != nullptr;
         if (!interestingName && !interestingType) return S_OK;
 
-        ComPtr<IInspectable> insp;
-        if (FAILED(_xamlDiag->GetIInspectableFromHandle(element.Handle, &insp)) || !insp) return S_OK;
+        ComPtr<IXamlDiagnostics> xamlDiag;
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            xamlDiag = _xamlDiag;
+        }
+        if (!xamlDiag) return S_OK;
 
-        auto factories = GetUiFactoriesForCurrentThread();
-        auto* vth = factories ? factories->GetVth() : nullptr;
+        ComPtr<IInspectable> insp;
+        if (FAILED(xamlDiag->GetIInspectableFromHandle(element.Handle, &insp)) || !insp) return S_OK;
 
         ComPtr<WUXH::IDesktopWindowXamlSource> xamlSource;
         if (SUCCEEDED(insp.As(&xamlSource)) && xamlSource) {
@@ -903,6 +951,12 @@ public:
             if (SUCCEEDED(xamlSource.As(&nativeSource)) && nativeSource) {
                 nativeSource->get_WindowHandle(&islandHwnd);
             }
+            // Explorer hosts other system XAML islands on Windows.UI.Xaml besides the taskbar. Their
+            // content must not become a theme root (the icon style would force RequestedTheme on
+            // them and the entry would pin their tree), nor be walked on every (re)creation.
+            if (IsKnownNonTaskbarIsland(islandHwnd)) return S_OK;
+            auto factories = GetUiFactoriesForCurrentThread();
+            auto* vth = factories ? factories->GetVth() : nullptr;
             uint64_t tbHwnd = 0;
             uint64_t monId = 0;
             ResolveIslandTargets(islandHwnd, tbHwnd, monId);
@@ -922,6 +976,8 @@ public:
 
         ComPtr<WUX::IDependencyObject> depObj;
         if (SUCCEEDED(insp.As(&depObj)) && depObj) {
+            auto factories = GetUiFactoriesForCurrentThread();
+            auto* vth = factories ? factories->GetVth() : nullptr;
             const bool isContainer = element.Type &&
                 (wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
                  wcsstr(element.Type, L"TaskbarBackground") != nullptr);
@@ -941,6 +997,14 @@ public:
     }
 
     void ApplyCurrentOnUiThread(DWORD tid, WPARAM mode, int retryAttempt = 0) {
+        // A detaching or retired site only restores (its windows are already being torn down and
+        // restore everything in kMsgDestroyDispatch / kApplyRestoreAndDestroy). A kApplyNormal or
+        // busy-retry timer still queued ahead of that teardown would otherwise re-apply overrides
+        // a moment before they are restored, i.e. needless XAML writes into a tree being detached.
+        if (mode == kApplyNormal &&
+            (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire))) {
+            return;
+        }
         leapaper::TapSharedState st{};
         const auto state = mode == kApplyNormal ? ReadSharedStateEx(st) : ReadResult::Unavailable;
         // A writer still publishing a new configuration is not a restore request. Nothing was
@@ -2492,8 +2556,11 @@ public:
 
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
         ComPtr<LeapaperTapSite> site;
-        site.Attach(new LeapaperTapSite());
+        site.Attach(new (std::nothrow) LeapaperTapSite());
+        if (!site) return E_OUTOFMEMORY;
         return site->QueryInterface(riid, ppv);
     }
 
@@ -2533,6 +2600,11 @@ static DWORD WINAPI SingleAttemptThreadProc(LPVOID param) {
 }
 
 static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
+    // Hash this build's file here, off Explorer's UI thread: otherwise the first caller is the
+    // taskbar UI thread itself (AdviseVisualTreeChange replays the tree synchronously, and the
+    // first dispatch window registration / ready signal needs the hash), i.e. a full file read
+    // plus up to two 10 ms retry sleeps on the thread that draws the taskbar.
+    GetSelfTapHash();
     wchar_t selfPath[1024]{};
     DWORD selfLen = GetModuleFileNameW(g_hInst, selfPath, ARRAYSIZE(selfPath));
     if (selfLen == 0 || selfLen >= ARRAYSIZE(selfPath)) {
@@ -2551,8 +2623,10 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         return 0;
     }
 
+    // FARPROC -> void* -> typed pointer: the documented MSVC-compatible way to retype an export
+    // without -Wcast-function-type noise.
     auto initDiag = reinterpret_cast<PFN_InitializeXamlDiagnosticsEx>(
-        GetProcAddress(xamlMod, "InitializeXamlDiagnosticsEx"));
+        reinterpret_cast<void*>(GetProcAddress(xamlMod, "InitializeXamlDiagnosticsEx")));
     if (!initDiag) {
         if (loadedXaml) FreeLibrary(xamlMod);
         g_initStarted.store(false);
@@ -2662,8 +2736,10 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
         *ppv = nullptr;
         return CLASS_E_CLASSNOTAVAILABLE;
     }
+    *ppv = nullptr;
     ComPtr<TapClassFactory> factory;
-    factory.Attach(new TapClassFactory());
+    factory.Attach(new (std::nothrow) TapClassFactory());
+    if (!factory) return E_OUTOFMEMORY;
     return factory->QueryInterface(riid, ppv);
 }
 

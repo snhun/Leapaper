@@ -143,10 +143,38 @@ jobs:
           sed -i 's/\r$//' SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
+      - name: 确认版本标签未指向其他提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+          BUILT_SHA: ${{ github.sha }}
+        run: |
+          # The release action reuses an existing tag as is and replaces the assets of its release,
+          # so binaries built from this commit would be published under a tag naming other source.
+          set -euo pipefail
+          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" \
+            --jq "map(select(.ref == \"refs/tags/${TAG}\")) | .[0] // empty | .object.type + \" \" + .object.sha")
+          if [ -z "$ref" ]; then
+            echo "标签 ${TAG} 尚不存在，将在 ${BUILT_SHA} 上创建。"
+            exit 0
+          fi
+          type=${ref%% *}
+          sha=${ref#* }
+          if [ "$type" = "tag" ]; then
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha')
+          fi
+          if [ "$sha" != "$BUILT_SHA" ]; then
+            echo "::error::标签 ${TAG} 已指向 ${sha}，不是本次构建的提交 ${BUILT_SHA}；请换一个版本号，或确认后先删除该标签。"
+            exit 1
+          fi
+
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.build.outputs.version }}
+          # Without this a new tag is cut from the default branch head, which differs from the
+          # built commit when the run was started on another branch or main moved during the build.
+          target_commitish: ${{ github.sha }}
           name: 跃然壁纸 (Leapaper) v${{ needs.build.outputs.version }}
           draft: false
           prerelease: false

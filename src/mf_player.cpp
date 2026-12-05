@@ -73,13 +73,20 @@ static bool LoopTraceEnabled() {
 // failure of each call site once so the log explains a stale wallpaper.
 static void ReportDCompFailure(HRESULT hr, const wchar_t* op) {
     if (SUCCEEDED(hr)) return;
+    // One latch per call site (op is a string literal per site). A single shared latch meant one
+    // transient CreateSurfaceFromHandle failure silenced the later Commit failures that actually
+    // explain a stale desktop.
     static SRWLOCK lock = SRWLOCK_INIT;
-    static bool reported = false;
+    static const wchar_t* reported[8]{};
     bool log = false;
     AcquireSRWLockExclusive(&lock);
-    if (!reported) {
-        reported = true;
-        log = true;
+    for (const wchar_t*& slot : reported) {
+        if (slot == op) break;
+        if (!slot) {
+            slot = op;
+            log = true;
+            break;
+        }
     }
     ReleaseSRWLockExclusive(&lock);
     if (log) {
@@ -895,6 +902,9 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     hr = factory->CreateInstance(0, attrs.Get(), &baseEngine);
     if (FAILED(hr) || FAILED(baseEngine.As(&_engineEx))) {
         AppendLog(L"IMFMediaEngineEx creation failed.");
+        // A created engine must be shut down before its last release (it holds the callback and
+        // worker queues); TearDown() only knows about _engineEx.
+        if (baseEngine) baseEngine->Shutdown();
         return failInit();
     }
 
@@ -959,6 +969,18 @@ bool MediaFoundationPlayer::RetargetComposition(HWND newHostHwnd) {
 
     _hostHwnd = newHostHwnd;
     if (_notify) _notify->Attach(newHostHwnd);
+    // While the old host was being destroyed (Explorer restart) the engine kept running, and any
+    // LOADEDMETADATA / FIRSTFRAMEREADY raised in that window was dropped or died in the old queue.
+    // Both are one-shot per source, so without them the wallpaper would stay "loading" for good
+    // (never confirmed, no loop marker, no crop probe). Re-derive them from the engine state; both
+    // handlers re-check that state and are idempotent, so a duplicate with a late real event is harmless.
+    const USHORT readyState = _engineEx->GetReadyState();
+    if (_hasVideo.load() && !_metadataReady && readyState >= MF_MEDIA_ENGINE_READY_HAVE_METADATA) {
+        PostMessageW(newHostHwnd, WM_MF_META_READY, 0, 0);
+    }
+    if (_hasVideo.load() && !_presentedFrame.load() && readyState >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA) {
+        PostMessageW(newHostHwnd, WM_MF_BIND_SURFACE, 0, 0);
+    }
     // Retarget pending and running probes. If the result was already posted to a destroyed
     // HWND, consumption below recovers it from shared state without waiting for a new probe.
     if (_cropState) {
@@ -1060,7 +1082,10 @@ void MediaFoundationPlayer::OnPlaybackError() {
     ComPtr<IMFMediaError> error;
     if (SUCCEEDED(_engineEx->GetError(&error)) && error && error->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR) {
         _sourceFailed.store(true);
-        AppendLog(L"Media Foundation playback error code: " + std::to_wstring(error->GetErrorCode()));
+        // The extended HRESULT is what tells a missing codec from a corrupt file or a decoder/GPU
+        // failure; the 1..4 error code alone cannot.
+        AppendLog(L"Media Foundation playback error code: " + std::to_wstring(error->GetErrorCode()) +
+                  L", hr=" + std::to_wstring(static_cast<unsigned long>(error->GetExtendedErrorCode())));
     }
 }
 
@@ -1296,6 +1321,11 @@ void MediaFoundationPlayer::SyncAudioStreamSelection() {
 void MediaFoundationPlayer::OnMetadataReady() {
     if (!_engineEx || !_hasVideo.load()) return;
     if (!_engineEx->HasVideo()) {
+        // A LOADEDMETADATA that was already in flight for the replaced source (quick switch, or the
+        // old engine during a rebuild) can arrive after SetSource(); the new source then still
+        // reports HAVE_NOTHING and therefore no video. Only a source whose metadata really loaded
+        // may be declared video-less, otherwise a stale event pauses and fails a healthy wallpaper.
+        if (_engineEx->GetReadyState() < MF_MEDIA_ENGINE_READY_HAVE_METADATA) return;
         _engineEx->Pause();
         _sourceFailed.store(true);
         return;
@@ -1507,9 +1537,9 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
     if (paused) {
         CancelLoopMarker();
         if (_engineEx) _engineEx->Pause();
-        // Pausing is also the moment the desktop stops being redrawn, so return the driver's
-        // internal caches now; the idle path used to do this only on lock/sleep.
-        TrimGpuMemory();
+        // No Trim here: the host owns the trim policy (5 s debounced timer after any pause,
+        // immediate on lock/sleep). Trimming on every pause defeated that debounce, so rapid
+        // auto-pause/resume (maximize/restore) made the driver re-allocate on each resume.
         return;
     }
     if (_appShutdown.load()) return;
@@ -1524,7 +1554,7 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
         RecoverIfDeviceLost();
         return;
     }
-    if (!_engineEx || !_hasVideo.load()) return;  // no source loaded yet: LoadFile applies autoplay
+    if (!_hasVideo.load()) return;  // no source loaded yet: LoadFile applies autoplay
     // A pause that landed on the last frame can leave the engine ended; resuming then has to start
     // a new cycle explicitly, otherwise the wallpaper stays frozen on that frame forever. One state
     // query per resume, and only an ended engine pays for the seek.

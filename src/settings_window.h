@@ -64,6 +64,7 @@ private:
     void RecreateFonts();
     void RebuildThemeBrushes();
     void ReleaseGdiObjects();
+    void ReleaseThemeObjects();   // the brushes/pens RebuildThemeBrushes() owns
     void ResetChildHandles();
 
     void LayoutAllControls();   // recompute metrics for the current text/DPI, then apply them
@@ -85,10 +86,9 @@ private:
     void UpdateTaskbarControlStates();
     void PaintCards(HDC hdc);
     void DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UINT itemState);
-    // Non-const: the field outline pen is cached in FieldStrokePen() so the paint path allocates
-    // no GDI objects while nothing changes.
-    void PaintComboField(HWND combo, HDC hdc);
-    HPEN FieldStrokePen(COLORREF color, int width);
+    // The field outline pens are built with the theme (RebuildThemeBrushes), so painting allocates
+    // no GDI objects.
+    void PaintComboField(HWND combo, HDC hdc) const;
     void RefreshLibrary();
     // Queue work that must not run inside a control's own notification (see kMsgDeferred).
     void RequestDeferred(UINT work);
@@ -113,9 +113,9 @@ private:
     HPEN _disabledCheckPen = nullptr;  // check-mark stroke inside disabled checkboxes
     HPEN _glyphPen = nullptr;          // soft glyphs: the combo chevron and other secondary marks
     HPEN _disabledGlyphPen = nullptr;  // dimmed combo chevron for disabled pickers
-    HPEN _fieldStrokePen = nullptr;    // cached combo-field outline; see FieldStrokePen()
-    COLORREF _fieldStrokeColor = 0;
-    int _fieldStrokeWidth = 0;
+    HPEN _fieldPen = nullptr;          // combo-field outline wider than 1px (high DPI); see PaintComboField()
+    HPEN _fieldHotPen = nullptr;       // same, under the pointer
+    HPEN _fieldDisabledPen = nullptr;  // same, disabled picker
     bool _isDark = false;
     bool _syncing = false;
     bool _inListNotify = false;    // a library-list notification is in flight: rebuilding the rows here is unsafe

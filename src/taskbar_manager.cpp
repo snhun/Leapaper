@@ -140,7 +140,13 @@ bool TaskbarManager::InitTapIpc() {
     _tapSrcDllPath = GetAppRoot() / L"LeapaperTaskbarTAP.dll";
     _tapDllHash = ComputeFileFnv64(_tapSrcDllPath.c_str());
     if (_tapDllHash == 0) {
-        AppendLog(L"TaskbarManager: could not read the adjacent LeapaperTaskbarTAP.dll.");
+        // Every ResetState() and every keep-alive retry lands here while the DLL is missing, so an
+        // unguarded log line repeated for the rest of the session. Report it once, like the IPC
+        // failures below; a later successful InitTapIpc() re-arms the report.
+        if (!_tapIpcFailureLogged) {
+            _tapIpcFailureLogged = true;
+            AppendLog(L"TaskbarManager: could not read the adjacent LeapaperTaskbarTAP.dll.");
+        }
         return false;
     }
     // Everything the TAP needs travels through this mapping and its events, so a failure here means
@@ -396,9 +402,12 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         }
 
         if (arg->waitOldRetire && arg->dupRestoredEvt && arg->dupStopEvt && !isStale()) {
-            // The restored event is manual-reset and stays signaled after the first retire, so it
-            // must be cleared here or every later wait returns at once and never waits for anything.
-            ResetEvent(arg->dupRestoredEvt);
+            // Do not reset the restored event here: InitTapIpc() cleared it before the one-shot
+            // wake-up in PushTapState(), which has already gone out by now, so a signaled state
+            // means the older build finished its retire while the DLL was being staged. Resetting
+            // it dropped exactly that acknowledgement and forced the full timeout. Only the retire
+            // paths of a TAP signal this session-less event, and the wait is one-shot per IPC
+            // session (see EnsureXamlTapAttached), so a stale signal cannot leak into later waits.
             // Give any retiring older TAP DLL build time to restore & unadvise before hot-swapping.
             HANDLE retireHandles[2]{ arg->dupStopEvt, arg->dupRestoredEvt };
             if (WaitForMultipleObjects(2, retireHandles, FALSE, 1000) == WAIT_OBJECT_0 || isStale()) {
@@ -424,7 +433,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             finishToken();
             return 0;
         }
-        auto hookProc = reinterpret_cast<HOOKPROC>(GetProcAddress(hTap, "LeapaperTapHookProc"));
+        auto hookProc = reinterpret_cast<HOOKPROC>(reinterpret_cast<void*>(GetProcAddress(hTap, "LeapaperTapHookProc")));
         if (!hookProc) {
             FreeLibrary(hTap);
             arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
@@ -541,6 +550,15 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, PublishPolicy publ
     arg->attachToken = newToken;
     arg->waitOldRetire = _tapIpcExisted || _tapLegacyUpdateEvt != nullptr || _tapPreviousUpdateEvt != nullptr;
     _tapIpcExisted = false;
+    if (_tapPreviousNotified) {
+        // The older build is woken exactly once per IPC session (PushTapState), and this worker is
+        // the one that waits for its retire. Keeping the handles only made every later attach
+        // (Explorer restart, lost site, keep-alive retries) sit out the full 1 s retire timeout
+        // for a TAP that no longer exists: our own TAP creates the legacy event too, so it is
+        // present whenever the host started next to a live TAP.
+        if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
+        if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
+    }
     HANDLE curProc = GetCurrentProcess();
     if (_tapStopEvt) DuplicateHandle(curProc, _tapStopEvt, curProc, &arg->dupStopEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
     if (_tapReadyEvt) DuplicateHandle(curProc, _tapReadyEvt, curProc, &arg->dupReadyEvt, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -1093,9 +1111,15 @@ void TaskbarManager::TickKeepAlive() {
     if (!NeedsKeepAliveTimer()) return;
     // A slow tick is the only recovery chance left once the retry budget is exhausted, so relax
     // it by one step here to let SyncExplorerTapState() attempt an attach again.
-    if (!IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire)) &&
-        _tapCtx->consecutiveFailures.load(std::memory_order_acquire) >= 5u) {
-        _tapCtx->consecutiveFailures.fetch_sub(1, std::memory_order_acq_rel);
+    if (!IsTapAttachedFor(_tapCtx->tapExplorerPid.load(std::memory_order_acquire))) {
+        // An attach worker started from a non-throttled path (ResetState) can store 0 between the
+        // test and the update; a plain fetch_sub would then wrap the counter to 0xFFFFFFFF, which
+        // SyncExplorerTapState() treats as "budget spent" forever. Only decrement what we saw.
+        auto& failures = _tapCtx->consecutiveFailures;
+        uint32_t observed = failures.load(std::memory_order_acquire);
+        if (observed >= 5u) {
+            failures.compare_exchange_strong(observed, observed - 1u, std::memory_order_acq_rel);
+        }
     }
     if (SyncExplorerTapState(true)) return;
 
@@ -1509,8 +1533,12 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     }
     if (!_config.dynamicMaximized && !_config.dynamicStart) return;
 
-    HWND rootHwnd = (hwnd && IsWindow(hwnd)) ? GetAncestor(hwnd, GA_ROOT) : hwnd;
-    if (!rootHwnd) rootHwnd = hwnd;
+    // Only the maximized-window tracking needs the root window. Resolving it lazily keeps the
+    // Start-only configuration (global SHOW/HIDE/CLOAK/DESTROY hooks) from paying for it per event.
+    const auto resolveRoot = [hwnd]() {
+        HWND root = (hwnd && IsWindow(hwnd)) ? GetAncestor(hwnd, GA_ROOT) : hwnd;
+        return root ? root : hwnd;
+    };
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
         if (_config.dynamicStart) {
@@ -1530,6 +1558,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
             }
         }
         if (_config.dynamicMaximized) {
+            const HWND rootHwnd = resolveRoot();
             if (rootHwnd && IsDesktopShellWindow(rootHwnd)) {
                 ScanMaximizedWindows();
                 RefreshAllAttributes(true);
@@ -1586,6 +1615,7 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     }
 
     if (!_config.dynamicMaximized) return;
+    const HWND rootHwnd = resolveRoot();
 
     switch (event) {
     case EVENT_OBJECT_HIDE:
