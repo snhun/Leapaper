@@ -8,6 +8,8 @@ namespace leapaper {
 
 // Short-lived helper entry point invoked via `Leapaper.exe --pick-video <ownerHwndHex> <lang>`
 // so GetOpenFileNameW's Explorer/OneDrive/Shell extensions never remain resident in the main process.
+// Returns 1 before creating any UI when stdout was not plumbed through (the chosen path could not be
+// delivered) or when the owner window is null/gone; 0 only after the path was written to stdout.
 int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref);
 
 class SettingsWindow {
@@ -83,8 +85,14 @@ private:
     void UpdateTaskbarControlStates();
     void PaintCards(HDC hdc);
     void DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UINT itemState);
-    void PaintComboField(HWND combo, HDC hdc) const;
+    // Non-const: the field outline pen is cached in FieldStrokePen() so the paint path allocates
+    // no GDI objects while nothing changes.
+    void PaintComboField(HWND combo, HDC hdc);
+    HPEN FieldStrokePen(COLORREF color, int width);
     void RefreshLibrary();
+    // Queue work that must not run inside a control's own notification (see kMsgDeferred).
+    void RequestDeferred(UINT work);
+    void RunDeferredWork();
     void OnChooseVideo();
     void OnCheckCodecs();
     void OnInstallCodecs();
@@ -105,8 +113,13 @@ private:
     HPEN _disabledCheckPen = nullptr;  // check-mark stroke inside disabled checkboxes
     HPEN _glyphPen = nullptr;          // soft glyphs: the combo chevron and other secondary marks
     HPEN _disabledGlyphPen = nullptr;  // dimmed combo chevron for disabled pickers
+    HPEN _fieldStrokePen = nullptr;    // cached combo-field outline; see FieldStrokePen()
+    COLORREF _fieldStrokeColor = 0;
+    int _fieldStrokeWidth = 0;
     bool _isDark = false;
     bool _syncing = false;
+    bool _inListNotify = false;    // a library-list notification is in flight: rebuilding the rows here is unsafe
+    UINT _deferred = 0;            // DeferredWork bits waiting for the next message-loop iteration
     bool _inModalDialog = false;
     bool _closeAfterModal = false;  // WM_CLOSE arrived while the picker was modal: close once it returns
     HANDLE _pickerProcess = nullptr;
@@ -133,6 +146,7 @@ private:
     int _libraryActiveIdx = -1;
     int _listItemH = 0;           // measured height of one library row at the current font/DPI
     CodecCheckResult _lastCodecResult;
+    bool _codecInstallLaunched = false;  // an installer chain was started; stays off until a re-check
 
     HWND _lblStatus = nullptr, _lblLang = nullptr, _cmbLang = nullptr;
     HWND _lblSecWp = nullptr, _lblCurWp = nullptr, _btnImport = nullptr, _btnPause = nullptr, _btnOpenDir = nullptr;

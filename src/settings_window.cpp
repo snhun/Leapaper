@@ -178,14 +178,24 @@ bool IsOwnerDrawComboId(int id) {
 // WM_COMMAND/WM_HSCROLL ignore input while the window re-reads the controller, so the flag must be
 // released on every exit path: an exception thrown by the refresh would otherwise leave the page
 // silently dropping every later control change. The previous value is restored, so a nested sync
-// keeps the outer guard in place.
-struct SyncingScope {
-    explicit SyncingScope(bool& target) : flag(target), wasSet(target) { flag = true; }
-    ~SyncingScope() { flag = wasSet; }
-    SyncingScope(const SyncingScope&) = delete;
-    SyncingScope& operator=(const SyncingScope&) = delete;
+// keeps the outer guard in place. The same guard marks a library-list notification in flight.
+struct ScopedFlag {
+    explicit ScopedFlag(bool& target) : flag(target), wasSet(target) { flag = true; }
+    ~ScopedFlag() { flag = wasSet; }
+    ScopedFlag(const ScopedFlag&) = delete;
+    ScopedFlag& operator=(const ScopedFlag&) = delete;
     bool& flag;
     bool wasSet;
+};
+
+// Work that must not run inside a control's own notification. Refilling a combo box's item list
+// from its CBN_SELCHANGE handler, or resetting a list box's rows from its LBN_SELCHANGE handler,
+// pulls the content out from under the control that is still unwinding that notification. The same
+// work is harmless one message-loop iteration later, so it is replayed through this posted message.
+constexpr UINT kMsgDeferred = WM_APP + 0x4B;   // private to the settings window class
+enum DeferredWork : UINT {
+    kDeferLibraryRefresh = 1u,   // the library rows no longer match the controller
+    kDeferApplyLanguage  = 2u,   // a language picked in the combo still has to reach the controller
 };
 
 } // namespace
@@ -216,6 +226,8 @@ void SettingsWindow::ReleaseGdiObjects() {
     if (_disabledCheckPen) { DeleteObject(_disabledCheckPen); _disabledCheckPen = nullptr; }
     if (_glyphPen)         { DeleteObject(_glyphPen);         _glyphPen = nullptr; }
     if (_disabledGlyphPen) { DeleteObject(_disabledGlyphPen); _disabledGlyphPen = nullptr; }
+    if (_fieldStrokePen)   { DeleteObject(_fieldStrokePen);   _fieldStrokePen = nullptr; }
+    _fieldStrokeWidth = 0;
 }
 
 COLORREF SettingsWindow::BgColor() const {
@@ -1213,7 +1225,25 @@ void SettingsWindow::DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UIN
     SelectObject(hdc, oldPen);
 }
 
-void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
+// The field outline is redrawn on every scroll step and on every focus/hover change. At high DPI the
+// hairline is 2px wide, which the stock DC_PEN cannot draw, so this used to create and destroy a pen
+// inside each paint. One cached pen, recreated only when the requested colour or width changes,
+// removes that allocation churn from the hot path: a scroll repaint of the page reuses it.
+HPEN SettingsWindow::FieldStrokePen(COLORREF color, int width) {
+    if (_fieldStrokePen && _fieldStrokeWidth == width && _fieldStrokeColor == color) return _fieldStrokePen;
+    if (_fieldStrokePen) {
+        DeleteObject(_fieldStrokePen);
+        _fieldStrokePen = nullptr;
+    }
+    if (HPEN pen = CreatePen(PS_SOLID, width, color)) {
+        _fieldStrokePen = pen;
+        _fieldStrokeColor = color;
+        _fieldStrokeWidth = width;
+    }
+    return _fieldStrokePen;
+}
+
+void SettingsWindow::PaintComboField(HWND combo, HDC hdc) {
     if (!combo || !hdc) return;
     RECT rc{};
     if (!GetClientRect(combo, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return;
@@ -1242,13 +1272,13 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
     const int radius = S(6);
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
     SetDCBrushColor(hdc, fill);
-    HPEN ownedStrokePen = (penW > 1) ? CreatePen(PS_SOLID, penW, stroke) : nullptr;
-    HGDIOBJ oldPen = SelectObject(hdc, ownedStrokePen ? static_cast<HGDIOBJ>(ownedStrokePen) : GetStockObject(DC_PEN));
-    if (!ownedStrokePen) SetDCPenColor(hdc, stroke);
+    // penW == 1 keeps the stock DC_PEN (no owned object); wider hairlines come from the cached pen.
+    HPEN strokePen = (penW > 1) ? FieldStrokePen(stroke, penW) : nullptr;
+    HGDIOBJ oldPen = SelectObject(hdc, strokePen ? static_cast<HGDIOBJ>(strokePen) : GetStockObject(DC_PEN));
+    if (!strokePen) SetDCPenColor(hdc, stroke);
     RoundRect(hdc, rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset, radius, radius);
     SelectObject(hdc, oldPen);
     SelectObject(hdc, oldBrush);
-    if (ownedStrokePen) DeleteObject(ownedStrokePen);
 
     const HFONT font = (combo == _cmbLang) ? _fontSmall : _fontRegular;
     HGDIOBJ oldFont = font ? SelectObject(hdc, font) : nullptr;
@@ -1329,7 +1359,7 @@ void SettingsWindow::SyncStatusOnly() {
 void SettingsWindow::SyncFromController(bool refreshLibrary) {
     if (!_hwnd || !IsWindow(_hwnd) || !_app) return;
     if (_sessionEnding) return;
-    SyncingScope syncing(_syncing);
+    ScopedFlag syncing(_syncing);
     const auto& s = _app->Settings();
 
     SetCheckState(_chkMute, s.mute);
@@ -1380,16 +1410,28 @@ void SettingsWindow::UpdateCodecStatusLabel() {
         setInstallEnabled(_btnInstallCodec, false);
         return;
     }
+    if (!_lastCodecResult.hasMissing()) {
+        SetTextIfChanged(_lblCodecStatus, Tr("CodecUnavailable", lang));
+        setInstallEnabled(_btnInstallCodec, false);
+        return;
+    }
+    if (_codecInstallLaunched) {
+        SetTextIfChanged(_lblCodecStatus, Tr("CodecInstalling", lang));
+        setInstallEnabled(_btnInstallCodec, false);
+        return;
+    }
     std::wstring text = Tr("CodecMissingPrefix", lang);
     bool first = true;
     for (const auto& c : _lastCodecResult.codecs) {
-        if (!c.installed) {
+        if (c.detected && !c.installed) {
             if (!first) text += L", ";
             text += c.name;
             first = false;
         }
     }
     SetTextIfChanged(_lblCodecStatus, text.c_str());
+    // Both installers are one-shot chains (winget / Store pages): once one was started the button
+    // stays off until the user probes again, so a second click cannot queue duplicate installers.
     setInstallEnabled(_btnInstallCodec, true);
 }
 
@@ -1410,7 +1452,6 @@ void SettingsWindow::ApplyLocalization() {
         SetComboSelection(_cmbTbIconStyle, std::clamp(s.taskbarIconStyle, 0, 2));
         return;
     }
-    _appliedLang = lang;
 
     SetWindowTextW(_hwnd, Tr("SettingsTitle", lang));
     SetWindowTextW(_lblLang, Tr("LangLabel", lang));
@@ -1459,10 +1500,40 @@ void SettingsWindow::ApplyLocalization() {
     LayoutAllControls();
     // The new labels have different metrics; keep the keyboard focus inside the visible viewport.
     if (HWND focus = GetFocus(); focus && IsChild(_hwnd, focus)) EnsureControlVisible(focus);
+    // Recorded last: a throw part-way through leaves _appliedLang stale, so the next sync re-runs the
+    // whole pass instead of leaving the page half-translated until it is closed and reopened.
+    _appliedLang = lang;
+}
+
+void SettingsWindow::RequestDeferred(UINT work) {
+    if (_deferred & work) return;   // one posted message carries every pending kind
+    _deferred |= work;
+    // If the post fails there is no next iteration to replay it on; drop the bit so a later
+    // RequestDeferred() can queue the work again instead of being blocked by a stale flag.
+    if (!_hwnd || !IsWindow(_hwnd) || !PostMessageW(_hwnd, kMsgDeferred, 0, 0)) _deferred &= ~work;
+}
+
+void SettingsWindow::RunDeferredWork() {
+    // Taken out first: anything requested from inside these calls queues a fresh message instead of
+    // being cleared with the batch we are running now.
+    const UINT work = std::exchange(_deferred, 0u);
+    if ((work & kDeferApplyLanguage) && _app && !_sessionEnding && _hwnd && IsWindow(_hwnd)) {
+        _app->ApplySettingsChanged(true);
+    }
+    if (work & kDeferLibraryRefresh) RefreshLibrary();
 }
 
 void SettingsWindow::RefreshLibrary() {
     if (!_hwnd || !_listLib || !_app || _sessionEnding) return;
+    if (_inListNotify) {
+        // LBN_SELCHANGE/LBN_DBLCLK is still unwinding inside the list box, which keeps working with
+        // the row it just reported; LB_RESETCONTENT/LB_ADDSTRING here would free those rows (and the
+        // _libraryFiles entry ApplyWallpaper() is reading) underneath it. Replay the rebuild on the
+        // next message-loop iteration instead. Behaviour is unchanged: nothing visible happens in
+        // between except that the rows settle one message later.
+        RequestDeferred(kDeferLibraryRefresh);
+        return;
+    }
     std::vector<fs::path> files = ListLocalWallpapers();
     const auto active = ResolvePortablePath(_app->Settings().activeWallpaper);
 
@@ -1545,13 +1616,20 @@ std::wstring PickVideoFile(HWND owner, const std::wstring& lang) {
 } // namespace
 
 int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref) {
+    // This helper exists to hand exactly one path back over the stdout pipe it was started with, so
+    // a missing pipe or a dead owner window means the dialog must not appear at all: it used to pop
+    // an ownerless dialog whose selection the parent could never read, leaving the user with a window
+    // that did nothing. Both checks run before any UI, and both report a plain failure.
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!output || output == INVALID_HANDLE_VALUE || GetFileType(output) != FILE_TYPE_PIPE) return 1;
+    if (!ownerHwnd || !IsWindow(ownerHwnd)) return 1;
+
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(coHr)) return 1;
-    const auto path = PickVideoFile(IsWindow(ownerHwnd) ? ownerHwnd : nullptr, langPref);
+    const auto path = PickVideoFile(ownerHwnd, langPref);
     const auto utf8 = WideToUtf8(path);
-    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD written = 0;
-    const bool ok = !utf8.empty() && output && output != INVALID_HANDLE_VALUE &&
+    const bool ok = !utf8.empty() &&
                     WriteFile(output, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) &&
                     written == utf8.size();
     CoUninitialize();
@@ -1661,20 +1739,30 @@ void SettingsWindow::OnChooseVideo() {
     if (!chosenPath.empty() && chosenPath.find(L'\0') == std::wstring::npos) {
         _app->ImportWallpaper(fs::path(chosenPath));
     }
-    if (closeWhenDone && _hwnd && IsWindow(_hwnd)) DestroyWindow(_hwnd);
+    if (closeWhenDone && _hwnd && IsWindow(_hwnd)) SendMessageW(_hwnd, WM_CLOSE, 0, 0);
 }
 
 void SettingsWindow::OnCheckCodecs() {
     if (!_hwnd || !_app || _sessionEnding) return;
+    _codecInstallLaunched = false;  // a fresh probe is what re-arms the installer button
     _lastCodecResult = CheckVideoCodecs();
     UpdateCodecStatusLabel();
 }
 
 void SettingsWindow::OnInstallCodecs() {
     if (!_hwnd || !_app || _sessionEnding) return;
-    if (_lastCodecResult.codecs.empty() || _lastCodecResult.allInstalled()) return;
+    if (_codecInstallLaunched || !_lastCodecResult.hasMissing()) return;
     SetWindowTextW(_lblCodecStatus, Tr("CodecInstalling", _app->Settings().language));
-    InstallMissingCodecs(_lastCodecResult);
+    _codecInstallLaunched = true;
+    if (IsCtrlEnabled(_btnInstallCodec)) EnableWindow(_btnInstallCodec, FALSE);
+    try {
+        _codecInstallLaunched = InstallMissingCodecs(_lastCodecResult);
+    } catch (...) {
+        _codecInstallLaunched = false;
+        UpdateCodecStatusLabel();
+        throw;
+    }
+    UpdateCodecStatusLabel();
 }
 
 void SettingsWindow::ResetChildHandles() {
@@ -1696,6 +1784,12 @@ void SettingsWindow::ResetChildHandles() {
     // and closed by OnChooseVideo's wait loop, so only the tracking pointer is dropped here.
     _pickerProcess = nullptr;
     _closeAfterModal = false;
+    // Deferred bits belong to the window that posted them: a message queued for the old HWND is
+    // discarded when it is destroyed, so keeping the bits here would silently swallow the next
+    // request of the same kind on a recreated window.
+    _inListNotify = false;
+    _deferred = 0;
+    _codecInstallLaunched = false;
     _fontIsZh = false;
     _listItemH = 0;
     _plan = LayoutPlan{};
@@ -1795,6 +1889,22 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
         if (IsClassName(hwnd, L"ComboBox") || IsClassName(hwnd, TRACKBAR_CLASSW)) {
             SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wParam, lParam);
             return 0;
+        }
+        // A library list that already shows every row has nothing of its own to scroll; swallowing
+        // the wheel there left the page unable to scroll while the pointer sat on the list box.
+        if (IsClassName(hwnd, L"ListBox")) {
+            RECT client{};
+            const LRESULT rows = SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
+            const int itemH = (self->_listItemH > 0)
+                                  ? self->_listItemH
+                                  : static_cast<int>(SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0));
+            // Only when the box really has hidden rows of its own does it keep the wheel.
+            const bool canScroll = GetClientRect(hwnd, &client) && rows > 0 && itemH > 0 &&
+                                   rows * itemH > static_cast<LRESULT>(client.bottom - client.top);
+            if (!canScroll) {
+                SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wParam, lParam);
+                return 0;
+            }
         }
         break;
 
@@ -1906,6 +2016,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         CreateControls();
         return 0;
 
+    case kMsgDeferred: {
+        // Replayed work that could not run inside a control notification (see RequestDeferred).
+        RunDeferredWork();
+        return 0;
+    }
+
     case WM_ERASEBKGND:
         return 1;
 
@@ -1924,9 +2040,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 
     case WM_KEYDOWN:
-        // The window keeps focus only when no control can take it; Esc must still close the page.
+        // The window keeps focus only when no control can take it; Esc must still close the page,
+        // and it goes through WM_CLOSE exactly like the controls' Esc so there is one close path.
         if (wParam == VK_ESCAPE && !_inModalDialog && !_sessionEnding) {
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
         break;
@@ -2204,6 +2321,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     const fs::path curActive = ResolvePortablePath(_app->Settings().activeWallpaper);
                     std::error_code eqEc;
                     if (retryNeeded || curActive.empty() || !fs::equivalent(curActive, _libraryFiles[idx], eqEc)) {
+                        // Applying pushes a fresh library back through SyncFromController(), and the
+                        // row being applied is a reference into _libraryFiles: neither may be
+                        // rebuilt while the list box is still unwinding this notification.
+                        ScopedFlag inList(_inListNotify);
                         _app->ApplyWallpaper(_libraryFiles[idx]);
                     }
                 }
@@ -2297,7 +2418,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (code == CBN_SELCHANGE) {
                 const int sel = (int)SendMessageW(_cmbLang, CB_GETCURSEL, 0, 0);
                 _app->Settings().language = (sel == 1) ? L"zh-CN" : (sel == 2 ? L"en-US" : L"system");
-                _app->ApplySettingsChanged(true);
+                // Re-localizing refills this very combo (CB_RESETCONTENT/CB_ADDSTRING), which must
+                // not happen inside the CBN_SELCHANGE notification the combo is still processing;
+                // the controller applies the new language on the next message-loop iteration.
+                RequestDeferred(kDeferApplyLanguage);
             }
             break;
         default:
@@ -2320,6 +2444,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             _closeAfterModal = true;
             return 0;
         }
+        // A language picked in the combo waits for a posted message; run it before the window (and
+        // with it the queued message) is destroyed, so the choice is still persisted.
+        RunDeferredWork();
         DestroyWindow(hwnd);
         return 0;
 

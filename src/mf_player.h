@@ -52,13 +52,23 @@ public:
     void OnResize();
     void TrimGpuMemory();
     void Shutdown();
+    // Idle variant of Shutdown(): drops the current source, its remembered path and the GPU/Media
+    // Foundation pipeline while the player stays reusable - _appShutdown is never latched. The next
+    // Initialize()/LoadFile() starts from a clean pipeline, and because _currentPath is cleared no
+    // later rebuild or host re-attach can restore the source the caller has just dropped. Use this
+    // for "give the resources back, keep running" (failed source, startup without playback);
+    // Shutdown() stays reserved for real application exit.
+    void ClearSource();
 
     // Read-only status for callers that must wait for real output before touching system state.
     // Both are per-load and thread-safe; semantics are documented in mf_player.cpp.
     bool HasPresentedFrame() const;
     bool IsSourceFailed() const;
+    // Query on the host thread from the low-rate watchdog; no pipeline work happens here.
+    bool NeedsPipelineRecovery() const;
 
 private:
+    bool HasLostDevice() const;
     bool RecoverIfDeviceLost();
     bool RetargetComposition(HWND newHostHwnd);
     bool RebuildPipeline(HWND hostHwnd);

@@ -89,6 +89,10 @@ private:
     bool InitTapIpc();
     void ShutdownTapIpc();
     void ReapAttachThreads();
+    // Bounded wait for in-flight attach workers, then close their handles. Returns false when the
+    // budget expired with a worker still running: the caller proceeds anyway, because workers own
+    // duplicated handles and never dereference this manager.
+    bool WaitForAttachWorkers(DWORD budgetMs);
     void EnsureTapReadyEventForPid(DWORD explorerPid);
     bool IsTapAttachedFor(DWORD explorerPid) const;
     // Whether a call pushes the current style into the shared state before the attach attempt.
@@ -156,6 +160,7 @@ private:
     uint32_t _tapForceNonce = 0;
     DWORD _tapReadyEvtPid = 0;
     bool _tapIpcExisted = false;
+    bool _tapIpcFailureLogged = false;
     ULONGLONG _nextTapRetryTick = 0;
 
     HANDLE _tapMap = nullptr;

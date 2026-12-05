@@ -1,4 +1,5 @@
 #include "codec_checker.h"
+#include "settings_store.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <mfapi.h>
@@ -36,30 +37,87 @@ static bool IsWingetAvailable() {
     return SearchPathW(nullptr, L"winget.exe", nullptr, 0, nullptr, nullptr) != 0;
 }
 
+static bool HasSystemDll(const std::wstring& systemDir, const wchar_t* name) {
+    const std::wstring fullPath = systemDir + L"\\" + name;
+    const DWORD attrs = GetFileAttributesW(fullPath.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+VideoRuntime ProbeVideoRuntime() {
+    VideoRuntime runtime;
+    wchar_t systemDir[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(systemDir, ARRAYSIZE(systemDir));
+    // A truncated or failed System32 lookup must not be mistaken for "everything present".
+    if (length == 0 || length >= ARRAYSIZE(systemDir)) return runtime;
+    const std::wstring dir(systemDir, length);
+    runtime.mfplat = HasSystemDll(dir, L"mfplat.dll");
+    runtime.mfreadwrite = HasSystemDll(dir, L"mfreadwrite.dll");
+    runtime.d3d11 = HasSystemDll(dir, L"d3d11.dll");
+    runtime.dxgi = HasSystemDll(dir, L"dxgi.dll");
+    runtime.dcomp = HasSystemDll(dir, L"dcomp.dll");
+    return runtime;
+}
+
+const wchar_t* MissingPlaybackRuntimeFile(const VideoRuntime& runtime) {
+    if (!runtime.mfplat) return L"mfplat.dll";
+    if (!runtime.d3d11) return L"d3d11.dll";
+    if (!runtime.dxgi) return L"dxgi.dll";
+    if (!runtime.dcomp) return L"dcomp.dll";
+    return nullptr;
+}
+
 CodecCheckResult CheckVideoCodecs() {
-    if (FAILED(MFStartup(MF_VERSION))) return {{}, true};
+    CodecCheckResult result;
+    // Probing the runtime first keeps MFStartup from raising an uncatchable delay-load exception on
+    // Windows N (see VideoRuntime).
+    if (!ProbeVideoRuntime().mfplat) {
+        result.unavailable = true;
+        AppendLog(L"Codec check: Media Foundation runtime (mfplat.dll) is missing; "
+                  L"Windows N needs the Media Feature Pack.");
+        return result;
+    }
+    if (FAILED(MFStartup(MF_VERSION))) {
+        result.unavailable = true;
+        return result;
+    }
     const auto h264 = HasMfVideoDecoder(MFVideoFormat_H264);
     const auto hevc = HasMfVideoDecoder(MFVideoFormat_HEVC);
     const auto av1 = HasMfVideoDecoder(kSubtypeAV1);
     const auto vp9 = HasMfVideoDecoder(kSubtypeVP90);
     MFShutdown();
-    if (!h264 || !hevc || !av1 || !vp9) return {{}, true};
-    return {{
-        { L"H.264 (MP4)", *h264, L"", false },
-        { L"HEVC (H.265)", *hevc, L"9N4WGH0Z6VHQ", false },
-        { L"AV1", *av1, L"9MVZQVXJBQ9V", true },
-        { L"VP9 (WebM)", *vp9, L"9N4D0MSMP0PT", true },
-    }};
+    // A failed enumeration is unknown, not proof that the codec is absent.
+    result.codecs = {
+        { L"H.264 (MP4)", h264.value_or(false), L"", false, h264.has_value() },
+        { L"HEVC (H.265)", hevc.value_or(false), L"9N4WGH0Z6VHQ", false, hevc.has_value() },
+        { L"AV1", av1.value_or(false), L"9MVZQVXJBQ9V", true, av1.has_value() },
+        { L"VP9 (WebM)", vp9.value_or(false), L"9N4D0MSMP0PT", true, vp9.has_value() },
+    };
+    // "Unavailable" is reserved for "the platform could not answer at all".
+    result.unavailable = !h264 && !hevc && !av1 && !vp9;
+    return result;
 }
 
-void InstallMissingCodecs(const CodecCheckResult& result) {
+// ShellExecuteW reports success as a value greater than 32; anything else is a silent no-op for the
+// user (Store and ms-settings protocols are routinely blocked on managed images). Leave a trace so
+// "install button does nothing" can be diagnosed from the log.
+static bool OpenExternal(const wchar_t* target, const wchar_t* what) {
+    const auto result = reinterpret_cast<INT_PTR>(
+        ShellExecuteW(nullptr, L"open", target, nullptr, nullptr, SW_SHOWNORMAL));
+    if (result > 32) return true;
+    AppendLog(std::wstring(L"Codec setup: could not open ") + what + L" (" + target +
+              L"), ShellExecute returned " + std::to_wstring(static_cast<long long>(result)) + L".");
+    return false;
+}
+
+bool InstallMissingCodecs(const CodecCheckResult& result) {
     std::vector<std::wstring> wingetIds;
+    bool anyLaunched = false;
     bool needHevc = false;
     bool needMediaFeaturePack = false;
     bool needVp9 = false;
 
     for (const auto& c : result.codecs) {
-        if (c.installed) continue;
+        if (!c.detected || c.installed) continue;
         if (c.storeProductId.empty()) {
             needMediaFeaturePack = true;
             continue;
@@ -93,25 +151,33 @@ void InstallMissingCodecs(const CodecCheckResult& result) {
                 cmd += L" --source msstore --accept-package-agreements --accept-source-agreements; ";
             }
             cmd += L"Write-Host 'Done! Please click Check Codecs again.'\"";
-            launched = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", powershell.c_str(),
-                           cmd.c_str(), systemDir, SW_SHOWNORMAL)) > 32;
+            const auto launchResult = reinterpret_cast<INT_PTR>(ShellExecuteW(
+                nullptr, L"open", powershell.c_str(), cmd.c_str(), systemDir, SW_SHOWNORMAL));
+            launched = launchResult > 32;
+            if (!launched) {
+                AppendLog(L"Codec setup: could not start the winget helper (ShellExecute returned " +
+                          std::to_wstring(static_cast<long long>(launchResult)) +
+                          L"); falling back to Store product pages.");
+            }
         }
         if (!launched) {
             // Fallback for systems without a working command-line installer.
             for (const auto& id : wingetIds) {
                 std::wstring uri = L"ms-windows-store://pdp/?ProductId=" + id;
-                ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                anyLaunched |= OpenExternal(uri.c_str(), L"Microsoft Store product page");
             }
         }
+        anyLaunched |= launched;
     }
 
     if (needHevc) {
-        ShellExecuteW(nullptr, L"open", L"ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ", nullptr, nullptr, SW_SHOWNORMAL);
+        anyLaunched |= OpenExternal(L"ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ", L"HEVC extension page");
     }
 
     if (needMediaFeaturePack) {
-        ShellExecuteW(nullptr, L"open", L"ms-settings:optionalfeatures", nullptr, nullptr, SW_SHOWNORMAL);
+        anyLaunched |= OpenExternal(L"ms-settings:optionalfeatures", L"optional features settings");
     }
+    return anyLaunched;
 }
 
 } // namespace leapaper

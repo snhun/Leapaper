@@ -17,6 +17,13 @@ static HWND g_cachedProgman = nullptr;
 static HWND g_cachedDefView = nullptr;
 static HWND g_cachedWorkerW = nullptr;
 static bool g_isRaisedDesktop = false;
+// Geometry that AttachWindowToDesktop last applied successfully. IsWallpaperProperlyAttached()
+// compares it with the live layout: Explorer never resizes a foreign child window, and a pure DPI
+// change (same resolution) produces no WM_DISPLAYCHANGE at all, so a host left at the old size has
+// to surface here to get repaired by the existing watchdog.
+static RECT g_appliedVirtualRect{};
+static HWND g_appliedParent = nullptr;
+static bool g_geometryApplied = false;
 // Layout probe bookkeeping for the 0x052C handshake (see AttachWindowToDesktop).
 static HWND g_layoutProbedProgman = nullptr;
 static constexpr int kMaxLayoutProbeAttempts = 3;
@@ -25,15 +32,30 @@ static int g_layoutProbeAttempts = 0;
 struct EnumCtx {
     HWND defView = nullptr;
     HWND workerW = nullptr;
+    DWORD shellPid = 0; // Zero when only looking for the desktop's top-level window.
 };
 
 static BOOL CALLBACK EnumTopWindowsProc(HWND topHandle, LPARAM lParam) {
     auto* ctx = reinterpret_cast<EnumCtx*>(lParam);
     HWND shell = FindWindowExW(topHandle, nullptr, L"SHELLDLL_DefView", nullptr);
-    if (shell != nullptr) {
+    if (shell == nullptr) return TRUE;
+    if (!ctx->shellPid) {
         ctx->defView = shell;
-        ctx->workerW = FindWindowExW(nullptr, topHandle, L"WorkerW", nullptr);
         return FALSE;
+    }
+    DWORD owner = 0;
+    GetWindowThreadProcessId(shell, &owner);
+    if (owner != ctx->shellPid) return TRUE;
+    if (!ctx->defView) ctx->defView = shell;
+    // Look for the sibling layer owned by the same shell. Never attach to some other app's WorkerW.
+    for (HWND candidate = topHandle; (candidate = FindWindowExW(nullptr, candidate, L"WorkerW", nullptr));) {
+        owner = 0;
+        GetWindowThreadProcessId(candidate, &owner);
+        if (owner == ctx->shellPid) {
+            ctx->defView = shell;
+            ctx->workerW = candidate;
+            return FALSE;
+        }
     }
     return TRUE;
 }
@@ -72,8 +94,58 @@ static double ComputeOverlapRatio(const RECT& winRc, const RECT& refRc) {
     return refArea > 0.0 ? (interArea / refArea) : 0.0;
 }
 
+struct MonitorUnionCtx {
+    RECT rc{};
+    bool hasRc = false;
+};
+
+static BOOL CALLBACK EnumMonitorUnionProc(HMONITOR, HDC, LPRECT monitorRc, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<MonitorUnionCtx*>(lParam);
+    if (monitorRc == nullptr) return TRUE;
+    if (!ctx->hasRc) {
+        ctx->rc = *monitorRc;
+        ctx->hasRc = true;
+        return TRUE;
+    }
+    ctx->rc.left = std::min(ctx->rc.left, monitorRc->left);
+    ctx->rc.top = std::min(ctx->rc.top, monitorRc->top);
+    ctx->rc.right = std::max(ctx->rc.right, monitorRc->right);
+    ctx->rc.bottom = std::max(ctx->rc.bottom, monitorRc->bottom);
+    return TRUE;
+}
+
+// Bounding box of every display, in physical pixels.
+// GetSystemMetrics is documented as not DPI aware and "should not be used if the calling thread is
+// per-monitor DPI aware" (this process ships a PerMonitorV2 manifest), so its virtual-screen metrics
+// are not a dependable source for window geometry on mixed-DPI multi-monitor layouts. Enumerate the
+// monitors instead and fall back to the system metrics only when enumeration yields nothing usable.
+static bool GetDesktopVirtualRect(RECT& out) {
+    MonitorUnionCtx ctx;
+    EnumDisplayMonitors(nullptr, nullptr, EnumMonitorUnionProc, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.hasRc && ctx.rc.right > ctx.rc.left && ctx.rc.bottom > ctx.rc.top) {
+        out = ctx.rc;
+        return true;
+    }
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w <= 0 || h <= 0) return false;
+    out = RECT{ x, y, x + w, y + h };
+    return true;
+}
+
 bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     if (!wallpaperHwnd || !IsWindow(wallpaperHwnd)) return false;
+    // A recycled HWND value can point at another process's window once Explorer rebuilds the
+    // desktop; SetWindowLongPtr/SetParent/SetWindowPos below would then rewrite that window.
+    DWORD ownerPid = 0;
+    GetWindowThreadProcessId(wallpaperHwnd, &ownerPid);
+    if (ownerPid != GetCurrentProcessId()) {
+        g_geometryApplied = false;
+        g_appliedParent = nullptr;
+        return false;
+    }
 
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (!progman) return false;
@@ -82,6 +154,8 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     bool progmanRaised = (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
 
     EnumCtx ctx{};
+    GetWindowThreadProcessId(progman, &ctx.shellPid);
+    if (!ctx.shellPid) return false;
     if (progmanRaised) {
         ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
         ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
@@ -138,8 +212,8 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     g_cachedWorkerW = ctx.workerW;
     g_isRaisedDesktop = canAttachRaised;
 
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    RECT virtualRc{};
+    if (!GetDesktopVirtualRect(virtualRc)) return false;
 
     // Configure child style and reparent only when changed so WM_DISPLAYCHANGE avoids redundant style churn.
     LONG_PTR curEx = GetWindowLongPtrW(wallpaperHwnd, GWL_EXSTYLE);
@@ -162,18 +236,52 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
         SetParent(wallpaperHwnd, targetParent);
         styleChanged = true;
     }
+    if (GetParent(wallpaperHwnd) != targetParent) {
+        // Reparent refused (a dying Explorer layer): nothing was positioned, so nothing is recorded.
+        g_geometryApplied = false;
+        g_appliedParent = nullptr;
+        return false;
+    }
+
+    // Child windows are positioned in their parent's client coordinates, and Explorer's wallpaper
+    // layer does not necessarily have its client origin at the virtual-screen corner (mixed-DPI
+    // layouts and restarted Explorer sessions both shift it). Map the desktop rect instead of
+    // assuming (0,0), which used to leave the wallpaper offset by the virtual-screen origin.
+    RECT target = virtualRc;
+    MapWindowPoints(HWND_DESKTOP, targetParent, reinterpret_cast<POINT*>(&target), 2);
+
     UINT swpFlags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (styleChanged ? SWP_FRAMECHANGED : 0u);
-    return GetParent(wallpaperHwnd) == targetParent &&
-        SetWindowPos(wallpaperHwnd, g_isRaisedDesktop ? ctx.defView : nullptr, 0, 0, vw, vh, swpFlags);
+    if (!SetWindowPos(wallpaperHwnd, g_isRaisedDesktop ? ctx.defView : nullptr, target.left, target.top,
+                      target.right - target.left, target.bottom - target.top, swpFlags)) {
+        g_geometryApplied = false;
+        g_appliedParent = nullptr;
+        return false;
+    }
+    // Record what was applied, not what the window reports back: a cross-process child can be
+    // rescaled by DPI virtualization, and comparing the request with the live layout keeps the
+    // detection below free of false positives.
+    g_appliedVirtualRect = virtualRc;
+    g_appliedParent = targetParent;
+    g_geometryApplied = true;
+    return true;
 }
 
 bool IsWallpaperProperlyAttached(HWND wallpaperHwnd) {
     if (!wallpaperHwnd || !IsWindow(wallpaperHwnd) || !IsWindowVisible(wallpaperHwnd)) return false;
     if (!g_cachedProgman || !IsWindow(g_cachedProgman)) return false;
-    if (g_isRaisedDesktop) {
-        return g_cachedDefView && IsWindow(g_cachedDefView) && GetParent(wallpaperHwnd) == g_cachedProgman;
-    }
-    return g_cachedWorkerW && IsWindow(g_cachedWorkerW) && GetParent(wallpaperHwnd) == g_cachedWorkerW;
+    HWND expectedParent = g_isRaisedDesktop ? g_cachedProgman : g_cachedWorkerW;
+    if (!expectedParent || !IsWindow(expectedParent)) return false;
+    if (g_isRaisedDesktop && (!g_cachedDefView || !IsWindow(g_cachedDefView))) return false;
+    if (GetParent(wallpaperHwnd) != expectedParent) return false;
+    // Attached but sized for a desktop that no longer exists (monitor added/removed/rescaled) counts
+    // as not properly attached: the caller's retry path re-runs AttachWindowToDesktop, which
+    // recomputes the geometry. The check compares only what was requested with the live layout, so
+    // it cannot oscillate when Windows rescales the cross-process child.
+    if (!g_geometryApplied || g_appliedParent != expectedParent) return false;
+    RECT liveRc{};
+    if (!GetDesktopVirtualRect(liveRc)) return false;
+    return liveRc.left == g_appliedVirtualRect.left && liveRc.top == g_appliedVirtualRect.top &&
+           liveRc.right == g_appliedVirtualRect.right && liveRc.bottom == g_appliedVirtualRect.bottom;
 }
 
 bool EnsureDesktopZOrder(HWND wallpaperHwnd) {
@@ -208,7 +316,8 @@ HWND GetCachedProgman() {
 // portable folder is read-only, leave the slideshow alone rather than risk
 // making a change we couldn't discover after a crash or power loss.
 static bool WriteSlideshowMarker(const fs::path& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+    const auto nativePath = NativePath(path);
+    HANDLE file = CreateFileW(nativePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     constexpr char marker[] = "1\n";
@@ -226,10 +335,11 @@ void SuspendSystemSlideshowIfActive() {
     DESKTOP_SLIDESHOW_STATE state{};
     if (FAILED(dw->GetStatus(&state))) return;
     g_slideshowChecked = true;
-    const fs::path marker = GetSlideshowMarkerPath();
+    const auto marker = NativePath(GetSlideshowMarkerPath());
     if (!(state & DSS_ENABLED) || !(state & DSS_SLIDESHOW)) {
         // A previous run may have suspended this same slideshow.
-        g_slideshowSuspended = (state & DSS_SLIDESHOW) && GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
+        g_slideshowSuspended = (state & DSS_SLIDESHOW) &&
+            GetFileAttributesW(NativePath(marker).c_str()) != INVALID_FILE_ATTRIBUTES;
         return;
     }
     if (!WriteSlideshowMarker(marker)) {
@@ -280,6 +390,9 @@ void ResetDesktopHostCache() {
     g_cachedDefView = nullptr;
     g_cachedWorkerW = nullptr;
     g_isRaisedDesktop = false;
+    g_appliedVirtualRect = RECT{};
+    g_appliedParent = nullptr;
+    g_geometryApplied = false;
     // A new Explorer session needs a fresh layout probe.
     g_layoutProbedProgman = nullptr;
     g_layoutProbeAttempts = 0;
@@ -293,23 +406,20 @@ bool IsOnBatteryPower() {
     return GetSystemPowerStatus(&st) && st.ACLineStatus == 0;
 }
 
+// Read-only view of the desktop's top-level window. It deliberately does not refresh the attach
+// caches: this runs from the periodic occlusion check, and overwriting g_cachedDefView /
+// g_cachedWorkerW from here could hand IsWallpaperProperlyAttached() and EnsureDesktopZOrder()
+// handles from a layout they were not attached to.
 static HWND GetDesktopTopLevelWindow() {
     if (g_cachedDefView && IsWindow(g_cachedDefView)) {
         if (HWND top = GetAncestor(g_cachedDefView, GA_ROOT)) return top;
     }
     if (g_cachedProgman && IsWindow(g_cachedProgman)) {
-        if (HWND defView = FindWindowExW(g_cachedProgman, nullptr, L"SHELLDLL_DefView", nullptr)) {
-            g_cachedDefView = defView;
-            return g_cachedProgman;
-        }
+        if (FindWindowExW(g_cachedProgman, nullptr, L"SHELLDLL_DefView", nullptr)) return g_cachedProgman;
     }
     EnumCtx ctx{};
     EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.defView && IsWindow(ctx.defView)) {
-        g_cachedDefView = ctx.defView;
-        if (!g_cachedWorkerW && ctx.workerW && IsWindow(ctx.workerW)) {
-            g_cachedWorkerW = ctx.workerW;
-        }
         if (HWND top = GetAncestor(ctx.defView, GA_ROOT)) return top;
     }
     return GetShellWindow();

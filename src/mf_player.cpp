@@ -1,6 +1,7 @@
 #include "mf_player.h"
 #include "settings_store.h"
 #include "srw_lock.h"
+#include "codec_checker.h"
 #include <dxgi1_3.h>
 #include <mfreadwrite.h>
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
+#include <filesystem>
 #include <string_view>
 #include <utility>
 
@@ -178,6 +180,7 @@ namespace {
 static SrwLock g_cropCacheMtx;
 static bool g_cropCacheLoaded = false;
 static std::vector<std::pair<std::string, MFVideoNormalizedRect>> g_cropCache;
+static constexpr std::string_view kCropCacheKeyVersion = "visible-v2|";
 
 static bool ParseCropRectCsv(std::string_view csv, MFVideoNormalizedRect& outRect) {
     auto parseFloat = [](const char* p, const char* end, float& outVal) -> const char* {
@@ -241,7 +244,8 @@ static std::string BuildCropCacheKey(const std::wstring& path) {
         pathHash ^= static_cast<uint64_t>(static_cast<uint32_t>(ch));
         pathHash *= 1099511628211ull;
     }
-    return utf8 + "|" + std::to_string(sz) + "|" + std::to_string(mtimeTicks) + "|" + std::to_string(pathHash);
+    return std::string(kCropCacheKeyVersion) + utf8 + "|" + std::to_string(sz) + "|" +
+           std::to_string(mtimeTicks) + "|" + std::to_string(pathHash);
 }
 
 static void EnsureCropCacheLoadedLocked() {
@@ -262,6 +266,7 @@ static void EnsureCropCacheLoadedLocked() {
         const size_t eq = line.rfind('=');
         if (eq == std::string_view::npos) continue;
         const std::string_view key = line.substr(0, eq);
+        if (!key.starts_with(kCropCacheKeyVersion)) continue; // older probes could count decoder padding
         MFVideoNormalizedRect rect{};
         if (ParseCropRectCsv(line.substr(eq + 1), rect)) {
             if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
@@ -407,6 +412,35 @@ static bool WaitProbeStartWindow(const std::atomic<uint32_t>& activeGen, uint32_
     return activeGen.load() == jobGen;
 }
 
+struct ProbeAperture {
+    UINT32 x = 0;
+    UINT32 y = 0;
+    UINT32 width;
+    UINT32 height;
+};
+
+static ProbeAperture GetProbeAperture(IMFMediaType* type, UINT32 width, UINT32 height) {
+    // Decoders can return e.g. a coded 320x192 surface for a 320x180 picture. Frames outside the
+    // display aperture are padding, not letterbox bars, and the player already excludes them.
+    const GUID* const attributes[] = { &MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE };
+    for (const GUID* attr : attributes) {
+        MFVideoArea area{};
+        UINT32 blobSize = 0;
+        if (FAILED(type->GetBlob(*attr, reinterpret_cast<UINT8*>(&area), sizeof(area), &blobSize)) ||
+            blobSize != sizeof(area) || area.OffsetX.value < 0 || area.OffsetY.value < 0 ||
+            area.Area.cx < 64 || area.Area.cy < 64) continue;
+        const auto x = static_cast<UINT32>(area.OffsetX.value);
+        const auto y = static_cast<UINT32>(area.OffsetY.value);
+        const auto w = static_cast<UINT32>(area.Area.cx);
+        const auto h = static_cast<UINT32>(area.Area.cy);
+        if (x <= width && y <= height && w <= width - x && h <= height - y &&
+            (!area.OffsetX.fract || w < width - x) && (!area.OffsetY.fract || h < height - y)) {
+            return {x, y, w, h};
+        }
+    }
+    return {0, 0, width, height};
+}
+
 static bool ProbeVideoBordersInProcess(
     const std::wstring& jobPath,
     MFVideoNormalizedRect& outRect,
@@ -491,13 +525,20 @@ static bool ProbeVideoBordersInProcess(
             continue;
         }
         const bool isLuma = (subtype == MFVideoFormat_NV12);
+        const ProbeAperture aperture = GetProbeAperture(curType.Get(), w, h);
 
         ComPtr<IMFMediaBuffer> buf;
         if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) continue;
 
         UINT32 fL = 0, fT = 0, fR = 0, fB = 0;
         bool measured = false;
-        const size_t minRowBytes = static_cast<size_t>(w) * (isLuma ? 1u : 4u);
+        const ptrdiff_t pixelBytes = isLuma ? 1 : 4;
+        const size_t minRowBytes = static_cast<size_t>(w) * pixelBytes;
+        const auto measure = [&](const BYTE* topRow, ptrdiff_t pitch) {
+            const BYTE* visible = topRow + static_cast<ptrdiff_t>(aperture.y) * pitch +
+                                  static_cast<ptrdiff_t>(aperture.x) * pixelBytes;
+            MeasureFrameBars(visible, pitch, aperture.width, aperture.height, isLuma, fL, fT, fR, fB);
+        };
 
         ComPtr<IMF2DBuffer> buf2d;
         if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
@@ -506,13 +547,9 @@ static bool ProbeVideoBordersInProcess(
             if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
                 const size_t absPitch = static_cast<size_t>(pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
                 if (scan0 && absPitch >= minRowBytes) {
-                    // A negative pitch means the buffer is stored bottom-up. MeasureFrameBars walks
-                    // from the top row downwards, so anchor at the last stored row exactly like the
-                    // Lock() fallback below does; otherwise it would read before the buffer.
-                    const BYTE* topRow = (pitch > 0)
-                        ? scan0
-                        : (scan0 + static_cast<ptrdiff_t>(h - 1u) * (-static_cast<ptrdiff_t>(pitch)));
-                    MeasureFrameBars(topRow, static_cast<ptrdiff_t>(pitch), w, h, isLuma, fL, fT, fR, fB);
+                    // Lock2D already returns the logical top row even with a negative pitch.
+                    // Only the raw linear Lock() fallback needs to move from the first stored row.
+                    measure(scan0, pitch);
                     measured = true;
                 }
                 buf2d->Unlock2D();
@@ -535,7 +572,7 @@ static bool ProbeVideoBordersInProcess(
                     const BYTE* topRow = (stride > 0)
                         ? data
                         : (data + static_cast<ptrdiff_t>(h - 1u) * (-static_cast<ptrdiff_t>(stride)));
-                    MeasureFrameBars(topRow, static_cast<ptrdiff_t>(stride), w, h, isLuma, fL, fT, fR, fB);
+                    measure(topRow, stride);
                     measured = true;
                 }
                 buf->Unlock();
@@ -543,11 +580,11 @@ static bool ProbeVideoBordersInProcess(
         }
 
         if (measured) {
-            if (validFrames > 0 && (w != sampledW || h != sampledH)) {
+            if (validFrames > 0 && (aperture.width != sampledW || aperture.height != sampledH)) {
                 continue; // Skip mismatched resolution frame in variable-res streams
             }
-            sampledW = w;
-            sampledH = h;
+            sampledW = aperture.width;
+            sampledH = aperture.height;
             minL = std::min(minL, fL);
             minT = std::min(minT, fT);
             minR = std::min(minR, fR);
@@ -593,6 +630,10 @@ static bool ProbeVideoBordersViaHelper(
     // The caller already checked the generation, but Shutdown() can slip in between that check and
     // the spawn; re-validate right before creating the child so exit never leaves an orphan probe.
     if (activeGen.load() != jobGen) return false;
+    // Never spawn the helper when the runtime it needs is absent: the child would die on the
+    // delay-load of mfreadwrite.dll/mfplat.dll before it could report anything, and the parent would
+    // only see "probe failed" without knowing why.
+    if (!ProbeVideoRuntime().CanProbe()) return false;
 
     HelperProcessPipe child{};
     if (!SpawnSelfWithStdoutPipe(args, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, 1024, child)) {
@@ -664,19 +705,26 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
         if (!WaitProbeStartWindow(state->activeGen, jobGen)) continue;
 
         MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
-        if (ProbeVideoBordersViaHelper(jobPath, state->activeGen, jobGen, nr) &&
-            state->activeGen.load() == jobGen) {
-            StoreCropCache(jobPath, nr);
-            const bool hasCrop = (nr.left > 0.0f || nr.top > 0.0f || nr.right < 1.0f || nr.bottom < 1.0f);
-            if (hasCrop) {
-                SrwLockGuard lock(state->mtx);
-                if (state->activeGen.load() != jobGen) continue;
-                state->generation = jobGen;
-                state->rect = nr;
-                const HWND notify = state->notifyHwnd;
-                if (notify && IsWindow(notify)) {
-                    PostMessageW(notify, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
-                }
+        if (!ProbeVideoBordersViaHelper(jobPath, state->activeGen, jobGen, nr)) {
+            // No conclusion: helper unavailable, spawn/permission failure, 15 s cap, unsupported
+            // profile. Nothing is persisted for that case - a transient failure must never pin
+            // "no crop" onto the file (and the runtime/permission ones are not about the file at
+            // all). The generation already stops this session from probing the same source twice, so
+            // the worst case is one probe per launch, and only after a first frame exists.
+            AppendLog(L"Border crop probe could not measure " + jobPath + L"; no crop applied for this load.");
+            continue;
+        }
+        if (state->activeGen.load() != jobGen) continue;
+        StoreCropCache(jobPath, nr);
+        const bool hasCrop = (nr.left > 0.0f || nr.top > 0.0f || nr.right < 1.0f || nr.bottom < 1.0f);
+        if (hasCrop) {
+            SrwLockGuard lock(state->mtx);
+            if (state->activeGen.load() != jobGen) continue;
+            state->generation = jobGen;
+            state->rect = nr;
+            const HWND notify = state->notifyHwnd;
+            if (notify && IsWindow(notify)) {
+                PostMessageW(notify, WM_MF_CROP_READY, static_cast<WPARAM>(jobGen), 0);
             }
         }
     }
@@ -686,7 +734,13 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 } // namespace
 
 int RunBorderCropProbeSubprocess(const std::wstring& path) {
-    if (path.empty()) return 1;
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(std::filesystem::path(path), ec)) return 1;
+    // This short-lived child is the only place the process ever loads mfreadwrite.dll. On a system
+    // without the Media Feature Pack the import would raise a delay-load SEH exception inside the
+    // child instead of a clean failure, so prove the runtime exists before the first MF call.
+    // Exit code 2 means "runtime missing"; the parent only logs it and leaves the frame uncropped.
+    if (!ProbeVideoRuntime().CanProbe()) return 2;
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(coHr)) return 1;
     const HRESULT mfHr = MFStartup(MF_VERSION);
@@ -720,16 +774,35 @@ MediaFoundationPlayer::~MediaFoundationPlayer() {
 }
 
 bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
+    if (_appShutdown.load()) return false;
     if (_initialized) {
         // Already live: re-initializing must not throw away a working device/engine (that costs a
         // full D3D + Media Foundation source rebuild). Only forward what may have changed.
         SetMuted(muted);
         SetVolume(volume);
-        return !hostHwnd || hostHwnd == _hostHwnd || RebindHost(hostHwnd);
+        // No host to bind: keep the live pipeline exactly as before (no-op success).
+        if (!hostHwnd) return true;
+        if (hostHwnd != _hostHwnd && !RebindHost(hostHwnd)) return false;
+        // A removed D3D11 device leaves _initialized set while nothing can be presented. Reporting
+        // success here used to be a dead end: every later Initialize() takes this fast path, so no
+        // caller-driven retry could ever rebuild the pipeline. Tear the dead pipeline down and fall
+        // through to a fresh initialization for the same host instead.
+        if (_d3dDevice && SUCCEEDED(_d3dDevice->GetDeviceRemovedReason())) return true;
+        AppendLog(L"Media pipeline is unusable (D3D11 device removed); rebuilding it from Initialize().");
+        TearDown();
     }
     if (!hostHwnd) return false;
 
-    _appShutdown.store(false);
+    // Guard the delay-loaded runtime before the first MF/D3D call (see VideoRuntime in
+    // codec_checker.h): on Windows N without the Media Feature Pack, MFStartup/d3d11 imports raise a
+    // delay-load SEH exception that no HRESULT check can catch.
+    const VideoRuntime runtime = ProbeVideoRuntime();
+    if (!runtime.CanPlay()) {
+        const wchar_t* missing = MissingPlaybackRuntimeFile(runtime);
+        AppendLog(std::wstring(L"Media runtime incomplete (") + (missing ? missing : L"unknown") +
+                  L" missing); video playback is unavailable on this system.");
+        return false;
+    }
     _hostHwnd = hostHwnd;
     _muted = muted;
     _volume = std::clamp(volume, 0, 100);
@@ -865,8 +938,9 @@ bool MediaFoundationPlayer::RebindHost(HWND newHostHwnd) {
 }
 
 bool MediaFoundationPlayer::RecreateDCompTarget() {
-    if (!_initialized || !_hostHwnd || !IsWindow(_hostHwnd)) return false;
-    if (RecoverIfDeviceLost()) return true;
+    if (!_hostHwnd || !IsWindow(_hostHwnd)) return false;
+    if (!_initialized) return TryRestartPlayback();
+    if (HasLostDevice()) return RecoverIfDeviceLost();
     if (RetargetComposition(_hostHwnd)) return true;
     return RebuildPipeline(_hostHwnd);
 }
@@ -928,7 +1002,12 @@ bool MediaFoundationPlayer::RebuildPipeline(HWND hostHwnd) {
 
     TearDown();
     if (!Initialize(hostHwnd, savedMuted, savedVol)) {
-        _sourceFailed.store(true);
+        // Not a source failure: nothing was decoded. _currentPath is left in place so the caller can
+        // retry this same source once the pipeline is healthy again (Initialize() now also refuses
+        // after a real Shutdown(), so a latched exit is not reported as a broken wallpaper either).
+        // Reporting IsSourceFailed() from here made the caller discard the user's saved wallpaper on
+        // a transient driver/device problem.
+        AppendLog(L"Pipeline rebuild failed to initialize; keeping the source for a bounded retry.");
         return false;
     }
     return savedPath.empty() || LoadFile(savedPath, savedPaused);
@@ -950,6 +1029,18 @@ bool MediaFoundationPlayer::TryRestartPlayback() {
     _lastRestartAttemptTick = now;
     AppendLog(L"Playback pipeline is idle; rebuilding engine for: " + _currentPath);
     return RebuildPipeline(_hostHwnd);
+}
+
+bool MediaFoundationPlayer::HasLostDevice() const {
+    // S_OK while the device is alive; a failed reason means TDR/driver update/removal and every
+    // present on it will fail. Cheap enough for a watchdog tick and does not touch the pipeline.
+    return _d3dDevice && FAILED(_d3dDevice->GetDeviceRemovedReason());
+}
+
+bool MediaFoundationPlayer::NeedsPipelineRecovery() const {
+    // A driver reset may not produce a Media Foundation notification. Ask from the existing
+    // low-rate watchdog; the host owns the retry and the corresponding pause/UI state.
+    return !_appShutdown.load() && !_currentPath.empty() && (!_engineEx || HasLostDevice());
 }
 
 void MediaFoundationPlayer::OnPlaybackError() {
@@ -985,6 +1076,11 @@ void MediaFoundationPlayer::UpdateCurrentPath(const std::wstring& newPath) {
 
 bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused) {
     if (path.empty()) return false;
+    // Track the source the caller asked for from the moment the load starts, not the last one that
+    // happened to play: an internal rebuild (Explorer restart, device loss) must restore this path,
+    // and ClearSource() must be able to drop it. A failed load therefore also clears any earlier
+    // "still playing" assumption instead of resurrecting the previous wallpaper behind the caller.
+    _currentPath = path;
     if (!_engineEx) {
         // Nothing to load into (never initialized, or a rebuild failed): report the failure instead
         // of leaving the previous "has video" state behind.
@@ -1041,7 +1137,6 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
         _cropResolvedGen = gen;
     }
 
-    _currentPath = path;
     _hasVideo.store(true);
     _paused.store(startPaused);
     // SetSource respects SetAutoPlay. Start/pause explicitly only on a user or power transition.
@@ -1239,7 +1334,7 @@ void MediaFoundationPlayer::MaybeStartBorderCropProbe() {
 //    frame is visible on screen" (Z-order/DWM are the host's business). A queued notification from
 //    a source that was superseded microseconds earlier can advance it by one message.
 //  * IsSourceFailed(): true when opening or playing the current source failed (SetSource error,
-//    Media Foundation error, no video stream, or failed rebuild); cleared by
+//    Media Foundation error or no video stream); cleared by
 //    the next LoadFile and by a successful first frame (so a recovered device loss is not sticky).
 // "Neither flag set" is the normal loading state: the caller should keep waiting.
 bool MediaFoundationPlayer::HasPresentedFrame() const {
@@ -1464,6 +1559,35 @@ void MediaFoundationPlayer::OnResize() {
 void MediaFoundationPlayer::Shutdown() {
     // Later calls are harmless (including the destructor after explicit shutdown).
     if (!_appShutdown.exchange(true)) TearDown();
+}
+
+void MediaFoundationPlayer::ClearSource() {
+    // An application-level Shutdown() already released everything and latched the player; do not
+    // revive it behind the caller's back.
+    if (_appShutdown.load()) return;
+    TearDown();
+    // TearDown() releases the pipeline and bumps the load generation (which cancels a running
+    // border-crop probe), but it deliberately keeps the source path so an internal rebuild can
+    // restore it. For "drop this source" the saved path and every per-source latch must go as well:
+    // a stale _currentPath would make the next RebindHost() rebuild and decode a wallpaper the
+    // caller has just declared failed.
+    _currentPath.clear();
+    _contentCrop = MFVideoNormalizedRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    _probedGeneration = 0;
+    _cropResolvedGen = 0;
+    _cropNeedsBind = false;
+    _endedFallbackLoggedGen = 0;
+    _lastErrorRecoverTick = 0;
+    _lastRestartAttemptTick = 0;
+    _consecutiveErrorRecovers = 0;
+    _sourceFailed.store(false);
+    if (_cropState) {
+        SrwLockGuard lock(_cropState->mtx);
+        _cropState->notifyHwnd = nullptr;
+        _cropState->pendingPath.clear();
+        _cropState->generation = 0;
+        _cropState->rect = MFVideoNormalizedRect{ 0.0f, 0.0f, 1.0f, 1.0f };
+    }
 }
 
 void MediaFoundationPlayer::TearDown() {

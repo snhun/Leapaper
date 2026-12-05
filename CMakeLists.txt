@@ -32,11 +32,19 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-if (MSVC)
-    # Strip CMake's default /GR and Release /O2 so /GR- and /O1 apply cleanly without D9025 warnings.
-    string(REGEX REPLACE "(^| )/GR( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-    string(REGEX REPLACE "(^| )/O2( |$)" " " CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-endif()
+# Strip CMake's default /GR and Release /O2 so /GR- and /O1 apply without override warnings.
+string(REGEX REPLACE "(^| )/GR( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+string(REGEX REPLACE "(^| )/O2( |$)" " " CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+
+function(leapaper_target_defaults target)
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    # The same targets also compile .rc files, which must not receive cl.exe options.
+    target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W3;/permissive-;/GR-;/Zc:inline>"
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/O1;/GL;/Gy;/Gw>"
+    )
+    target_link_options(${target} PRIVATE "$<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>")
+endfunction()
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/resources/leapaper.manifest.in"
@@ -69,29 +77,19 @@ add_executable(Leapaper WIN32
 
 target_include_directories(Leapaper PRIVATE src resources)
 
-target_compile_definitions(Leapaper PRIVATE
-    UNICODE
-    _UNICODE
-    NOMINMAX
-    WIN32_LEAN_AND_MEAN
+leapaper_target_defaults(Leapaper)
+target_link_options(Leapaper PRIVATE
+    /DELAYLOAD:comdlg32.dll
+    /DELAYLOAD:comctl32.dll
+    /DELAYLOAD:mfplat.dll
+    /DELAYLOAD:mfreadwrite.dll
+    /DELAYLOAD:d3d11.dll
+    /DELAYLOAD:dxgi.dll
+    /DELAYLOAD:dcomp.dll
 )
 
-if (MSVC)
-    target_compile_options(Leapaper PRIVATE /utf-8 /W3 /permissive- /GR- /Zc:inline $<$<CONFIG:Release>:/O1 /GL /Gy /Gw>)
-    target_link_options(Leapaper PRIVATE
-        /DELAYLOAD:comdlg32.dll
-        /DELAYLOAD:comctl32.dll
-        /DELAYLOAD:mfplat.dll
-        /DELAYLOAD:mfreadwrite.dll
-        /DELAYLOAD:d3d11.dll
-        /DELAYLOAD:dxgi.dll
-        /DELAYLOAD:dcomp.dll
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
-    )
-    target_link_libraries(Leapaper PRIVATE delayimp)
-endif()
-
 target_link_libraries(Leapaper PRIVATE
+    delayimp
     user32
     gdi32
     shell32
@@ -120,17 +118,7 @@ add_library(LeapaperTaskbarTAP SHARED
 
 target_include_directories(LeapaperTaskbarTAP PRIVATE src)
 
-target_compile_definitions(LeapaperTaskbarTAP PRIVATE
-    UNICODE
-    _UNICODE
-    NOMINMAX
-    WIN32_LEAN_AND_MEAN
-)
-
-if (MSVC)
-    target_compile_options(LeapaperTaskbarTAP PRIVATE /utf-8 /W3 /permissive- /GR- /Zc:inline $<$<CONFIG:Release>:/O1 /GL /Gy /Gw>)
-    target_link_options(LeapaperTaskbarTAP PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>)
-endif()
+leapaper_target_defaults(LeapaperTaskbarTAP)
 
 target_link_libraries(LeapaperTaskbarTAP PRIVATE
     user32
@@ -156,6 +144,25 @@ if (BUILD_TESTING)
     add_test(NAME picker_missing_arguments COMMAND ${CMAKE_COMMAND}
         "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--pick-video
         -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME picker_signed_owner COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--pick-video -DARG2=-1 -DARG3=en-US
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME picker_owner_overflow COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--pick-video -DARG2=10000000000000000 -DARG3=en-US
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME picker_missing_owner COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--pick-video -DARG2=0 -DARG3=en-US
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+
+    # Compile the actual settings-store translation unit into a console test; the portable EXE
+    # is not shipped with test code and the test never opens the user's data directory.
+    add_executable(LeapaperSettingsTest src/settings_store.cpp)
+    leapaper_target_defaults(LeapaperSettingsTest)
+    target_compile_definitions(LeapaperSettingsTest PRIVATE LEAPAPER_SETTINGS_SELFTEST)
+    target_link_libraries(LeapaperSettingsTest PRIVATE advapi32)
+    add_test(NAME settings_store_selftest COMMAND LeapaperSettingsTest)
+
     set_tests_properties(crop_missing_argument crop_missing_video picker_missing_arguments
+        picker_signed_owner picker_owner_overflow picker_missing_owner settings_store_selftest
         PROPERTIES TIMEOUT 30)
 endif()

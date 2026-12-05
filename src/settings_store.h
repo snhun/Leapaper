@@ -30,6 +30,8 @@ struct AppSettings {
 
 std::string WideToUtf8(std::wstring_view w);
 std::wstring Utf8ToWide(std::string_view s);
+// Add the Win32 extended-length prefix when necessary for a raw local or UNC file API.
+std::wstring NativePath(const std::filesystem::path& path);
 bool ReadSmallTextFile(const std::filesystem::path& path, std::string& out, int retries = 0, bool* outMissing = nullptr);
 bool WriteAtomicTextFile(const std::filesystem::path& dst, std::string_view bytes, bool flushToDisk = false);
 

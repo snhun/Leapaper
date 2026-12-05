@@ -143,21 +143,47 @@ bool TaskbarManager::InitTapIpc() {
         AppendLog(L"TaskbarManager: could not read the adjacent LeapaperTaskbarTAP.dll.");
         return false;
     }
+    // Everything the TAP needs travels through this mapping and its events, so a failure here means
+    // "no taskbar styling for the rest of the session" rather than "feature turned off". Leaving it
+    // silent made the failure indistinguishable from a user preference, so report it once.
+    auto logIpcFailure = [this](const std::wstring& api, DWORD err) {
+        if (_tapIpcFailureLogged) return;
+        _tapIpcFailureLogged = true;
+        AppendLog(std::wstring(L"TaskbarManager: TAP IPC unavailable (") + api + L" failed, err=" +
+                  std::to_wstring(err) + L"); taskbar styling cannot attach.");
+    };
     _tapMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TapSharedState), kTapIpcMapName);
-    if (!_tapMap) return false;
+    if (!_tapMap) {
+        logIpcFailure(L"CreateFileMappingW", GetLastError());
+        return false;
+    }
     _tapIpcExisted = (GetLastError() == ERROR_ALREADY_EXISTS);
     _tapView = MapViewOfFile(_tapMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TapSharedState));
     if (!_tapView) {
+        // An older host may have created the section with a different (smaller) size; the view
+        // request then fails even though the mapping handle itself was valid.
+        const DWORD viewErr = GetLastError();
         CloseHandle(_tapMap);
         _tapMap = nullptr;
+        logIpcFailure(L"MapViewOfFile", viewErr);
         return false;
     }
     wchar_t updateName[128]{};
     FormatTapUpdateEventName(_tapDllHash, updateName, ARRAYSIZE(updateName));
-    _tapUpdateEvt   = CreateEventW(nullptr, FALSE, FALSE, updateName);
+    const wchar_t* firstFailedEvent = nullptr;
+    DWORD firstEventError = ERROR_SUCCESS;
+    const auto createEvent = [&](const wchar_t* label, BOOL manualReset, const wchar_t* name) {
+        HANDLE event = CreateEventW(nullptr, manualReset, FALSE, name);
+        if (!event && !firstFailedEvent) {
+            firstEventError = GetLastError();
+            firstFailedEvent = label;
+        }
+        return event;
+    };
+    _tapUpdateEvt = createEvent(L"update", FALSE, updateName);
     _tapLegacyUpdateEvt = OpenEventW(EVENT_MODIFY_STATE, FALSE, kTapUpdateEvtName);
     _tapPreviousNotified = false;
-    _tapRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, kTapRestoredEvtName);
+    _tapRestoredEvt = createEvent(L"restored", TRUE, kTapRestoredEvtName);
     if (_tapRestoredEvt) ResetEvent(_tapRestoredEvt);
     static std::atomic<uint32_t> s_sessionSeq{ 0 };
     const uint32_t seq = s_sessionSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
@@ -165,9 +191,9 @@ bool TaskbarManager::InitTapIpc() {
                     ((static_cast<uint64_t>(GetTickCount64()) ^ seq) & 0xFFFFFFFFull);
     wchar_t restoredName[96]{};
     FormatTapSessionRestoredEventName(_tapSessionId, restoredName, ARRAYSIZE(restoredName));
-    _tapSessionRestoredEvt = CreateEventW(nullptr, TRUE, FALSE, restoredName);
-    _tapStopEvt     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!_tapUpdateEvt || !_tapRestoredEvt || !_tapSessionRestoredEvt || !_tapStopEvt) {
+    _tapSessionRestoredEvt = createEvent(L"sessionRestored", TRUE, restoredName);
+    _tapStopEvt = createEvent(L"stop", TRUE, nullptr);
+    if (firstFailedEvent) {
         // No worker exists until all IPC handles have been acquired.
         UnmapViewOfFile(_tapView);
         CloseHandle(_tapMap);
@@ -178,6 +204,7 @@ bool TaskbarManager::InitTapIpc() {
         if (_tapStopEvt) CloseHandle(_tapStopEvt);
         _tapMap = _tapUpdateEvt = _tapRestoredEvt = _tapStopEvt = nullptr;
         _tapView = nullptr;
+        logIpcFailure(std::wstring(L"CreateEventW(") + firstFailedEvent + L")", firstEventError);
         return false;
     }
 
@@ -192,6 +219,8 @@ bool TaskbarManager::InitTapIpc() {
     } else {
         _tapGeneration = 0;
     }
+    // A recovered IPC layer must be able to report a later failure again.
+    _tapIpcFailureLogged = false;
     // Defer actual shared-memory writes to PushTapState() so every update uses the Seqlock protocol.
     return true;
 }
@@ -234,6 +263,23 @@ void TaskbarManager::ReapAttachThreads() {
             ++it;
         }
     }
+}
+
+bool TaskbarManager::WaitForAttachWorkers(DWORD budgetMs) {
+    if (_tapAttachThreads.empty()) return true;
+    const ULONGLONG deadline = GetTickCount64() + budgetMs;
+    bool allExited = true;
+    for (HANDLE h : _tapAttachThreads) {
+        if (!h) continue;
+        const ULONGLONG now = GetTickCount64();
+        const DWORD remaining = (now < deadline)
+            ? static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 0xFFFFFFFFull))
+            : 0u;
+        if (WaitForSingleObject(h, remaining) != WAIT_OBJECT_0) allExited = false;
+        CloseHandle(h);
+    }
+    _tapAttachThreads.clear();
+    return allExited;
 }
 
 void TaskbarManager::ShutdownTapIpc() {
@@ -635,6 +681,13 @@ void TaskbarManager::Shutdown(bool endingSession) {
 
     if (_tapCtx) _tapCtx->shuttingDown.store(true);
     if (_tapStopEvt) SetEvent(_tapStopEvt);
+    // Quiesce the attach workers before the restore publish: a worker that is still installing its
+    // hook into Explorer could otherwise post a late "TAP attached" notification, or flip the attach
+    // flag back to true after ShutdownTapIpc() cleared it below. The wait is bounded because Explorer
+    // can be hung (the worker would then sit in SendMessageTimeoutW) and logoff has its own deadline.
+    if (!WaitForAttachWorkers(endingSession ? 250u : 1500u)) {
+        AppendLog(L"TaskbarManager: attach worker still running at shutdown; continuing without it.");
+    }
     ReturnToStock(true);
     if (!endingSession && _tapView && _tapSessionRestoredEvt && _tapReadyEvt &&
         WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0) {
@@ -785,6 +838,13 @@ void TaskbarManager::OnSessionLockChanged(bool locked) {
         StopStartMenuGuardTimer();
         CancelTransitionReassert();
     } else if (_config.enabled) {
+        // A lock/suspend cycle is an environment change, not another failed attempt: Explorer may
+        // have restarted and rebuilt its XAML tree while we were quiet, so a retry budget spent
+        // before the lock says nothing about whether attaching can work now. Re-arm it so the
+        // resume path retries on its normal cadence instead of being held at the 60s slow poll
+        // (which a spent budget leaves behind) for the rest of the session.
+        if (_tapCtx) _tapCtx->consecutiveFailures.store(0, std::memory_order_release);
+        _nextTapRetryTick = 0;
         SyncDynamicSubscriptions();
         ResetState();
     }

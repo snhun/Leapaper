@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <limits>
 #include <cwctype>
 #include <string_view>
@@ -22,6 +23,25 @@ static SrwLock g_logMtx;
 static std::error_code g_dataRootError;
 static std::wstring g_dataRootErrorPath;
 static bool g_dataRootErrorReported = false;
+#if defined(LEAPAPER_SETTINGS_SELFTEST)
+static fs::path g_selfTestRoot;
+#endif
+
+// Raw Win32 file APIs stop at MAX_PATH unless the machine also enables LongPathsEnabled; the
+// manifest alone is not enough. A portable build can be unpacked into a deep folder, so every
+// direct Win32 call in this file passes its path through here. std::filesystem already extends
+// paths internally on MSVC, and only an absolute path can carry the `\\?\` prefix.
+std::wstring NativePath(const fs::path& path) {
+    std::wstring native = path.native();
+    if (native.size() < MAX_PATH) return native;
+    if (native.starts_with(L"\\\\?\\") || native.starts_with(L"\\\\.\\")) return native;
+    if (!path.is_absolute()) return native;
+    // Extended paths bypass Win32 separator normalization, so they must use backslashes only.
+    native = path.lexically_normal().make_preferred().native();
+    if (native.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + native.substr(2);
+    if (native.size() >= 3 && native[1] == L':' && native[2] == L'\\') return L"\\\\?\\" + native;
+    return native;  // a relative path cannot be extended; keep the previous behaviour
+}
 
 static std::string_view TrimAsciiWhitespace(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
@@ -43,9 +63,24 @@ static int ParseIntOrDefault(std::string_view s, int fallback, int minVal, int m
     return std::clamp(v, minVal, maxVal);
 }
 
+static bool EqualsAsciiIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char left = a[i];
+        char right = b[i];
+        if (left >= 'A' && left <= 'Z') left = static_cast<char>(left - 'A' + 'a');
+        if (right >= 'A' && right <= 'Z') right = static_cast<char>(right - 'A' + 'a');
+        if (left != right) return false;
+    }
+    return true;
+}
+
+// A hand-edited INI is not guaranteed to use this build's lowercase spelling; "True" and "FALSE"
+// are common in files written by other tools, and treating them as malformed would keep a stale
+// default (mute defaults to true, so "mute=False" would otherwise stay muted).
 static bool ParseBoolOrDefault(std::string_view value, bool fallback) {
-    if (value == "1" || value == "true") return true;
-    if (value == "0" || value == "false") return false;
+    if (value == "1" || EqualsAsciiIgnoreCase(value, "true")) return true;
+    if (value == "0" || EqualsAsciiIgnoreCase(value, "false")) return false;
     return fallback;
 }
 
@@ -107,6 +142,7 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
     out = {};
     const std::wstring& exePath = GetCurrentExePath();
     if (exePath.empty()) return false;
+    const std::wstring nativeExe = NativePath(fs::path(exePath));
 
     std::wstring cmdLine;
     cmdLine.reserve(exePath.size() + args.size() + 4);
@@ -141,7 +177,7 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
         siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         siEx.StartupInfo.hStdOutput = hWrite;
         siEx.lpAttributeList = attrList;
-        created = CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+        created = CreateProcessW(nativeExe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
                                  creationFlags | EXTENDED_STARTUPINFO_PRESENT,
                                  nullptr, nullptr, &siEx.StartupInfo, &pi);
     }
@@ -180,10 +216,11 @@ std::wstring Utf8ToWide(std::string_view s) {
 bool ReadSmallTextFile(const fs::path& path, std::string& out, int retries, bool* outMissing) {
     out.clear();
     if (outMissing) *outMissing = false;
+    const std::wstring nativePath = NativePath(path);
     HANDLE file = INVALID_HANDLE_VALUE;
     for (int attempt = 0; ; ++attempt) {
         file = CreateFileW(
-            path.c_str(), GENERIC_READ,
+            nativePath.c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file != INVALID_HANDLE_VALUE) break;
@@ -235,11 +272,13 @@ bool WriteAtomicTextFile(const fs::path& dst, std::string_view bytes, bool flush
     tmp += L'.';
     tmp += std::to_wstring(GetCurrentThreadId());
     tmp += L".tmp";
-    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring nativeTmp = NativePath(tmp);
+    const std::wstring nativeDst = NativePath(dst);
+    HANDLE file = CreateFileW(nativeTmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
         std::error_code dirEc;
         fs::create_directories(dst.parent_path(), dirEc);
-        file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        file = CreateFileW(nativeTmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     if (file == INVALID_HANDLE_VALUE) return false;
 
@@ -257,20 +296,23 @@ bool WriteAtomicTextFile(const fs::path& dst, std::string_view bytes, bool flush
     if (ok && flushToDisk && !FlushFileBuffers(file)) ok = false;
     CloseHandle(file);
     if (!ok) {
-        DeleteFileW(tmp.c_str());
+        DeleteFileW(nativeTmp.c_str());
         return false;
     }
 
     const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | (flushToDisk ? MOVEFILE_WRITE_THROUGH : 0u);
     for (int attempt = 0; attempt < 3; ++attempt) {
-        if (MoveFileExW(tmp.c_str(), dst.c_str(), moveFlags)) return true;
+        if (MoveFileExW(nativeTmp.c_str(), nativeDst.c_str(), moveFlags)) return true;
         if (attempt < 2) Sleep(20);
     }
-    DeleteFileW(tmp.c_str());
+    DeleteFileW(nativeTmp.c_str());
     return false;
 }
 
 const fs::path& GetAppRoot() {
+#if defined(LEAPAPER_SETTINGS_SELFTEST)
+    if (!g_selfTestRoot.empty()) return g_selfTestRoot;
+#endif
     static const fs::path kRoot = []() {
         return fs::path(GetCurrentExePath()).parent_path();
     }();
@@ -318,8 +360,12 @@ static bool IsRelativeInsideRoot(const fs::path& rel) {
 
 std::wstring ToPortablePath(const fs::path& fullPath) {
     if (fullPath.empty()) return {};
+    // Anchor a relative input to the app root instead of the current working directory: a caller
+    // may hand over "data/wallpapers/x.mp4" while the CWD is something else entirely, and the
+    // canonical fallback below would then either escape the portable tree or miss it.
+    const fs::path absolute = fullPath.is_absolute() ? fullPath : (GetAppRoot() / fullPath);
     // Fast lexical check avoids disk I/O for standard paths directly under GetAppRoot()
-    auto lexRel = fullPath.lexically_relative(GetAppRoot());
+    auto lexRel = absolute.lexically_relative(GetAppRoot());
     if (IsRelativeInsideRoot(lexRel)) {
         auto s = lexRel.wstring();
         std::replace(s.begin(), s.end(), L'\\', L'/');
@@ -331,7 +377,7 @@ std::wstring ToPortablePath(const fs::path& fullPath) {
         return rootEc ? GetAppRoot() : r;
     }();
     std::error_code ec;
-    auto target = fs::weakly_canonical(fullPath, ec);
+    auto target = fs::weakly_canonical(absolute, ec);
     if (ec) return fullPath.wstring();
     auto rel = fs::relative(target, kCanonicalRoot, ec);
     if (!ec && IsRelativeInsideRoot(rel)) {
@@ -384,16 +430,28 @@ static IniEncoding DetectIniEncoding(std::string_view bytes) {
         if (byteAt(0) == 0xFF && byteAt(1) == 0xFE) return IniEncoding::Utf16Le;
         if (byteAt(0) == 0xFE && byteAt(1) == 0xFF) return IniEncoding::Utf16Be;
     }
-    // Without a byte-order mark: an ASCII/UTF-8 INI holds no NUL byte at all, while a UTF-16LE one
-    // puts one on every second byte, so a high NUL ratio in the head of the file identifies it.
+    // Without a byte-order mark: an ASCII/UTF-8 INI holds no NUL byte at all, while a UTF-16 one
+    // puts one into every code unit, so a high NUL ratio in the head of the file identifies it.
     // Sampling the head keeps a large file cheap.
     const size_t sample = std::min<size_t>(bytes.size(), 512);
     if (sample >= 4) {
         size_t zeros = 0;
+        size_t zerosAtEven = 0;
+        size_t zerosAtOdd = 0;
         for (size_t i = 0; i < sample; ++i) {
-            if (byteAt(i) == 0x00) ++zeros;
+            if (byteAt(i) != 0x00) continue;
+            ++zeros;
+            if (i % 2 == 0) ++zerosAtEven;
+            else ++zerosAtOdd;
         }
-        if (zeros * 4 >= sample) return IniEncoding::Utf16Le;
+        if (zeros * 4 >= sample) {
+            // The parity of the NUL byte is what separates the two UTF-16 orders: LE text keeps it
+            // at odd offsets, BE text at even ones. Requiring an overwhelming 3:1 majority stops a
+            // binary file with scattered NULs from being decoded as UTF-16 and then rejected as an
+            // unrecognised configuration (which would also block saving for that session).
+            if (zerosAtOdd * 4 >= zeros * 3) return IniEncoding::Utf16Le;
+            if (zerosAtEven * 4 >= zeros * 3) return IniEncoding::Utf16Be;
+        }
     }
     return IniEncoding::Utf8;
 }
@@ -434,9 +492,11 @@ static void PreserveUntrustedConfig(const fs::path& cfgPath, const wchar_t* reas
     AppendLog(line);
 }
 
-bool LoadSettings(AppSettings& s) {
+// Takes the file explicitly so the self-test can exercise parsing, decoding and the untrusted
+// path on throw-away files without touching the live settings.ini. The public entry point below
+// always passes GetConfigFile().
+static bool LoadSettingsFromFile(const fs::path& cfgPath, AppSettings& s) {
     s = AppSettings{};
-    const fs::path cfgPath = GetConfigFile();
     ReportDataRootProblemOnce();
 
     std::string content;
@@ -527,6 +587,8 @@ bool LoadSettings(AppSettings& s) {
     return true;
 }
 
+bool LoadSettings(AppSettings& s) { return LoadSettingsFromFile(GetConfigFile(), s); }
+
 // Copies the on-disk settings.ini once per process, right before the first overwrite: a ruined
 // write can then be rolled back by one version. At most one flag test is added to later saves.
 static void BackupConfigBeforeFirstSave(const fs::path& cfgPath) {
@@ -544,7 +606,7 @@ static void BackupConfigBeforeFirstSave(const fs::path& cfgPath) {
     }
 }
 
-bool SaveSettings(const AppSettings& s) {
+static bool SaveSettingsToFile(const fs::path& cfgPath, const AppSettings& s) {
     std::string out;
     out.reserve(512);
     auto appendStr = [&](std::string_view k, std::string_view v) {
@@ -581,7 +643,6 @@ bool SaveSettings(const AppSettings& s) {
     appendBool("taskbarDynamicStart", s.taskbarDynamicStart);
     appendBool("taskbarHideLine", s.taskbarHideLine);
 
-    const fs::path cfgPath = GetConfigFile();
     BackupConfigBeforeFirstSave(cfgPath);
     if (WriteAtomicTextFile(cfgPath, out, true)) return true;
     if (g_dataRootError) {
@@ -592,6 +653,8 @@ bool SaveSettings(const AppSettings& s) {
     }
     return false;
 }
+
+bool SaveSettings(const AppSettings& s) { return SaveSettingsToFile(GetConfigFile(), s); }
 
 void CleanInterruptedImports() {
     std::error_code ec;
@@ -607,15 +670,14 @@ void CleanInterruptedImports() {
         const auto ids = std::wstring_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
         const auto split = ids.find(L'-');
         if (split == std::wstring_view::npos || !isNumber(ids.substr(0, split)) || !isNumber(ids.substr(split + 1))) continue;
-        const auto attr = GetFileAttributesW(it->path().c_str());
+        const std::wstring nativePath = NativePath(it->path());
+        const auto attr = GetFileAttributesW(nativePath.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-            DeleteFileW(it->path().c_str());
+            DeleteFileW(nativePath.c_str());
         }
     }
 
-    // WriteAtomicTextFile() names its temporary `<file>.<pid>.<tid>.tmp`; a crash leaves that file
-    // behind and nothing else removes it. Only names of that exact shape (plus the two fixed names
-    // older builds used) are deleted, so a *.tmp file a user put there is never touched.
+    // Only the application's actual atomic-write targets can have a staging file here.
     const auto isAtomicTempName = [&](std::wstring_view name) {
         if (name == L"settings.ini.tmp" || name == L"crop_cache.ini.tmp") return true;
         if (!name.ends_with(suffix)) return false;
@@ -625,15 +687,18 @@ void CleanInterruptedImports() {
         const auto pidPart = stem.substr(0, tidDot);
         const auto pidDot = pidPart.rfind(L'.');
         if (pidDot == std::wstring_view::npos || pidDot == 0 || pidDot + 1 >= pidPart.size()) return false;
-        return isNumber(pidPart.substr(pidDot + 1)) && isNumber(stem.substr(tidDot + 1));
+        const auto target = pidPart.substr(0, pidDot);
+        return (target == L"settings.ini" || target == L"crop_cache.ini") &&
+               isNumber(pidPart.substr(pidDot + 1)) && isNumber(stem.substr(tidDot + 1));
     };
     std::error_code cfgEc;
     for (fs::directory_iterator it(GetConfigFile().parent_path(), cfgEc), end; !cfgEc && it != end; it.increment(cfgEc)) {
         const auto name = it->path().filename().wstring();
         if (!isAtomicTempName(name)) continue;
-        const auto attr = GetFileAttributesW(it->path().c_str());
+        const std::wstring nativePath = NativePath(it->path());
+        const auto attr = GetFileAttributesW(nativePath.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-            DeleteFileW(it->path().c_str());
+            DeleteFileW(nativePath.c_str());
         }
     }
 }
@@ -685,6 +750,7 @@ static LogFileState g_logState;
 void AppendLog(const std::wstring& msg) {
     SrwLockGuard lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
+    const std::wstring nativeLog = NativePath(logPath);
     // The real size is read once at startup and again only when the cached count passes the limit.
     if (!g_logState.bytesKnown) {
         std::error_code ecSize;
@@ -702,7 +768,8 @@ void AppendLog(const std::wstring& msg) {
             g_logState.bytes = logSize;
             if (g_logState.bytes > kLogRotateBytes) {
                 auto oldLog = GetLogsDir() / L"leapaper.log.old";
-                if (!MoveFileExW(logPath.c_str(), oldLog.c_str(), MOVEFILE_REPLACE_EXISTING) &&
+                const std::wstring nativeOldLog = NativePath(oldLog);
+                if (!MoveFileExW(nativeLog.c_str(), nativeOldLog.c_str(), MOVEFILE_REPLACE_EXISTING) &&
                     !g_logState.rotateFailureReported) {
                     // Reported once only: calling AppendLog() here would recurse into this same
                     // lock and file, so the diagnostic is appended to the line being written.
@@ -717,14 +784,14 @@ void AppendLog(const std::wstring& msg) {
         }
     }
     HANDLE file = CreateFileW(
-        logPath.c_str(), FILE_APPEND_DATA,
+        nativeLog.c_str(), FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
         std::error_code dirEc;
         fs::create_directories(logPath.parent_path(), dirEc);
         file = CreateFileW(
-            logPath.c_str(), FILE_APPEND_DATA,
+            nativeLog.c_str(), FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
@@ -757,4 +824,322 @@ void AppendLog(const std::wstring& msg) {
     CloseHandle(file);
 }
 
+#if defined(LEAPAPER_SETTINGS_SELFTEST)
+// The standalone CTest executable uses a scratch root, never the real portable data directory.
+
+struct SettingsSelfTestReport {
+    int failures = 0;
+
+    void Check(bool ok, const char* what) {
+        if (ok) return;
+        ++failures;
+        std::fprintf(stderr, "settings self-test: FAILED %s\n", what);
+    }
+};
+
+static bool WriteRawTestFile(const fs::path& path, std::string_view bytes) {
+    const std::wstring native = NativePath(path);
+    HANDLE file = CreateFileW(native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = bytes.empty() ||
+        (WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+         written == static_cast<DWORD>(bytes.size()));
+    CloseHandle(file);
+    return ok;
+}
+
+// Produces the raw code units of a UTF-16 file; the fixtures below are BMP-only, so no surrogate
+// handling is needed. `bigEndian` writes the high byte first.
+static std::string Utf16CodeUnits(std::wstring_view text, bool bigEndian) {
+    std::string out;
+    out.reserve(text.size() * 2);
+    for (const wchar_t ch : text) {
+        const auto code = static_cast<std::uint16_t>(ch);
+        const auto lo = static_cast<char>(code & 0xFFu);
+        const auto hi = static_cast<char>((code >> 8) & 0xFFu);
+        out.push_back(bigEndian ? hi : lo);
+        out.push_back(bigEndian ? lo : hi);
+    }
+    return out;
+}
+
+static bool DialogFilterContains(const wchar_t* filter, std::wstring_view needle) {
+    if (!filter) return false;
+    for (const wchar_t* part = filter; *part;) {
+        const std::wstring_view piece(part);
+        if (piece.find(needle) != std::wstring_view::npos) return true;
+        part += piece.size() + 1;
+    }
+    return false;
+}
+
+static bool SameSettings(const AppSettings& a, const AppSettings& b) {
+    return a.language == b.language && a.autoStart == b.autoStart && a.mute == b.mute &&
+           a.volume == b.volume && a.pauseOnFullscreen == b.pauseOnFullscreen &&
+           a.pauseOnMaximized == b.pauseOnMaximized && a.pauseOnBattery == b.pauseOnBattery &&
+           a.activeWallpaper == b.activeWallpaper && a.taskbarEnabled == b.taskbarEnabled &&
+           a.taskbarDesktopStyle == b.taskbarDesktopStyle &&
+           a.taskbarMaximizedStyle == b.taskbarMaximizedStyle &&
+           a.taskbarStartStyle == b.taskbarStartStyle && a.taskbarIconStyle == b.taskbarIconStyle &&
+           a.taskbarDynamicMaximized == b.taskbarDynamicMaximized &&
+           a.taskbarDynamicStart == b.taskbarDynamicStart && a.taskbarHideLine == b.taskbarHideLine;
+}
+
+static int RunSettingsStoreSelfTest() {
+    SettingsSelfTestReport report;
+    const fs::path configDir = GetConfigFile().parent_path();
+    const fs::path wallpaperDir = GetWallpapersDir();
+
+    const fs::path backupPath = configDir / L"selftest-backup.ini";
+    const fs::path parsePath = configDir / L"selftest-parse.ini";
+    const fs::path nulPath = configDir / L"selftest-nul.ini";
+    const fs::path roundPath = configDir / L"selftest-round.ini";
+    const fs::path untrustedPath = configDir / L"selftest-untrusted.ini";
+    const fs::path utf16Path = configDir / L"selftest-utf16le.ini";
+    const fs::path utf16BePath = configDir / L"selftest-utf16be.ini";
+    const fs::path atomicPath = configDir / L"selftest-atomic.txt";
+    const fs::path atomicTemp = configDir / L"settings.ini.1234.5678.tmp";
+    const fs::path keepTemp = configDir / L"selftest-keep.tmp";
+    const fs::path legacySettingsTemp = configDir / L"settings.ini.tmp";
+    const fs::path legacyCropTemp = configDir / L"crop_cache.ini.tmp";
+    const fs::path cropTemp = configDir / L"crop_cache.ini.1234.5678.tmp";
+    const fs::path unrelatedAtomicTemp = configDir / L"notes.1234.5678.tmp";
+    const fs::path targetDir = configDir / L"selftest-target-dir";
+    const fs::path tempDir = configDir / L"settings.ini.1.2.tmp";
+    const fs::path importTemp = wallpaperDir / (L".leapaper-import-" + std::to_wstring(GetCurrentProcessId()) +
+                                                L"-" + std::to_wstring(GetCurrentThreadId() + 1) + L".tmp");
+    const fs::path keepImport = wallpaperDir / L".leapaper-import-not-a-pair.tmp";
+
+    // A. The one-version .bak is taken from the file that is about to be replaced, exactly once per
+    //    process - and this is deliberately the first save of the process.
+    const std::string originalConfig = "language=zh-CN\nvolume=11\n";
+    report.Check(WriteRawTestFile(backupPath, originalConfig), "write the backup fixture");
+    AppSettings firstSave;  // defaults, except the volume that is about to change
+    firstSave.volume = 55;
+    report.Check(SaveSettingsToFile(backupPath, firstSave), "save a settings file");
+    fs::path backupCopyPath = backupPath;
+    backupCopyPath += L".bak";
+    std::string backupCopy;
+    report.Check(ReadSmallTextFile(backupCopyPath, backupCopy) && backupCopy == originalConfig,
+                 "the first save keeps a .bak of the replaced file");
+    firstSave.volume = 56;
+    report.Check(SaveSettingsToFile(backupPath, firstSave), "save a second time");
+    backupCopy.clear();
+    report.Check(ReadSmallTextFile(backupCopyPath, backupCopy) && backupCopy == originalConfig,
+                 "later saves do not rotate the .bak again");
+
+    // B. WriteAtomicTextFile commits the payload and leaves no temporary behind; a failing rename
+    //    (the destination is a directory) removes its temporary and leaves the destination alone.
+    report.Check(WriteAtomicTextFile(atomicPath, "payload\n", false), "atomic write commits");
+    std::string atomicBytes;
+    report.Check(ReadSmallTextFile(atomicPath, atomicBytes) && atomicBytes == "payload\n",
+                 "atomic write reads back");
+    const auto hasTemporary = [&](std::wstring_view stem) {
+        std::error_code dirEc;
+        for (fs::directory_iterator it(configDir, dirEc), end; !dirEc && it != end; it.increment(dirEc)) {
+            const std::wstring name = it->path().filename().wstring();
+            if (name.starts_with(stem) && name.ends_with(L".tmp")) return true;
+        }
+        return false;
+    };
+    report.Check(!hasTemporary(L"selftest-atomic.txt."), "a successful atomic write leaves no temporary");
+    std::error_code dirEc;
+    fs::create_directories(targetDir, dirEc);
+    report.Check(fs::is_directory(targetDir, dirEc), "create the atomic-failure target directory");
+    report.Check(!WriteAtomicTextFile(targetDir, "payload\n", false), "an atomic write onto a directory fails");
+    report.Check(!hasTemporary(L"selftest-target-dir."), "a failed atomic write removes its temporary");
+
+    // C. Known keys are applied, numeric values are clamped, a value may contain '=', and unknown
+    //    keys do not make the file untrusted as long as one known key was recognised.
+    const std::string parseText =
+        "language=en-US\n"
+        "volume=999\n"
+        "taskbarIconStyle=9\n"
+        "pauseOnBattery=true\n"
+        "mute=False\n"
+        "activeWallpaper=data/wallpapers/a=b.mp4\n"
+        "futureKey=ignored\n";
+    report.Check(WriteRawTestFile(parsePath, parseText), "write the parsing fixture");
+    AppSettings parsed;
+    report.Check(LoadSettingsFromFile(parsePath, parsed), "a file with a known key is trusted");
+    report.Check(parsed.language == L"en-US", "language is parsed");
+    report.Check(parsed.volume == 100, "volume is clamped to 100");
+    report.Check(parsed.taskbarIconStyle == 2, "taskbarIconStyle is clamped to 2");
+    report.Check(parsed.pauseOnBattery, "a boolean true value is parsed");
+    report.Check(!parsed.mute, "a boolean false value is recognised regardless of case");
+    report.Check(parsed.activeWallpaper == L"data/wallpapers/a=b.mp4", "a value may contain an equals sign");
+
+    // D. An embedded NUL cannot be part of a path; the value is rejected instead of being truncated.
+    std::string nulText = "activeWallpaper=data/wallpapers/a";
+    nulText.push_back('\0');
+    nulText += "b.mp4\nvolume=12\n";
+    report.Check(WriteRawTestFile(nulPath, nulText), "write the embedded-NUL fixture");
+    AppSettings nulParsed;
+    report.Check(LoadSettingsFromFile(nulPath, nulParsed), "a file with another known key stays trusted");
+    report.Check(nulParsed.activeWallpaper.empty(), "an embedded NUL in activeWallpaper is rejected");
+    report.Check(nulParsed.volume == 12, "other keys are still parsed");
+
+    // E. A file with payload but not a single known key is not trusted: its bytes stay and a .bad
+    //    copy is kept next to it.
+    const std::string untrustedText = "junk with no known key\n";
+    report.Check(WriteRawTestFile(untrustedPath, untrustedText), "write the untrusted fixture");
+    AppSettings untrusted;
+    report.Check(!LoadSettingsFromFile(untrustedPath, untrusted), "a file without a known key is not trusted");
+    std::string untrustedBytes;
+    report.Check(ReadSmallTextFile(untrustedPath, untrustedBytes) && untrustedBytes == untrustedText,
+                 "an untrusted file is left untouched");
+    fs::path untrustedBadPath = untrustedPath;
+    untrustedBadPath += L".bad";
+    std::string untrustedBadBytes;
+    report.Check(ReadSmallTextFile(untrustedBadPath, untrustedBadBytes) && untrustedBadBytes == untrustedText,
+                 "an untrusted file is copied to .bad");
+
+    // F. UTF-16 files (PowerShell ">" and Notepad "Unicode") are decoded, and a later save is UTF-8.
+    //    The BE fixture has no byte-order mark, so it also covers the NUL-parity heuristic.
+    const std::wstring utf16Text = L"language=en-US\nvolume=77\n";
+    std::string utf16Le = "\xFF\xFE";
+    utf16Le += Utf16CodeUnits(utf16Text, false);
+    report.Check(WriteRawTestFile(utf16Path, utf16Le), "write the UTF-16LE fixture");
+    AppSettings utf16Loaded;
+    report.Check(LoadSettingsFromFile(utf16Path, utf16Loaded) && utf16Loaded.language == L"en-US" &&
+                 utf16Loaded.volume == 77, "a UTF-16LE settings file is decoded");
+    report.Check(SaveSettingsToFile(utf16Path, utf16Loaded), "save after loading UTF-16");
+    std::string utf8Bytes;
+    report.Check(ReadSmallTextFile(utf16Path, utf8Bytes) && utf8Bytes.find('\0') == std::string::npos &&
+                 utf8Bytes.starts_with("language=en-US"), "the rewritten settings file is UTF-8");
+    const std::string utf16Be = Utf16CodeUnits(utf16Text, true);
+    report.Check(WriteRawTestFile(utf16BePath, utf16Be), "write the BOM-less UTF-16BE fixture");
+    AppSettings utf16BeLoaded;
+    report.Check(LoadSettingsFromFile(utf16BePath, utf16BeLoaded) && utf16BeLoaded.volume == 77,
+                 "a BOM-less UTF-16BE settings file is decoded");
+
+    // G. Portable paths: a path under the app root is stored relative with forward slashes and
+    //    resolves back; a relative input uses the app root, not the current directory; a file
+    //    outside the app root stays absolute.
+    const fs::path portableTarget = GetAppRoot() / L"data" / L"wallpapers" / L"selftest-video.mp4";
+    const std::wstring portable = ToPortablePath(portableTarget);
+    report.Check(portable == L"data/wallpapers/selftest-video.mp4",
+                 "a path under the app root becomes a portable path");
+    report.Check(ResolvePortablePath(portable).generic_wstring() == portableTarget.generic_wstring(),
+                 "a portable path resolves back to the same file");
+    report.Check(ToPortablePath(fs::path(L"data/wallpapers/relative.mp4")) == L"data/wallpapers/relative.mp4",
+                 "a relative input is anchored to the app root");
+    report.Check(ResolvePortablePath(std::wstring()).empty(), "an empty portable path resolves to empty");
+    if (!GetAppRoot().parent_path().empty()) {
+        const fs::path outside = GetAppRoot().parent_path() / L"leapaper-selftest-outside.mp4";
+        report.Check(fs::path(ToPortablePath(outside)).is_absolute(),
+                     "a file outside the app root stays absolute");
+    }
+
+    // H. CleanInterruptedImports removes only the exact temporary shapes this build and the older
+    //    builds produced, and never a user file or a directory.
+    report.Check(WriteRawTestFile(importTemp, "stale"), "write a stale import staging file");
+    report.Check(WriteRawTestFile(keepImport, "keep"), "write an import-shaped name that is not <pid>-<tid>");
+    report.Check(WriteRawTestFile(atomicTemp, "stale"), "write a stale atomic temporary");
+    report.Check(WriteRawTestFile(keepTemp, "keep"), "write an unrelated .tmp file");
+    report.Check(WriteRawTestFile(legacySettingsTemp, "stale"), "write the legacy settings.ini.tmp");
+    report.Check(WriteRawTestFile(legacyCropTemp, "stale"), "write the legacy crop_cache.ini.tmp");
+    report.Check(WriteRawTestFile(cropTemp, "stale"), "write a stale crop_cache.ini atomic temporary");
+    report.Check(WriteRawTestFile(unrelatedAtomicTemp, "keep"), "write an unrelated atomic-shaped temporary");
+    fs::create_directories(tempDir, dirEc);
+    CleanInterruptedImports();
+    report.Check(!fs::exists(importTemp), "a stale import staging file is removed");
+    report.Check(fs::exists(keepImport), "an import-shaped name that is not <pid>-<tid> is kept");
+    report.Check(!fs::exists(atomicTemp), "a stale atomic temporary is removed");
+    report.Check(fs::exists(keepTemp), "an unrelated .tmp file is kept");
+    report.Check(!fs::exists(legacySettingsTemp), "the legacy settings.ini.tmp is removed");
+    report.Check(!fs::exists(legacyCropTemp), "the legacy crop_cache.ini.tmp is removed");
+    report.Check(!fs::exists(cropTemp), "a stale crop_cache.ini atomic temporary is removed");
+    report.Check(fs::exists(unrelatedAtomicTemp), "an unrelated atomic-shaped temporary is kept");
+    report.Check(fs::exists(tempDir), "a directory with a temporary-shaped name is kept");
+
+    // I. Every persisted field survives a save/load round trip; forgetting a field in either
+    //    direction (a very easy mistake when AppSettings grows) makes this check fail.
+    AppSettings expected;
+    expected.language = L"en-US";
+    expected.autoStart = true;
+    expected.mute = false;
+    expected.volume = 42;
+    expected.pauseOnFullscreen = false;
+    expected.pauseOnMaximized = false;
+    expected.pauseOnBattery = false;
+    expected.activeWallpaper = L"data/wallpapers/round-trip.mp4";
+    expected.taskbarEnabled = false;
+    expected.taskbarDesktopStyle = 0;
+    expected.taskbarMaximizedStyle = 1;
+    expected.taskbarStartStyle = 2;
+    expected.taskbarIconStyle = 0;
+    expected.taskbarDynamicMaximized = true;
+    expected.taskbarDynamicStart = true;
+    expected.taskbarHideLine = false;
+    report.Check(SaveSettingsToFile(roundPath, expected), "save every field");
+    AppSettings roundTripped;
+    report.Check(LoadSettingsFromFile(roundPath, roundTripped) && SameSettings(roundTripped, expected),
+                 "every field survives a save/load round trip");
+
+    // J. The picker filter and the library scan share one container table.
+    report.Check(IsSupportedVideoExtension(L".mp4"), "mp4 is a supported container");
+    report.Check(IsSupportedVideoExtension(L".wmv"), "wmv is a supported container");
+    report.Check(!IsSupportedVideoExtension(L".MP4"), "extension matching requires an already-lowered extension");
+    report.Check(!IsSupportedVideoExtension(L"mp4"), "the leading dot is required");
+    const wchar_t* filter = VideoFileDialogFilter();
+    report.Check(DialogFilterContains(filter, L"*.mp4;*.mov;*.mkv;*.webm;*.wmv"),
+                 "the file dialog filter lists every supported container");
+    report.Check(DialogFilterContains(filter, L"All Files (*.*)"),
+                 "the file dialog filter keeps the all-files entry");
+
+    // K. AppendLog reaches the scratch log directory.
+    AppendLog(L"SettingsStore self-test log line");
+    const fs::path logPath = GetLogsDir() / L"leapaper.log";
+    std::string logBytes;
+    report.Check(ReadSmallTextFile(logPath, logBytes, 3) &&
+                 logBytes.find("SettingsStore self-test log line") != std::string::npos,
+                 "AppendLog writes to data/logs/leapaper.log");
+
+    // L. A missing configuration is the normal first-run path: defaults are returned, no error, and
+    //    no file is created, so the first real save is still allowed to create it.
+    const fs::path missingPath = configDir / L"selftest-missing.ini";
+    AppSettings missingSettings;
+    report.Check(LoadSettingsFromFile(missingPath, missingSettings),
+                 "a missing settings file loads defaults without error");
+    report.Check(missingSettings.volume == AppSettings{}.volume &&
+                 missingSettings.language == AppSettings{}.language,
+                 "a missing settings file yields the compiled-in defaults");
+    report.Check(!fs::exists(missingPath), "loading a missing configuration does not create the file");
+
+    if (report.failures != 0) {
+        std::fprintf(stderr, "settings self-test: %d check(s) failed\n", report.failures);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 } // namespace leapaper
+
+#if defined(LEAPAPER_SETTINGS_SELFTEST)
+int main() {
+    std::error_code ec;
+    const auto parent = fs::temp_directory_path(ec);
+    if (ec) return 1;
+    const auto prefix = L"Leapaper-test-" + std::to_wstring(GetCurrentProcessId()) + L"-";
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto scratch = parent / (prefix + std::to_wstring(i));
+        if (!fs::create_directory(scratch, ec)) {
+            if (ec) return 1;
+            continue;
+        }
+        int rc = 1;
+        try {
+            leapaper::g_selfTestRoot = scratch;
+            rc = leapaper::RunSettingsStoreSelfTest();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "settings self-test: %s\n", e.what());
+        }
+        fs::remove_all(scratch, ec);
+        return ec ? 1 : rc;
+    }
+    return 1;
+}
+#endif
