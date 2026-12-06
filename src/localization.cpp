@@ -52,6 +52,9 @@ constexpr StrEntry kStrings[] = {
     {"BtnImport", L"导入视频…", L"Import Video…"},
     {"BtnPause", L"暂停 / 恢复", L"Pause / Resume"},
     {"BtnOpenDir", L"打开目录", L"Open Folder"},
+    // Re-encodes library videos down to the desktop size and 30 fps; originals go to originals/.
+    {"BtnOptimizeLib", L"优化壁纸库", L"Optimize Library"},
+    {"BtnOptimizing", L"正在优化…", L"Optimizing…"},
     {"LibraryLabel", L"本地壁纸库", L"Local library"},
     {"OpenDialogTitle", L"选择视频壁纸", L"Select Video Wallpaper"},
 

@@ -39,7 +39,8 @@ enum ControlIds : int {
     ID_BTN_CHECK_CODEC,
     ID_BTN_INSTALL_CODEC,
     ID_CHK_AUTOSTART,
-    ID_CMB_LANG
+    ID_CMB_LANG,
+    ID_BTN_OPTIMIZE
 };
 
 constexpr wchar_t kSettingsClass[] = L"LeapaperSettingsWindowClass";
@@ -349,6 +350,7 @@ void SettingsWindow::RecreateFonts() {
     setFont(_btnImport, newBold);
     setFont(_btnPause, newReg);
     setFont(_btnOpenDir, newReg);
+    setFont(_btnOptimize, newReg);
     setFont(_lblLib, newSmall);
     setFont(_listLib, newReg);
     setFont(_lblSecTaskbar, newBold);
@@ -462,6 +464,7 @@ void SettingsWindow::CreateControls() {
     _btnImport  = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_IMPORT), _hInst, nullptr);
     _btnPause   = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_PAUSE), _hInst, nullptr);
     _btnOpenDir = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_OPENDIR), _hInst, nullptr);
+    _btnOptimize = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_OPTIMIZE), _hInst, nullptr);
     _lblLib     = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _listLib    = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY,
                                   0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_LIST_LIB), _hInst, nullptr);
@@ -506,7 +509,7 @@ void SettingsWindow::CreateControls() {
 void SettingsWindow::RegisterTabStops() {
     // Reading order. main.cpp's message loop does not call IsDialogMessage(), so the window owns
     // Tab/Shift+Tab navigation itself through ControlSubclassProc().
-    _tabStops = { _cmbLang, _btnImport, _btnPause, _btnOpenDir, _listLib,
+    _tabStops = { _cmbLang, _btnImport, _btnPause, _btnOpenDir, _btnOptimize, _listLib,
                   _chkTbEnable, _cmbTbDesktop, _cmbTbIconStyle, _chkTbHideLine,
                   _chkTbDynMax, _cmbTbMax, _chkTbDynStart, _cmbTbStart,
                   _chkMute, _trkVol, _chkFull, _chkMax, _chkBat,
@@ -714,6 +717,9 @@ void SettingsWindow::RebuildLayout() {
     const int wImport  = std::max<int>(S(140), textW(_fontBold, Tr("BtnImport", lang)) + S(26));
     const int wPause   = std::max<int>(S(104), textW(_fontRegular, Tr("BtnPause", lang)) + S(26));
     const int wOpenDir = std::max<int>(S(96), textW(_fontRegular, Tr("BtnOpenDir", lang)) + S(26));
+    // The optimize button swaps its label while the library job runs; fit the wider one.
+    const int wOptimize = std::max<int>(S(96), std::max(textW(_fontRegular, Tr("BtnOptimizeLib", lang)),
+                                                        textW(_fontRegular, Tr("BtnOptimizing", lang))) + S(26));
     const int wLibLbl  = textW(_fontSmall, Tr("LibraryLabel", lang)) + S(4);
 
     // The audio switch swaps between two labels, so its box has to fit the wider one.
@@ -749,7 +755,7 @@ void SettingsWindow::RebuildLayout() {
     const int gapCtrl = S(12);
     const int gapValue = S(8);  // track -> value; the value belongs to the control, not to the row edge
     const int groupGap = S(16); // between two switch+picker groups on one row
-    const int rowBtnsW = wImport + gap + wPause + gap + wOpenDir;
+    const int rowBtnsW = wImport + gap + wPause + gap + wOpenDir + gap + wOptimize;
     const int rowVolW = wMute + S(24) + S(40) + gapValue + wVolVal;
     const int rowGuardW = wFull + groupGap + wMaxChk + groupGap + wBatChk;
     const int rowCodecW = wCheck + S(12) + wInstall;
@@ -790,6 +796,7 @@ void SettingsWindow::RebuildLayout() {
         place(_btnImport, x, y, wImport, btnH);
         place(_btnPause, x + wImport + gap, y, wPause, btnH);
         place(_btnOpenDir, x + wImport + wPause + gap * 2, y, wOpenDir, btnH);
+        place(_btnOptimize, x + wImport + wPause + wOpenDir + gap * 3, y, wOptimize, btnH);
         y += btnH + S(6);
         place(_lblLib, x, y, cw, S(18));
         y += S(18) + S(2);
@@ -1365,6 +1372,15 @@ void SettingsWindow::SyncStatusOnly() {
     SetTextIfChanged(_lblStatus, Tr(key, lang));
     const BOOL canPause = _app->HasActiveWallpaper() ? TRUE : FALSE;
     if (IsCtrlEnabled(_btnPause) != (canPause != FALSE)) EnableWindow(_btnPause, canPause);
+    UpdateOptimizeButton();
+}
+
+void SettingsWindow::UpdateOptimizeButton() {
+    if (!_btnOptimize || !_app) return;
+    const bool running = _app->IsOptimizingLibrary();
+    SetTextIfChanged(_btnOptimize, Tr(running ? "BtnOptimizing" : "BtnOptimizeLib", _app->Settings().language));
+    const bool enable = !running && !_libraryFiles.empty();
+    if (IsCtrlEnabled(_btnOptimize) != enable) EnableWindow(_btnOptimize, enable ? TRUE : FALSE);
 }
 
 void SettingsWindow::SyncFromController(bool refreshLibrary) {
@@ -1394,6 +1410,7 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     ApplyLocalization();
     UpdateTaskbarControlStates();
     if (refreshLibrary) RefreshLibrary();
+    UpdateOptimizeButton();
 }
 
 void SettingsWindow::UpdateMuteLabel() {
@@ -1607,6 +1624,7 @@ void SettingsWindow::RefreshLibrary() {
     SendMessageW(_listLib, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(_listLib, nullptr, TRUE);
     _libraryActiveIdx = activeIdx;
+    UpdateOptimizeButton();
 }
 
 namespace {
@@ -1778,7 +1796,7 @@ void SettingsWindow::OnInstallCodecs() {
 
 void SettingsWindow::ResetChildHandles() {
     _lblStatus = _lblLang = _cmbLang = nullptr;
-    _lblSecWp = _lblCurWp = _btnImport = _btnPause = _btnOpenDir = nullptr;
+    _lblSecWp = _lblCurWp = _btnImport = _btnPause = _btnOpenDir = _btnOptimize = nullptr;
     _lblLib = _listLib = nullptr;
     _lblSecTaskbar = _chkTbEnable = _cmbTbDesktop = nullptr;
     _chkTbDynMax = _cmbTbMax = _chkTbDynStart = _cmbTbStart = nullptr;
@@ -2325,6 +2343,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         switch (id) {
         case ID_BTN_IMPORT: OnChooseVideo(); break;
         case ID_BTN_PAUSE: _app->ToggleManualPause(); break;
+        case ID_BTN_OPTIMIZE: _app->OptimizeLibrary(); break;
         case ID_BTN_OPENDIR:
             ShellExecuteW(_hwnd, L"open", GetWallpapersDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;

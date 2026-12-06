@@ -71,6 +71,7 @@ add_executable(Leapaper WIN32
     src/localization.cpp
     src/settings_window.cpp
     src/taskbar_manager.cpp
+    src/video_optimizer.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/leapaper.rc"
     "${CMAKE_CURRENT_BINARY_DIR}/leapaper.manifest"
 )
@@ -153,6 +154,27 @@ if (BUILD_TESTING)
     add_test(NAME picker_missing_owner COMMAND ${CMAKE_COMMAND}
         "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--pick-video -DARG2=0 -DARG3=en-US
         -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME optimize_missing_arguments COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=2 -DARG1=--optimize-video
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME optimize_bad_dimensions COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=2 -DARG1=--optimize-video
+        "-DARG2=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-video.mp4"
+        "-DARG3=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-out.tmp"
+        -DARG4=0 -DARG5=1080 -DARG6=30
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME optimize_bad_fps COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=2 -DARG1=--optimize-video
+        "-DARG2=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-video.mp4"
+        "-DARG3=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-out.tmp"
+        -DARG4=1920 -DARG5=1080 -DARG6=0
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
+    add_test(NAME optimize_missing_video COMMAND ${CMAKE_COMMAND}
+        "-DEXE=$<TARGET_FILE:Leapaper>" -DEXPECT_RC=1 -DARG1=--optimize-video
+        "-DARG2=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-video.mp4"
+        "-DARG3=${CMAKE_CURRENT_BINARY_DIR}/nonexistent-out.tmp"
+        -DARG4=1920 -DARG5=1080 -DARG6=30
+        -P "${LEAPAPER_ASSERT_EXIT_CODE}")
 
     # Compile the actual settings-store translation unit into a console test; the portable EXE
     # is not shipped with test code and the test never opens the user's data directory.
@@ -163,6 +185,8 @@ if (BUILD_TESTING)
     add_test(NAME settings_store_selftest COMMAND LeapaperSettingsTest)
 
     set_tests_properties(crop_missing_argument crop_missing_video picker_missing_arguments
-        picker_signed_owner picker_owner_overflow picker_missing_owner settings_store_selftest
+        picker_signed_owner picker_owner_overflow picker_missing_owner
+        optimize_missing_arguments optimize_bad_dimensions optimize_bad_fps optimize_missing_video
+        settings_store_selftest
         PROPERTIES TIMEOUT 30)
 endif()

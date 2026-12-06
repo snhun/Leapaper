@@ -18,6 +18,10 @@ public:
     virtual void SetAutoStart(bool enabled) = 0;
     virtual void SetVolumeLive(int volume, bool persist) = 0;
     virtual void ApplySettingsChanged(bool languageChanged = false) = 0;
+    // Re-encode library videos that exceed the desktop size or the wallpaper frame-rate cap
+    // (originals are kept in data/wallpapers/originals). Runs in the background.
+    virtual void OptimizeLibrary() = 0;
+    virtual bool IsOptimizingLibrary() const = 0;
 };
 
 } // namespace leapaper

@@ -7,6 +7,7 @@
 #include "settings_window.h"
 #include "srw_lock.h"
 #include "taskbar_manager.h"
+#include "video_optimizer.h"
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -41,6 +42,7 @@ static constexpr UINT_PTR TIMER_TASKBAR_KEEPALIVE = 5;
 static constexpr UINT_PTR TIMER_REATTACH_RETRY = 6;
 static constexpr UINT_PTR TIMER_SAVE_PREFERENCES = 7;
 static constexpr UINT_PTR TIMER_IMPORT_COMPLETION = 8;
+static constexpr UINT_PTR TIMER_LIBRARY_OPTIMIZE = 9;
 
 // A copy that has not moved a byte for this long is treated as stuck (dead share, offline drive).
 static constexpr ULONGLONG kImportStallTimeoutMs = 120000ull;
@@ -96,7 +98,8 @@ bool ParsePickerOwner(std::wstring_view text, HWND& hwnd) noexcept {
 
 struct ImportJob {
     fs::path source;
-    fs::path destination;
+    fs::path destination;  // the worker may switch it to a free .mp4 name when it re-encodes
+    VideoTarget target;    // display size captured on the UI thread when the import started
     // Detach the notification before destroying the tray HWND, even for abandoned workers.
     SrwLock notifyLock;
     HWND notify = nullptr;
@@ -105,8 +108,35 @@ struct ImportJob {
     // CopyFileExW only reports progress while data actually moves, so a dead share can block it for
     // ever without a single callback. This stamp is what lets the 1 Hz fallback notice a stuck job.
     std::atomic<ULONGLONG> lastProgressTick{GetTickCount64()};
-    bool succeeded = false; // Published by finished (release/acquire).
+    bool succeeded = false;   // Published by finished (release/acquire), as is everything below.
+    bool transcoded = false;  // destination is a smaller rendition, not a byte copy of source
 };
+
+// Staging names follow the pattern CleanInterruptedImports() removes after a crash.
+fs::path StagingPathIn(const fs::path& dir) {
+    return dir / (L".leapaper-import-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                  std::to_wstring(GetCurrentThreadId()) + L".tmp");
+}
+
+// First "<stem><ext>", "<stem>_2<ext>", ... that does not exist yet; empty when none can be chosen.
+fs::path ChooseFreeLibraryName(const fs::path& dir, const std::wstring& stem, const std::wstring& ext) {
+    fs::path candidate = dir / (stem + ext);
+    for (int i = 2; ; ++i) {
+        std::error_code ec;
+        const bool exists = fs::exists(candidate, ec);
+        if (!exists && !ec) return candidate;
+        if (ec || i > 999) return {};
+        candidate = dir / (stem + L"_" + std::to_wstring(i) + ext);
+    }
+}
+
+bool HasMp4Extension(const fs::path& p) {
+    return _wcsicmp(p.extension().c_str(), L".mp4") == 0;
+}
+
+bool SamePath(const fs::path& a, const fs::path& b) {
+    return !a.empty() && !b.empty() && _wcsicmp(a.lexically_normal().c_str(), b.lexically_normal().c_str()) == 0;
+}
 
 DWORD CALLBACK CheckImportCancellation(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
                                         DWORD, DWORD, HANDLE, HANDLE, LPVOID context) {
@@ -120,20 +150,47 @@ unsigned __stdcall CopyWallpaper(void* param) {
     auto& job = **owner;
     try {
         if (!job.cancelled.load()) {
-            const fs::path staging = job.destination.parent_path() /
-                (L".leapaper-import-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                 std::to_wstring(GetCurrentThreadId()) + L".tmp");
+            const fs::path staging = StagingPathIn(job.destination.parent_path());
             const auto nativeSource = NativePath(job.source);
             const auto nativeStaging = NativePath(staging);
-            const auto nativeDestination = NativePath(job.destination);
-            const BOOL copied = CopyFileExW(nativeSource.c_str(), nativeStaging.c_str(), CheckImportCancellation,
-                                           &job, nullptr, COPY_FILE_FAIL_IF_EXISTS);
-            const DWORD copyError = copied ? ERROR_SUCCESS : GetLastError();
-            // Never overwrite a destination claimed since the UI chose its name.
-            job.succeeded = copied && !job.cancelled.load() &&
-                            MoveFileExW(nativeStaging.c_str(), nativeDestination.c_str(), 0);
-            if (!job.succeeded && copyError != ERROR_FILE_EXISTS && copyError != ERROR_ALREADY_EXISTS) {
-                DeleteFileW(nativeStaging.c_str());
+            // A video larger than the desktop or faster than kWallpaperMaxFps is stored as a smaller
+            // rendition: playback memory scales with decoded pixels x frame rate. Anything the helper
+            // cannot or need not re-encode falls through to the plain copy below.
+            bool handled = false;
+            const OptimizeOutcome outcome =
+                OptimizeVideoViaHelper(job.source, staging, job.target, job.cancelled, &job.lastProgressTick);
+            if (outcome == OptimizeOutcome::Cancelled) {
+                handled = true;
+            } else if (outcome == OptimizeOutcome::Written) {
+                fs::path destination = job.destination;
+                if (!HasMp4Extension(destination)) {
+                    destination = ChooseFreeLibraryName(destination.parent_path(), destination.stem().wstring(), L".mp4");
+                }
+                if (!destination.empty() && !job.cancelled.load() &&
+                    MoveFileExW(nativeStaging.c_str(), NativePath(destination).c_str(), 0)) {
+                    job.destination = std::move(destination);
+                    job.transcoded = true;
+                    job.succeeded = true;
+                    handled = true;
+                } else {
+                    DeleteFileW(nativeStaging.c_str());
+                    handled = job.cancelled.load();
+                }
+            } else if (outcome == OptimizeOutcome::Unsupported || outcome == OptimizeOutcome::Failed) {
+                AppendLog(L"Wallpaper import: the video was kept as is (not re-encodable here).");
+            }
+            if (!handled && !job.cancelled.load()) {
+                const auto nativeDestination = NativePath(job.destination);
+                job.lastProgressTick.store(GetTickCount64(), std::memory_order_relaxed);
+                const BOOL copied = CopyFileExW(nativeSource.c_str(), nativeStaging.c_str(), CheckImportCancellation,
+                                               &job, nullptr, COPY_FILE_FAIL_IF_EXISTS);
+                const DWORD copyError = copied ? ERROR_SUCCESS : GetLastError();
+                // Never overwrite a destination claimed since the UI chose its name.
+                job.succeeded = copied && !job.cancelled.load() &&
+                                MoveFileExW(nativeStaging.c_str(), nativeDestination.c_str(), 0);
+                if (!job.succeeded && copyError != ERROR_FILE_EXISTS && copyError != ERROR_ALREADY_EXISTS) {
+                    DeleteFileW(nativeStaging.c_str());
+                }
             }
         }
     } catch (...) {
@@ -148,6 +205,68 @@ unsigned __stdcall CopyWallpaper(void* param) {
 void DetachImportNotification(ImportJob& job) {
     SrwLockGuard lock(job.notifyLock);
     job.notify = nullptr;
+}
+
+// "Optimize library": re-encodes the oversized videos already in data/wallpapers. The originals are
+// moved to data/wallpapers/originals/ (the library copy may be the only one the user has), and the
+// smaller rendition takes over the library name. Media Foundation opens files with delete sharing,
+// so this works while the file is the playing wallpaper (verified); the UI thread then reloads it.
+struct LibraryOptimizeJob {
+    struct Replaced {
+        fs::path oldPath;   // library entry that was re-encoded (no longer exists under this name
+        fs::path newPath;   //   unless newPath == oldPath)
+        fs::path original;  // where the untouched original now lives
+    };
+    std::vector<fs::path> files;
+    VideoTarget target;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> finished{false};
+    SrwLock lock;                    // guards replaced
+    std::vector<Replaced> replaced;  // drained by the UI thread
+    int optimized = 0, skipped = 0, failed = 0;  // published by finished
+};
+
+unsigned __stdcall OptimizeLibraryWorker(void* param) {
+    const std::unique_ptr<std::shared_ptr<LibraryOptimizeJob>> owner(static_cast<std::shared_ptr<LibraryOptimizeJob>*>(param));
+    auto& job = **owner;
+    try {
+        const fs::path dir = GetWallpapersDir();
+        const fs::path originals = dir / L"originals";
+        for (const fs::path& file : job.files) {
+            if (job.cancelled.load()) break;
+            const fs::path staging = StagingPathIn(dir);
+            const auto nativeStaging = NativePath(staging);
+            const OptimizeOutcome outcome = OptimizeVideoViaHelper(file, staging, job.target, job.cancelled, nullptr);
+            if (outcome == OptimizeOutcome::Cancelled) break;
+            if (outcome != OptimizeOutcome::Written) {
+                ++(outcome == OptimizeOutcome::Failed ? job.failed : job.skipped);
+                continue;
+            }
+            std::error_code ec;
+            fs::create_directories(originals, ec);
+            const fs::path keep = ChooseFreeLibraryName(originals, file.stem().wstring(), file.extension().wstring());
+            if (keep.empty() || !MoveFileExW(NativePath(file).c_str(), NativePath(keep).c_str(), 0)) {
+                DeleteFileW(nativeStaging.c_str());
+                ++job.failed;
+                continue;
+            }
+            fs::path target = file;
+            if (!HasMp4Extension(file)) target = ChooseFreeLibraryName(dir, file.stem().wstring(), L".mp4");
+            if (target.empty() || !MoveFileExW(nativeStaging.c_str(), NativePath(target).c_str(), 0)) {
+                MoveFileExW(NativePath(keep).c_str(), NativePath(file).c_str(), 0);  // put the original back
+                DeleteFileW(nativeStaging.c_str());
+                ++job.failed;
+                continue;
+            }
+            ++job.optimized;
+            SrwLockGuard lock(job.lock);
+            job.replaced.push_back({ file, target, keep });
+        }
+    } catch (...) {
+        // No exception may unwind across the CRT thread entry point.
+    }
+    job.finished.store(true, std::memory_order_release);
+    return 0;
 }
 
 } // namespace
@@ -242,6 +361,34 @@ public:
         return ApplyWallpaperInternal(fullPath, true);
     }
 
+    void OptimizeLibrary() override {
+        if (_shutdownDone || _libraryJob || !_trayHwnd) return;
+        auto files = ListLocalWallpapers();
+        if (files.empty()) return;
+        CleanInterruptedImportsOnce();  // before this job creates staging files of its own
+        auto job = std::make_shared<LibraryOptimizeJob>();
+        job->files = std::move(files);
+        job->target = CurrentWallpaperTarget();
+        if (!SetTimer(_trayHwnd, TIMER_LIBRARY_OPTIMIZE, 1000, nullptr)) {
+            AppendLog(L"Library optimization: unable to schedule progress checks.");
+            return;
+        }
+        auto workerArg = std::make_unique<std::shared_ptr<LibraryOptimizeJob>>(job);
+        auto* rawArg = workerArg.release();  // Ownership transfers as soon as the thread starts.
+        _libraryThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, OptimizeLibraryWorker, rawArg, 0, nullptr));
+        if (!_libraryThread) {
+            delete rawArg;
+            KillTimer(_trayHwnd, TIMER_LIBRARY_OPTIMIZE);
+            AppendLog(L"Library optimization: unable to start the worker.");
+            return;
+        }
+        SetThreadPriority(_libraryThread, THREAD_PRIORITY_BELOW_NORMAL);
+        _libraryJob = std::move(job);
+        SyncSettingsAll(false);
+    }
+
+    bool IsOptimizingLibrary() const override { return _libraryJob != nullptr; }
+
 private:
     bool ApplyWallpaperInternal(fs::path fullPath, bool allowFallback) {
         std::error_code ec;
@@ -329,6 +476,7 @@ public:
         g_instance = nullptr;
         CancelImport();
         if (_importJob) DetachImportNotification(*_importJob);
+        if (_libraryJob) _libraryJob->cancelled.store(true);
         if (_settingsWnd) _settingsWnd->PrepareForAppExit();
         // Revert Explorer changes before video teardown, which can be delayed by a codec.
         if (_hostAttached && _hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
@@ -347,6 +495,14 @@ public:
         for (HANDLE worker : _abandonedImports) {
             if (worker) CloseHandle(worker);
         }
+        // The library worker kills its helper within ~100 ms of the cancel above; the job object
+        // reaps the helper anyway if the process exits first.
+        if (_libraryThread) {
+            WaitForSingleObject(_libraryThread, endingSession ? 100u : 500u);
+            CloseHandle(_libraryThread);
+            _libraryThread = nullptr;
+        }
+        _libraryJob.reset();
         UnhookUnifiedWinEvents();
         RemoveProgmanReorderHook();
         if (_trayHwnd) {
@@ -359,6 +515,7 @@ public:
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
             KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
             KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
+            KillTimer(_trayHwnd, TIMER_LIBRARY_OPTIMIZE);
             if (_sessionRegistered) {
                 WTSUnRegisterSessionNotification(_trayHwnd);
                 _sessionRegistered = false;
@@ -409,24 +566,17 @@ private:
         if (_importJob || _queuedImportSource.empty()) return;
         CleanInterruptedImportsOnce();
         const auto source = std::exchange(_queuedImportSource, fs::path{});
-        const fs::path dir = GetWallpapersDir();
-        const auto stem = source.stem().wstring();
-        const auto ext = source.extension().wstring();
-        fs::path destination = dir / source.filename();
-        for (int i = 2; ; ++i) {
-            std::error_code ec;
-            const bool exists = fs::exists(destination, ec);
-            if (!exists && !ec) break;
-            if (ec || i > 999) {
-                // Leave direct playback intact if a portable copy cannot be made.
-                AppendLog(L"Wallpaper import: unable to choose a free library filename.");
-                return;
-            }
-            destination = dir / (stem + L"_" + std::to_wstring(i) + ext);
+        fs::path destination = ChooseFreeLibraryName(GetWallpapersDir(), source.stem().wstring(),
+                                                     source.extension().wstring());
+        if (destination.empty()) {
+            // Leave direct playback intact if a portable copy cannot be made.
+            AppendLog(L"Wallpaper import: unable to choose a free library filename.");
+            return;
         }
         auto job = std::make_shared<ImportJob>();
         job->source = source;
         job->destination = std::move(destination);
+        job->target = CurrentWallpaperTarget();
         job->notify = _trayHwnd;
         auto workerArg = std::make_unique<std::shared_ptr<ImportJob>>(job);
         // Arm the low-rate fallback for the duration of a copy only (PostMessage can fail).
@@ -469,7 +619,14 @@ private:
         CloseHandle(std::exchange(_importThread, nullptr));
         KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
         if (job->succeeded) {
-            if (!job->cancelled.load() && HasActiveWallpaper()) {
+            if (!job->cancelled.load() && HasActiveWallpaper() && job->transcoded) {
+                // The library now holds a lighter rendition than the file being played. Switch to it
+                // so the saving applies right away; the source (confirmed once its first frame
+                // showed) stays the fallback should the new file not play.
+                AppendLog(L"Wallpaper import: stored a rendition sized for this desktop (at most " +
+                          std::to_wstring(kWallpaperMaxFps) + L" fps).");
+                SwitchPlaybackTo(job->destination);
+            } else if (!job->cancelled.load() && HasActiveWallpaper()) {
                 const bool knownPlayable = _player.HasPresentedFrame();
                 _settings.activeWallpaper = ToPortablePath(job->destination);
                 if (knownPlayable) {
@@ -483,6 +640,58 @@ private:
             AppendLog(L"Wallpaper import: unable to copy the selected file to the library.");
         }
         StartQueuedImport();
+    }
+
+    // Plays `path` in place of the current wallpaper without the side effects of a user selection
+    // (ApplyWallpaperInternal treats a selection as "resume"): a manual pause survives the switch.
+    void SwitchPlaybackTo(const fs::path& path) {
+        const bool keepManualPause = _manualPaused;
+        if (!ApplyWallpaperInternal(path, true)) return;
+        if (keepManualPause && !_manualPaused && HasActiveWallpaper()) {
+            _manualPaused = true;
+            ApplyPauseState();
+            SyncSettingsStatus();
+        }
+    }
+
+    // UI thread: take over the files the library worker has replaced so far.
+    void ApplyOptimizedLibraryItems() {
+        if (!_libraryJob) return;
+        std::vector<LibraryOptimizeJob::Replaced> items;
+        {
+            SrwLockGuard lock(_libraryJob->lock);
+            items.swap(_libraryJob->replaced);
+        }
+        if (items.empty()) return;
+        for (const auto& item : items) {
+            const fs::path active = ResolvePortablePath(_settings.activeWallpaper);
+            if (HasActiveWallpaper() && SamePath(active, item.oldPath)) {
+                // The fallback must name a file that still exists: the original now lives in
+                // originals/. Once the new rendition shows its first frame it becomes the confirmed one.
+                if (SamePath(ResolvePortablePath(_confirmedWallpaper), item.oldPath)) {
+                    _confirmedWallpaper = ToPortablePath(item.original);
+                }
+                SwitchPlaybackTo(item.newPath);
+            } else if (SamePath(ResolvePortablePath(_confirmedWallpaper), item.oldPath)) {
+                _confirmedWallpaper = ToPortablePath(item.newPath);
+                SavePreferences();
+            }
+        }
+        SyncSettingsAll(true);
+    }
+
+    void FinishLibraryOptimizeIfReady() {
+        if (!_libraryJob) return;
+        ApplyOptimizedLibraryItems();
+        if (!_libraryJob->finished.load(std::memory_order_acquire)) return;
+        ApplyOptimizedLibraryItems();  // anything published between the first drain and finished
+        const auto job = std::move(_libraryJob);
+        if (_libraryThread) CloseHandle(std::exchange(_libraryThread, nullptr));
+        if (_trayHwnd) KillTimer(_trayHwnd, TIMER_LIBRARY_OPTIMIZE);
+        AppendLog(L"Library optimization: " + std::to_wstring(job->optimized) + L" re-encoded, " +
+                  std::to_wstring(job->skipped) + L" already fit, " + std::to_wstring(job->failed) +
+                  L" kept as is. Originals are in data\\wallpapers\\originals.");
+        SyncSettingsAll(true);
     }
 
     void QueuePreferenceSave() {
@@ -1147,6 +1356,8 @@ private:
                 g_instance->FlushPreferenceSave();
             } else if (wParam == TIMER_IMPORT_COMPLETION) {
                 g_instance->FinishImportIfReady();
+            } else if (wParam == TIMER_LIBRARY_OPTIMIZE) {
+                g_instance->FinishLibraryOptimizeIfReady();
             } else if (wParam == TIMER_EVAL_DEBOUNCE) {
                 KillTimer(hwnd, TIMER_EVAL_DEBOUNCE);
                 g_instance->_evalPending = false;
@@ -1300,6 +1511,8 @@ private:
     std::array<HANDLE, 2> _abandonedImports{};
     fs::path _queuedImportSource;
     HANDLE _importThread = nullptr;
+    std::shared_ptr<LibraryOptimizeJob> _libraryJob;  // "Optimize library" in progress
+    HANDLE _libraryThread = nullptr;
     std::wstring _confirmedWallpaper;
     bool _hostAttached = false;
     bool _hostNeedsRebind = false;
@@ -1346,6 +1559,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             std::wstring path(argv[2]);
             LocalFree(argv);
             return leapaper::RunBorderCropProbeSubprocess(path);
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--optimize-video") == 0) {
+            const int rc = leapaper::RunVideoOptimizeSubprocess(argc, argv);
+            LocalFree(argv);
+            return rc;
         }
         if (argc >= 2 && wcscmp(argv[1], L"--pick-video") == 0) {
             HWND ownerHwnd = nullptr;

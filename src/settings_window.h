@@ -82,6 +82,7 @@ private:
     void ApplyTitleBarDarkMode();
     void ApplyLocalization();
     void UpdateCodecStatusLabel();
+    void UpdateOptimizeButton();  // label and enabled state follow the library job
     void UpdateMuteLabel();     // the audio switch names its own state (静音 / 音量)
     void UpdateTaskbarControlStates();
     void PaintCards(HDC hdc);
@@ -150,6 +151,7 @@ private:
 
     HWND _lblStatus = nullptr, _lblLang = nullptr, _cmbLang = nullptr;
     HWND _lblSecWp = nullptr, _lblCurWp = nullptr, _btnImport = nullptr, _btnPause = nullptr, _btnOpenDir = nullptr;
+    HWND _btnOptimize = nullptr;
     HWND _lblLib = nullptr, _listLib = nullptr;
     HWND _lblSecTaskbar = nullptr, _chkTbEnable = nullptr, _cmbTbDesktop = nullptr;
     HWND _chkTbDynMax = nullptr, _cmbTbMax = nullptr, _chkTbDynStart = nullptr, _cmbTbStart = nullptr;
