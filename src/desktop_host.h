@@ -3,6 +3,7 @@
 
 namespace leapaper {
 
+bool GetDesktopVirtualRect(RECT& out);
 bool AttachWindowToDesktop(HWND wallpaperHwnd);
 bool IsWallpaperProperlyAttached(HWND wallpaperHwnd);
 bool EnsureDesktopZOrder(HWND wallpaperHwnd);

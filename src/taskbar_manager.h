@@ -1,6 +1,5 @@
 #pragma once
 #include <windows.h>
-#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>

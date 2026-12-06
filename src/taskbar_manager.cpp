@@ -17,8 +17,6 @@ namespace leapaper {
 
 namespace {
 
-constexpr DWORD kEventSystemPeekStart = 0x0021;
-constexpr DWORD kEventSystemPeekEnd = 0x0022;
 constexpr UINT_PTR kStartMenuGuardTimerId = 0x5442u;
 constexpr UINT_PTR kTransitionReassertTimerId = 0x5443u;
 
@@ -30,6 +28,24 @@ static bool ClassNameEquals(HWND hwnd, const wchar_t* target) {
     wchar_t buf[64]{};
     int n = GetClassNameW(hwnd, buf, 64);
     return n > 0 && wcscmp(buf, target) == 0;
+}
+
+static bool IsExplorerWindow(HWND hwnd);
+
+// Locate Explorer's real primary taskbar window, ignoring decoy Shell_TrayWnd windows created by
+// third-party shells or docks.
+static HWND FindExplorerMainTaskbar(DWORD* outPid = nullptr) {
+    HWND bar = nullptr;
+    while ((bar = FindWindowExW(nullptr, bar, L"Shell_TrayWnd", nullptr)) != nullptr) {
+        if (IsExplorerWindow(bar)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(bar, &pid);
+            if (outPid) *outPid = pid;
+            return bar;
+        }
+    }
+    if (outPid) *outPid = 0;
+    return nullptr;
 }
 
 static bool IsExplorerWindow(HWND hwnd) {
@@ -416,8 +432,8 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             }
         }
 
-        HWND mainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
         DWORD barPid = 0;
+        HWND mainBar = FindExplorerMainTaskbar(&barPid);
         DWORD barTid = mainBar ? GetWindowThreadProcessId(mainBar, &barPid) : 0;
         if (!barTid || barPid != arg->explorerPid || isStale()) {
             finishToken();
@@ -524,6 +540,11 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, PublishPolicy publ
     }
 
     if (alreadyReady) {
+        _tapIpcExisted = false;
+        if (_tapPreviousNotified) {
+            if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
+            if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
+        }
         _tapCtx->tapExplorerPid.store(explorerPid);
         _tapCtx->xamlTapActive.store(true);
         return true;
@@ -738,7 +759,10 @@ UINT TaskbarManager::KeepAliveIntervalMs() const {
     }
     const auto now = GetTickCount64();
     if (_nextTapRetryTick <= now) return 2500u;
-    return static_cast<UINT>(std::clamp(_nextTapRetryTick - now, 2500ull, 60000ull));
+    // Quantize to 500 ms so SyncTaskbarKeepAliveTimer() does not reset SetTimer() for minor jitter.
+    const ULONGLONG remaining = std::clamp(_nextTapRetryTick - now, 2500ull, 60000ull);
+    const ULONGLONG quantized = ((remaining + 250ull) / 500ull) * 500ull;
+    return static_cast<UINT>(std::clamp(quantized, 2500ull, 60000ull));
 }
 
 void TaskbarManager::ApplyConfig(const TaskbarConfig& config) {
@@ -812,6 +836,12 @@ void TaskbarManager::OnTaskbarCreated() {
         _tapReadyEvt = nullptr;
         _tapReadyEvtPid = 0;
     }
+    // The previous Explorer process is gone, so no old TAP instance remains to retire-wait on.
+    _tapIpcExisted = false;
+    if (_tapPreviousNotified) {
+        if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
+        if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
+    }
     SyncDynamicSubscriptions();
     if (_config.enabled && !_sessionLocked) ResetState();
 }
@@ -837,11 +867,11 @@ void TaskbarManager::OnSettingChange(UINT uiAction, LPARAM lParam) {
     } else if (lParam != 0) {
         const wchar_t* section = reinterpret_cast<const wchar_t*>(lParam);
         if (_wcsicmp(section, L"ImmersiveColorSet") == 0) {
-            const bool nextDark = IsTaskbarDarkTheme();
-            if (nextDark != _isTaskbarDark) {
-                _isTaskbarDark = nextDark;
-                RefreshAllAttributes(true);
-            }
+            // Accent color and Transparency Effects changes also broadcast ImmersiveColorSet
+            // without flipping dark/light polarity, and Explorer can reset taskbar brushes on them.
+            _isTaskbarDark = IsTaskbarDarkTheme();
+            RefreshAllAttributes(true);
+            ScheduleTransitionReassert();
         }
     }
 }
@@ -1070,9 +1100,8 @@ void TaskbarManager::OnStartMenuVisibilityChanged(bool visible) {
 
 bool TaskbarManager::SyncExplorerTapState(bool throttled, PublishPolicy publish) {
     if (!_tapCtx) return false;
-    HWND liveMainBar = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD livePid = 0;
-    if (liveMainBar) GetWindowThreadProcessId(liveMainBar, &livePid);
+    FindExplorerMainTaskbar(&livePid);
     if (livePid == 0) {
         if (throttled) {
             _tapCtx->consecutiveFailures.fetch_add(1);
@@ -1315,13 +1344,8 @@ void TaskbarManager::ResetState(bool attach) {
     const bool autoHide = (SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) != 0;
 
     DWORD xamlExplorerPid = 0;
-    HWND mainBar = nullptr;
-    while ((mainBar = FindWindowExW(nullptr, mainBar, L"Shell_TrayWnd", nullptr)) != nullptr) {
-        if (IsExplorerWindow(mainBar)) {
-            GetWindowThreadProcessId(mainBar, &xamlExplorerPid);
-            InsertTaskbar(GetTaskbarMonitor(mainBar, autoHide), mainBar);
-            break;
-        }
+    if (HWND mainBar = FindExplorerMainTaskbar(&xamlExplorerPid)) {
+        InsertTaskbar(GetTaskbarMonitor(mainBar, autoHide), mainBar);
     }
 
     HWND secBar = nullptr;

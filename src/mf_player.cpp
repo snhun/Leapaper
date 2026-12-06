@@ -179,6 +179,7 @@ struct SharedCropResult {
     HWND notifyHwnd = nullptr;
     uint32_t pendingGen = 0;
     uint32_t generation = 0;
+    std::wstring probedPath;
     MFVideoNormalizedRect rect{ 0.0f, 0.0f, 1.0f, 1.0f };
 };
 
@@ -646,13 +647,16 @@ static bool ProbeVideoBordersViaHelper(
     if (!SpawnSelfWithStdoutPipe(args, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, 1024, child)) {
         return false;
     }
+    HANDLE job = AttachProcessToKillOnCloseJob(child.hProcess);
 
     bool exited = false;
+    bool terminated = false;
     constexpr int kMaxWaitSlices = 300; // 15s cap
     for (int i = 0; i < kMaxWaitSlices; ++i) {
         if (activeGen.load() != jobGen) {
             TerminateProcess(child.hProcess, 1);
             WaitForSingleObject(child.hProcess, 200);
+            terminated = true;
             break;
         }
         if (WaitForSingleObject(child.hProcess, 50) == WAIT_OBJECT_0) {
@@ -660,7 +664,7 @@ static bool ProbeVideoBordersViaHelper(
             break;
         }
     }
-    if (!exited && activeGen.load() == jobGen) {
+    if (!exited && !terminated) {
         TerminateProcess(child.hProcess, 1);
         WaitForSingleObject(child.hProcess, 200);
     }
@@ -669,6 +673,7 @@ static bool ProbeVideoBordersViaHelper(
     if (exited) GetExitCodeProcess(child.hProcess, &exitCode);
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
+    if (job) CloseHandle(job);
 
     char buf[128]{};
     DWORD totalRead = 0;
@@ -723,11 +728,11 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
         }
         if (state->activeGen.load() != jobGen) continue;
         StoreCropCache(jobPath, nr);
-        const bool hasCrop = (nr.left > 0.0f || nr.top > 0.0f || nr.right < 1.0f || nr.bottom < 1.0f);
-        if (hasCrop) {
+        {
             SrwLockGuard lock(state->mtx);
             if (state->activeGen.load() != jobGen) continue;
             state->generation = jobGen;
+            state->probedPath = jobPath;
             state->rect = nr;
             const HWND notify = state->notifyHwnd;
             if (notify && IsWindow(notify)) {
@@ -741,8 +746,10 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 } // namespace
 
 int RunBorderCropProbeSubprocess(const std::wstring& path) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::error_code ec;
-    if (path.empty() || !std::filesystem::is_regular_file(std::filesystem::path(path), ec)) return 1;
+    const std::wstring nativePath = path.empty() ? std::wstring() : NativePath(std::filesystem::path(path));
+    if (nativePath.empty() || !std::filesystem::is_regular_file(std::filesystem::path(nativePath), ec)) return 1;
     // This short-lived child is the only place the process ever loads mfreadwrite.dll. On a system
     // without the Media Feature Pack the import would raise a delay-load SEH exception inside the
     // child instead of a clean failure, so prove the runtime exists before the first MF call.
@@ -755,7 +762,7 @@ int RunBorderCropProbeSubprocess(const std::wstring& path) {
     if (SUCCEEDED(mfHr)) {
         MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
         bool hasCrop = false;
-        if (ProbeVideoBordersInProcess(path, nr, hasCrop)) {
+        if (ProbeVideoBordersInProcess(nativePath, nr, hasCrop)) {
             char buf[96];
             const size_t n = FormatCropRectCsv(nr, buf, sizeof(buf) - 1);
             if (n > 0) {
@@ -980,6 +987,12 @@ bool MediaFoundationPlayer::RetargetComposition(HWND newHostHwnd) {
     }
     if (_hasVideo.load() && !_presentedFrame.load() && readyState >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA) {
         PostMessageW(newHostHwnd, WM_MF_BIND_SURFACE, 0, 0);
+    }
+    if (_hasVideo.load() && !_sourceFailed.load()) {
+        ComPtr<IMFMediaError> err;
+        if (SUCCEEDED(_engineEx->GetError(&err)) && err && err->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR) {
+            PostMessageW(newHostHwnd, WM_MF_ERROR, static_cast<WPARAM>(err->GetErrorCode()), 0);
+        }
     }
     // Retarget pending and running probes. If the result was already posted to a destroyed
     // HWND, consumption below recovers it from shared state without waiting for a new probe.
@@ -1213,19 +1226,26 @@ void MediaFoundationPlayer::OnCropReady(uint32_t generation) {
     if (_shuttingDown.load() || !_cropState || generation != _loadGeneration.load() ||
         generation == _cropResolvedGen) return;
     MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
+    std::wstring probedPath;
     {
         SrwLockGuard lock(_cropState->mtx);
         if (_cropState->generation != generation) return;
         nr = _cropState->rect;
+        probedPath = _cropState->probedPath;
     }
+    const bool cropChanged = (nr.left != _contentCrop.left || nr.top != _contentCrop.top ||
+                              nr.right != _contentCrop.right || nr.bottom != _contentCrop.bottom);
     _contentCrop = nr;
     _cropResolvedGen = generation;
-    // If background import already swapped _currentPath to the library destination while probing, cache it there too.
-    if (!_currentPath.empty()) {
+    // Only mirror into crop_cache.ini when background import swapped _currentPath while probing;
+    // BorderCropProbeThreadProc already persisted probedPath on the worker thread.
+    if (!_currentPath.empty() && _currentPath != probedPath) {
         StoreCropCache(_currentPath, nr);
     }
-    if (!_paused.load()) BindDirectCompositionSurface(true);
-    else _cropNeedsBind = true;
+    if (cropChanged) {
+        if (!_paused.load()) BindDirectCompositionSurface(true);
+        else _cropNeedsBind = true;
+    }
 }
 
 void MediaFoundationPlayer::CancelLoopMarker() {
@@ -1615,6 +1635,7 @@ void MediaFoundationPlayer::ClearSource() {
         SrwLockGuard lock(_cropState->mtx);
         _cropState->notifyHwnd = nullptr;
         _cropState->pendingPath.clear();
+        _cropState->probedPath.clear();
         _cropState->generation = 0;
         _cropState->rect = MFVideoNormalizedRect{ 0.0f, 0.0f, 1.0f, 1.0f };
     }

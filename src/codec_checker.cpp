@@ -3,7 +3,6 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <mfapi.h>
-#include <mfidl.h>
 #include <optional>
 
 namespace leapaper {
@@ -20,7 +19,7 @@ static std::optional<bool> HasMfVideoDecoder(const GUID& subtype) {
     UINT32 count = 0;
     HRESULT hr = MFTEnumEx(
         MFT_CATEGORY_VIDEO_DECODER,
-        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         &inType, nullptr, &activates, &count);
 
     if (activates) {
@@ -72,6 +71,9 @@ CodecCheckResult CheckVideoCodecs() {
     // Windows N (see VideoRuntime).
     if (!ProbeVideoRuntime().mfplat) {
         result.unavailable = true;
+        result.codecs = {
+            { L"Media Feature Pack (H.264)", false, L"", false, true },
+        };
         AppendLog(L"Codec check: Media Foundation runtime (mfplat.dll) is missing; "
                   L"Windows N needs the Media Feature Pack.");
         return result;

@@ -79,6 +79,7 @@ private:
     void RegisterTabStops();
     void FocusStep(bool backwards) const;
     void FocusFirstControl();
+    void SetControlEnabled(HWND ctrl, bool enabled);
     void ApplyTitleBarDarkMode();
     void ApplyLocalization();
     void UpdateCodecStatusLabel();
@@ -132,6 +133,8 @@ private:
     bool _scrollH = false;
     int _scrollX = 0;
     int _scrollY = 0;
+    int _wheelRemX = 0;
+    int _wheelRemY = 0;
     int _contentW = 0;
     int _contentH = 0;
     int _viewW = 0;

@@ -44,6 +44,9 @@ struct HelperProcessPipe {
 
 const std::wstring& GetCurrentExePath();
 bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD pipeBufferSize, HelperProcessPipe& out);
+// Ties a short-lived helper child to a kill-on-close Job Object so it cannot outlive a crash or exit.
+// Returns the job handle (caller closes it after the child exits), or nullptr if unavailable.
+HANDLE AttachProcessToKillOnCloseJob(HANDLE hProcess);
 
 // Single source of truth for the supported containers: the OPENFILENAME filter and the library
 // scan are both generated from it, so they can never drift apart.

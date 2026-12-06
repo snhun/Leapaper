@@ -27,13 +27,12 @@ static bool g_dataRootErrorReported = false;
 static fs::path g_selfTestRoot;
 #endif
 
-// Raw Win32 file APIs stop at MAX_PATH unless the machine also enables LongPathsEnabled; the
-// manifest alone is not enough. A portable build can be unpacked into a deep folder, so every
-// direct Win32 call in this file passes its path through here. std::filesystem already extends
-// paths internally on MSVC, and only an absolute path can carry the `\\?\` prefix.
+// Win32 file APIs stop at MAX_PATH (260) and directory APIs stop at MAX_PATH - 12 (248) unless
+// LongPathsEnabled is enabled in the registry; the manifest alone is not enough, and MSVC's
+// std::filesystem does not auto-prefix `\\?\` either. Extend absolute paths above 248 chars.
 std::wstring NativePath(const fs::path& path) {
     std::wstring native = path.native();
-    if (native.size() < MAX_PATH) return native;
+    if (native.size() < MAX_PATH - 12) return native;
     if (native.starts_with(L"\\\\?\\") || native.starts_with(L"\\\\.\\")) return native;
     if (!path.is_absolute()) return native;
     // Extended paths bypass Win32 separator normalization, so they must use backslashes only.
@@ -195,6 +194,20 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
     return true;
 }
 
+HANDLE AttachProcessToKillOnCloseJob(HANDLE hProcess) {
+    if (!hProcess) return nullptr;
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) return nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job, hProcess)) {
+        CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
 std::string WideToUtf8(std::wstring_view w) {
     if (w.empty() || w.size() > std::numeric_limits<int>::max()) return {};
     int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -277,7 +290,7 @@ bool WriteAtomicTextFile(const fs::path& dst, std::string_view bytes, bool flush
     HANDLE file = CreateFileW(nativeTmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
         std::error_code dirEc;
-        fs::create_directories(dst.parent_path(), dirEc);
+        fs::create_directories(fs::path(NativePath(dst.parent_path())), dirEc);
         file = CreateFileW(nativeTmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -328,7 +341,7 @@ const fs::path& GetDataRoot() {
         const fs::path dirs[] = { dataDir / L"config", dataDir / L"wallpapers", dataDir / L"logs" };
         for (const auto& dir : dirs) {
             std::error_code ec;
-            fs::create_directories(dir, ec);
+            fs::create_directories(fs::path(NativePath(dir)), ec);
             if (ec && !g_dataRootError) {
                 g_dataRootError = ec;
                 g_dataRootErrorPath = dir.wstring();
@@ -401,8 +414,9 @@ fs::path ResolvePortablePath(const std::wstring& storedPath) {
 
 std::vector<fs::path> ListLocalWallpapers() {
     std::vector<std::pair<fs::path, fs::file_time_type>> items;
+    const fs::path wallpapersDir = GetWallpapersDir();
     std::error_code ec;
-    for (fs::directory_iterator it(GetWallpapersDir(), ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(fs::path(NativePath(wallpapersDir)), ec), end; !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
         auto ext = entry.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
@@ -410,7 +424,8 @@ std::vector<fs::path> ListLocalWallpapers() {
         std::error_code fileEc;
         if (!entry.is_regular_file(fileEc) || fileEc) continue;
         const auto mtime = entry.last_write_time(fileEc);
-        items.emplace_back(entry.path(), fileEc ? fs::file_time_type::min() : mtime);
+        // Keep unextended paths for display and ToPortablePath() even when wallpapersDir was extended.
+        items.emplace_back(wallpapersDir / entry.path().filename(), fileEc ? fs::file_time_type::min() : mtime);
     }
     std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
         if (a.second != b.second) return a.second > b.second;
@@ -464,6 +479,7 @@ static IniEncoding DetectIniEncoding(std::string_view bytes) {
 // Decodes UTF-16 code units with a source encoding this file can name, without relying on the
 // host's endianness. Returns false when the text cannot be converted to valid UTF-8.
 static bool DecodeUtf16Ini(std::string_view bytes, bool bigEndian, std::string& outUtf8) {
+    if (bytes.size() % 2 != 0) return false;
     std::wstring wide(bytes.size() / 2, L'\0');
     for (size_t i = 0; i < wide.size(); ++i) {
         const unsigned char first = static_cast<unsigned char>(bytes[2 * i]);
@@ -486,7 +502,7 @@ static void PreserveUntrustedConfig(const fs::path& cfgPath, const wchar_t* reas
     fs::path badPath = cfgPath;
     badPath += L".bad";
     std::error_code copyEc;
-    fs::copy_file(cfgPath, badPath, fs::copy_options::overwrite_existing, copyEc);
+    fs::copy_file(fs::path(NativePath(cfgPath)), fs::path(NativePath(badPath)), fs::copy_options::overwrite_existing, copyEc);
     std::wstring line = L"SettingsStore: ";
     line += reason;
     if (copyEc) {
@@ -623,11 +639,12 @@ static void BackupConfigBeforeFirstSave(const fs::path& cfgPath) {
     if (done) return;
     done = true;
     std::error_code existsEc;
-    if (!fs::exists(cfgPath, existsEc) || existsEc) return;  // first run: nothing to keep yet
+    const fs::path nativeCfg(NativePath(cfgPath));
+    if (!fs::exists(nativeCfg, existsEc) || existsEc) return;  // first run: nothing to keep yet
     fs::path bakPath = cfgPath;
     bakPath += L".bak";
     std::error_code copyEc;
-    fs::copy_file(cfgPath, bakPath, fs::copy_options::overwrite_existing, copyEc);
+    fs::copy_file(nativeCfg, fs::path(NativePath(bakPath)), fs::copy_options::overwrite_existing, copyEc);
     if (copyEc) {
         AppendLog(L"SettingsStore: could not back up settings.ini before saving it (settings.ini.bak).");
     }
@@ -660,7 +677,15 @@ static bool SaveSettingsToFile(const fs::path& cfgPath, const AppSettings& s) {
     appendBool("pauseOnFullscreen", s.pauseOnFullscreen);
     appendBool("pauseOnMaximized", s.pauseOnMaximized);
     appendBool("pauseOnBattery", s.pauseOnBattery);
-    appendStr("activeWallpaper", WideToUtf8(s.activeWallpaper));
+    std::string activeWallpaperUtf8;
+    if (!s.activeWallpaper.empty()) {
+        activeWallpaperUtf8 = WideToUtf8(s.activeWallpaper);
+        if (activeWallpaperUtf8.empty()) {
+            AppendLog(L"SettingsStore: activeWallpaper contains invalid UTF-16 surrogates; settings.ini was not written.");
+            return false;
+        }
+    }
+    appendStr("activeWallpaper", activeWallpaperUtf8);
     appendBool("taskbarEnabled", s.taskbarEnabled);
     appendInt("taskbarDesktopStyle", std::clamp(s.taskbarDesktopStyle, 0, 3));
     appendInt("taskbarMaximizedStyle", std::clamp(s.taskbarMaximizedStyle, 0, 3));
@@ -691,7 +716,7 @@ void CleanInterruptedImports() {
         return !part.empty() && part.size() <= 10 &&
             std::all_of(part.begin(), part.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
     };
-    for (fs::directory_iterator it(GetWallpapersDir(), ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(fs::path(NativePath(GetWallpapersDir())), ec), end; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().wstring();
         if (!name.starts_with(prefix) || !name.ends_with(suffix) || name.size() <= prefix.size() + suffix.size()) continue;
         const auto ids = std::wstring_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
@@ -719,7 +744,7 @@ void CleanInterruptedImports() {
                isNumber(pidPart.substr(pidDot + 1)) && isNumber(stem.substr(tidDot + 1));
     };
     std::error_code cfgEc;
-    for (fs::directory_iterator it(GetConfigFile().parent_path(), cfgEc), end; !cfgEc && it != end; it.increment(cfgEc)) {
+    for (fs::directory_iterator it(fs::path(NativePath(GetConfigFile().parent_path())), cfgEc), end; !cfgEc && it != end; it.increment(cfgEc)) {
         const auto name = it->path().filename().wstring();
         if (!isAtomicTempName(name)) continue;
         const std::wstring nativePath = NativePath(it->path());
@@ -791,17 +816,18 @@ void AppendLog(const std::wstring& msg) {
     SrwLockGuard lock(g_logMtx);
     auto logPath = GetLogsDir() / L"leapaper.log";
     const std::wstring nativeLog = NativePath(logPath);
+    const fs::path nativeLogPath(nativeLog);
     // The real size is read once at startup and again only when the cached count passes the limit.
     if (!g_logState.bytesKnown) {
         std::error_code ecSize;
-        const auto logSize = fs::file_size(logPath, ecSize);
+        const auto logSize = fs::file_size(nativeLogPath, ecSize);
         g_logState.bytes = ecSize ? 0 : logSize;
         g_logState.bytesKnown = true;
     }
     DWORD rotateError = 0;  // non-zero: rotation failed (reported once, see below)
     if (g_logState.bytes > kLogRotateBytes) {
         std::error_code ecSize;
-        const auto logSize = fs::file_size(logPath, ecSize);
+        const auto logSize = fs::file_size(nativeLogPath, ecSize);
         if (ecSize) {
             g_logState.bytes = 0;  // rotated or removed elsewhere; start counting from scratch
         } else {
@@ -829,7 +855,7 @@ void AppendLog(const std::wstring& msg) {
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
         std::error_code dirEc;
-        fs::create_directories(logPath.parent_path(), dirEc);
+        fs::create_directories(fs::path(NativePath(logPath.parent_path())), dirEc);
         file = CreateFileW(
             nativeLog.c_str(), FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1194,6 +1220,31 @@ static int RunSettingsStoreSelfTest() {
     report.Check(ReadSmallTextFile(logPath, logBytes, 3) &&
                  logBytes.find("self-test lone surrogate \xEF\xBF\xBD tail") != std::string::npos,
                  "a log line with an unpaired surrogate keeps its text");
+
+    // P. Truncated/odd-length UTF-16 files (including a 3-byte BOM+byte file) are rejected as
+    //    untrusted instead of being truncated or treated as an empty default file.
+    const fs::path oddUtf16Path = configDir / L"selftest-utf16-odd.ini";
+    std::string truncatedBom = "\xFF\xFE\x41";
+    report.Check(WriteRawTestFile(oddUtf16Path, truncatedBom), "write the 3-byte UTF-16 fixture");
+    AppSettings oddLoaded;
+    report.Check(!LoadSettingsFromFile(oddUtf16Path, oddLoaded),
+                 "a 3-byte UTF-16 BOM file is rejected as untrusted");
+    std::string oddUtf16 = "\xFF\xFE" + Utf16CodeUnits(L"volume=15\n", false);
+    oddUtf16.push_back('x');
+    report.Check(WriteRawTestFile(oddUtf16Path, oddUtf16), "write the odd-byte UTF-16 fixture");
+    report.Check(!LoadSettingsFromFile(oddUtf16Path, oddLoaded),
+                 "an odd-byte UTF-16 file is rejected as untrusted");
+
+    // Q. Saving an activeWallpaper with an unpaired UTF-16 surrogate fails cleanly instead of
+    //    silently writing an empty activeWallpaper= line.
+    const fs::path badSurrogateSave = configDir / L"selftest-surrogate-save.ini";
+    AppSettings badSaveSettings;
+    badSaveSettings.activeWallpaper = L"data/wallpapers/bad";
+    badSaveSettings.activeWallpaper.push_back(static_cast<wchar_t>(0xD800));
+    badSaveSettings.activeWallpaper += L".mp4";
+    report.Check(!SaveSettingsToFile(badSurrogateSave, badSaveSettings),
+                 "saving an unpaired-surrogate activeWallpaper fails instead of erasing it");
+    report.Check(!fs::exists(badSurrogateSave), "failed surrogate save does not write a file");
 
     if (report.failures != 0) {
         std::fprintf(stderr, "settings self-test: %d check(s) failed\n", report.failures);

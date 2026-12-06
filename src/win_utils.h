@@ -6,6 +6,10 @@
 
 namespace leapaper {
 
+// Shell "peek" (Aero Peek start/end) WinEvent constants shared by main.cpp and TaskbarManager.
+inline constexpr DWORD kEventSystemPeekStart = 0x0021;
+inline constexpr DWORD kEventSystemPeekEnd   = 0x0022;
+
 inline bool IsWindowCloakedAttr(HWND hwnd) {
     DWORD cloaked = 0;
     return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;

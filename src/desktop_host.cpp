@@ -18,9 +18,9 @@ static HWND g_cachedDefView = nullptr;
 static HWND g_cachedWorkerW = nullptr;
 static bool g_isRaisedDesktop = false;
 // Geometry that AttachWindowToDesktop last applied successfully. IsWallpaperProperlyAttached()
-// compares it with the live layout: Explorer never resizes a foreign child window, and a pure DPI
-// change (same resolution) produces no WM_DISPLAYCHANGE at all, so a host left at the old size has
-// to surface here to get repaired by the existing watchdog.
+// compares it with the live virtual-screen layout (monitor added/removed/resized/rearranged):
+// Explorer never resizes a foreign child window, so a host left at an old physical layout surfaces
+// here to get repaired by the existing watchdog.
 static RECT g_appliedVirtualRect{};
 static HWND g_appliedParent = nullptr;
 static bool g_geometryApplied = false;
@@ -117,7 +117,7 @@ static BOOL CALLBACK EnumMonitorUnionProc(HMONITOR, HDC, LPRECT monitorRc, LPARA
 // per-monitor DPI aware" (this process ships a PerMonitorV2 manifest), so its virtual-screen metrics
 // are not a dependable source for window geometry on mixed-DPI multi-monitor layouts. Enumerate the
 // monitors instead and fall back to the system metrics only when enumeration yields nothing usable.
-static bool GetDesktopVirtualRect(RECT& out) {
+bool GetDesktopVirtualRect(RECT& out) {
     MonitorUnionCtx ctx;
     EnumDisplayMonitors(nullptr, nullptr, EnumMonitorUnionProc, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.hasRc && ctx.rc.right > ctx.rc.left && ctx.rc.bottom > ctx.rc.top) {
@@ -157,6 +157,11 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
     if (progmanRaised) {
         ctx.defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
         ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+    } else {
+        // On the classic WorkerW layout (Windows 10 / 11 <= 23H2) the wallpaper layer may already
+        // exist; locate it before sending 0x052C so display/unlock reattaches avoid a blocking
+        // cross-process round trip on every attach.
+        EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
     }
     // On a freshly restarted Win11 24H2/25H2 explorer.exe, Progman may not have spawned its
     // child WorkerW wallpaper layer yet until 0x052C is sent.
@@ -179,7 +184,7 @@ bool AttachWindowToDesktop(HWND wallpaperHwnd) {
                 ctx.workerW = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
             }
         }
-        if (!ctx.defView) {
+        if (!ctx.defView || (!progmanRaised && !ctx.workerW)) {
             EnumWindows(EnumTopWindowsProc, reinterpret_cast<LPARAM>(&ctx));
             if (!ctx.workerW) {
                 HWND childDefView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -319,8 +324,7 @@ HWND GetCachedProgman() {
 // Record our intent on disk before touching a per-user Explorer setting. If the
 // portable folder is read-only, leave the slideshow alone rather than risk
 // making a change we couldn't discover after a crash or power loss.
-static bool WriteSlideshowMarker(const fs::path& path) {
-    const auto nativePath = NativePath(path);
+static bool WriteSlideshowMarker(const std::wstring& nativePath) {
     HANDLE file = CreateFileW(nativePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;

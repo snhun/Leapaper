@@ -97,6 +97,20 @@ bool IsCheckboxId(int id) {
     }
 }
 
+bool IsPushButtonId(int id) {
+    switch (id) {
+    case ID_BTN_IMPORT:
+    case ID_BTN_PAUSE:
+    case ID_BTN_OPENDIR:
+    case ID_BTN_OPTIMIZE:
+    case ID_BTN_CHECK_CODEC:
+    case ID_BTN_INSTALL_CODEC:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // SetWindowTextW() invalidates the control even when the text did not change; the status line is
 // refreshed from several events per second, so compare first.
 void SetTextIfChanged(HWND ctrl, const wchar_t* text) {
@@ -149,12 +163,6 @@ void DeleteGdiObject(T& obj) {
         DeleteObject(obj);
         obj = nullptr;
     }
-}
-
-bool IsClassName(HWND hwnd, const wchar_t* name) {
-    wchar_t cls[64]{};
-    if (!hwnd || !GetClassNameW(hwnd, cls, 64)) return false;
-    return _wcsicmp(cls, name) == 0;
 }
 
 void FillRectColor(HDC hdc, const RECT& rc, COLORREF color) {
@@ -1040,9 +1048,19 @@ void SettingsWindow::PrepareForAppExit() {
 }
 
 void SettingsWindow::ShowOrActivate() {
-    // While the file picker is modal, this window is disabled and the picker owns the interaction:
-    // re-showing or foregrounding it would steal activation from the open dialog.
-    if (!_app || _sessionEnding || _inModalDialog) return;
+    if (!_app || _sessionEnding) return;
+    if (_inModalDialog) {
+        // While the file picker is modal, the settings window is disabled and must not steal
+        // activation; bring its open dialog popup to the foreground instead.
+        if (_hwnd && IsWindow(_hwnd)) {
+            HWND popup = GetLastActivePopup(_hwnd);
+            if (popup && popup != _hwnd && IsWindow(popup)) {
+                if (IsIconic(popup)) ShowWindow(popup, SW_RESTORE);
+                SetForegroundWindow(popup);
+            }
+        }
+        return;
+    }
 
     static bool s_iccInitialized = false;
     if (!s_iccInitialized) {
@@ -1056,10 +1074,8 @@ void SettingsWindow::ShowOrActivate() {
         else ShowWindow(_hwnd, SW_SHOW);
         HWND fgTarget = GetLastActivePopup(_hwnd);
         SetForegroundWindow((fgTarget && IsWindow(fgTarget)) ? fgTarget : _hwnd);
-        if (!_inModalDialog) {
-            SyncFromController(true);
-            FocusFirstControl();
-        }
+        SyncFromController(true);
+        FocusFirstControl();
         return;
     }
 
@@ -1334,29 +1350,35 @@ void SettingsWindow::PaintComboField(HWND combo, HDC hdc) const {
     if (oldFont) SelectObject(hdc, oldFont);
 }
 
+void SettingsWindow::SetControlEnabled(HWND ctrl, bool enabled) {
+    if (!ctrl || IsCtrlEnabled(ctrl) == enabled) return;
+    // Win32 sets focus to NULL when the currently focused child is disabled, which would strand
+    // Tab/Shift+Tab/Esc navigation because this window does not run IsDialogMessageW. Move focus
+    // to the next tab stop (or the parent window) before disabling.
+    const bool hadFocus = (!enabled && GetFocus() == ctrl);
+    if (hadFocus) FocusStep(false);
+    EnableWindow(ctrl, enabled ? TRUE : FALSE);
+    if (hadFocus && GetFocus() == ctrl && _hwnd && IsWindow(_hwnd)) SetFocus(_hwnd);
+    InvalidateRect(ctrl, nullptr, FALSE);
+}
+
 void SettingsWindow::UpdateTaskbarControlStates() {
     if (!_hwnd || !_app) return;
     const auto& s = _app->Settings();
-    const BOOL on = s.taskbarEnabled ? TRUE : FALSE;
+    const bool on = s.taskbarEnabled;
     const bool wasOn = IsCtrlEnabled(_cmbTbDesktop);
 
-    auto setEnabled = [](HWND ctrl, BOOL enabled) {
-        if (!ctrl) return;
-        if (IsCtrlEnabled(ctrl) == (enabled != FALSE)) return;
-        EnableWindow(ctrl, enabled);
-        InvalidateRect(ctrl, nullptr, FALSE);
-    };
     // The master switch itself always stays available; everything it owns follows it, and the
     // effect combo keeps showing the stored style while disabled so the default is never lost.
-    setEnabled(_cmbTbDesktop, on);
-    setEnabled(_chkTbHideLine, on);
-    setEnabled(_cmbTbIconStyle, on);
-    setEnabled(_chkTbDynMax, on);
-    setEnabled(_cmbTbMax, (on && s.taskbarDynamicMaximized) ? TRUE : FALSE);
-    setEnabled(_chkTbDynStart, on);
-    setEnabled(_cmbTbStart, (on && s.taskbarDynamicStart) ? TRUE : FALSE);
+    SetControlEnabled(_cmbTbDesktop, on);
+    SetControlEnabled(_chkTbHideLine, on);
+    SetControlEnabled(_cmbTbIconStyle, on);
+    SetControlEnabled(_chkTbDynMax, on);
+    SetControlEnabled(_cmbTbMax, on && s.taskbarDynamicMaximized);
+    SetControlEnabled(_chkTbDynStart, on);
+    SetControlEnabled(_cmbTbStart, on && s.taskbarDynamicStart);
 
-    if (wasOn != (on != FALSE)) {
+    if (wasOn != on) {
         // The labels next to those controls dim with them instead of looking actionable.
         InvalidateRect(_lblTbIconStyle, nullptr, FALSE);
     }
@@ -1370,8 +1392,7 @@ void SettingsWindow::SyncStatusOnly() {
         _app->IsEffectivelyPaused() ? "StatusPaused" :
         _app->IsWallpaperLoading() ? "StatusLoading" : "StatusRunning";
     SetTextIfChanged(_lblStatus, Tr(key, lang));
-    const BOOL canPause = _app->HasActiveWallpaper() ? TRUE : FALSE;
-    if (IsCtrlEnabled(_btnPause) != (canPause != FALSE)) EnableWindow(_btnPause, canPause);
+    SetControlEnabled(_btnPause, _app->HasActiveWallpaper());
     UpdateOptimizeButton();
 }
 
@@ -1379,8 +1400,7 @@ void SettingsWindow::UpdateOptimizeButton() {
     if (!_btnOptimize || !_app) return;
     const bool running = _app->IsOptimizingLibrary();
     SetTextIfChanged(_btnOptimize, Tr(running ? "BtnOptimizing" : "BtnOptimizeLib", _app->Settings().language));
-    const bool enable = !running && !_libraryFiles.empty();
-    if (IsCtrlEnabled(_btnOptimize) != enable) EnableWindow(_btnOptimize, enable ? TRUE : FALSE);
+    SetControlEnabled(_btnOptimize, !running && !_libraryFiles.empty());
 }
 
 void SettingsWindow::SyncFromController(bool refreshLibrary) {
@@ -1393,7 +1413,7 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     if (static_cast<int>(SendMessageW(_trkVol, TBM_GETPOS, 0, 0)) != s.volume) {
         SendMessageW(_trkVol, TBM_SETPOS, TRUE, s.volume);
     }
-    if (IsCtrlEnabled(_trkVol) == s.mute) EnableWindow(_trkVol, s.mute ? FALSE : TRUE);
+    SetControlEnabled(_trkVol, !s.mute);
     SetTextIfChanged(_lblVolVal, (std::to_wstring(s.volume) + L"%").c_str());
     UpdateMuteLabel();
 
@@ -1407,10 +1427,11 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     SetCheckState(_chkBat, s.pauseOnBattery);
     SetCheckState(_chkAutoStart, s.autoStart);
 
+    // Refresh the library list before ApplyLocalization() so SyncStatusOnly() sees the updated
+    // _libraryFiles emptiness once instead of toggling _btnOptimize disabled -> enabled.
+    if (refreshLibrary) RefreshLibrary();
     ApplyLocalization();
     UpdateTaskbarControlStates();
-    if (refreshLibrary) RefreshLibrary();
-    UpdateOptimizeButton();
 }
 
 void SettingsWindow::UpdateMuteLabel() {
@@ -1425,27 +1446,24 @@ void SettingsWindow::UpdateMuteLabel() {
 void SettingsWindow::UpdateCodecStatusLabel() {
     if (!_hwnd || !_app) return;
     const auto& lang = _app->Settings().language;
-    auto setInstallEnabled = [](HWND ctrl, bool on) {
-        if (IsCtrlEnabled(ctrl) != on) EnableWindow(ctrl, on ? TRUE : FALSE);
-    };
     if (_lastCodecResult.codecs.empty()) {
         SetTextIfChanged(_lblCodecStatus, Tr(_lastCodecResult.unavailable ? "CodecUnavailable" : "CodecHint", lang));
-        setInstallEnabled(_btnInstallCodec, false);
+        SetControlEnabled(_btnInstallCodec, false);
         return;
     }
     if (_lastCodecResult.allInstalled()) {
         SetTextIfChanged(_lblCodecStatus, Tr("CodecAllOk", lang));
-        setInstallEnabled(_btnInstallCodec, false);
+        SetControlEnabled(_btnInstallCodec, false);
         return;
     }
     if (!_lastCodecResult.hasMissing()) {
         SetTextIfChanged(_lblCodecStatus, Tr("CodecUnavailable", lang));
-        setInstallEnabled(_btnInstallCodec, false);
+        SetControlEnabled(_btnInstallCodec, false);
         return;
     }
     if (_codecInstallLaunched) {
         SetTextIfChanged(_lblCodecStatus, Tr("CodecInstalling", lang));
-        setInstallEnabled(_btnInstallCodec, false);
+        SetControlEnabled(_btnInstallCodec, false);
         return;
     }
     std::wstring text = Tr("CodecMissingPrefix", lang);
@@ -1460,7 +1478,7 @@ void SettingsWindow::UpdateCodecStatusLabel() {
     SetTextIfChanged(_lblCodecStatus, text.c_str());
     // Both installers are one-shot chains (winget / Store pages): once one was started the button
     // stays off until the user probes again, so a second click cannot queue duplicate installers.
-    setInstallEnabled(_btnInstallCodec, true);
+    SetControlEnabled(_btnInstallCodec, true);
 }
 
 void SettingsWindow::ApplyLocalization() {
@@ -1686,6 +1704,29 @@ void SettingsWindow::OnChooseVideo() {
         launchedHelper = true;
         AllowSetForegroundWindow(child.processId);
 
+        // Guard every handle and modal flag with RAII so an exception inside the nested message
+        // dispatch or UTF-8 buffer allocation can never orphan the picker child or leak handles.
+        struct PickerScope {
+            SettingsWindow* self;
+            HelperProcessPipe& child;
+            bool finished = false;
+            ~PickerScope() {
+                if (!finished && child.hProcess) {
+                    TerminateProcess(child.hProcess, 1);
+                    WaitForSingleObject(child.hProcess, 250);
+                }
+                self->_pickerProcess = nullptr;
+                self->_inModalDialog = false;
+                if (child.hThread) { CloseHandle(child.hThread); child.hThread = nullptr; }
+                if (child.hProcess) { CloseHandle(child.hProcess); child.hProcess = nullptr; }
+                if (child.hStdoutRead) { CloseHandle(child.hStdoutRead); child.hStdoutRead = nullptr; }
+                if (self->_hwnd && IsWindow(self->_hwnd)) {
+                    EnableWindow(self->_hwnd, TRUE);
+                    if (!self->_sessionEnding) SetForegroundWindow(self->_hwnd);
+                }
+            }
+        } pickerScope{ this, child };
+
         _pickerProcess = child.hProcess;
         _inModalDialog = true;
         EnableWindow(_hwnd, FALSE);
@@ -1694,9 +1735,14 @@ void SettingsWindow::OnChooseVideo() {
         WPARAM quitCode = 0;
         while (true) {
             const DWORD waitRes = MsgWaitForMultipleObjectsEx(1, &child.hProcess, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (waitRes == WAIT_OBJECT_0) break;
+            if (waitRes == WAIT_OBJECT_0) {
+                pickerScope.finished = true;
+                break;
+            }
             if (waitRes != WAIT_OBJECT_0 + 1) {
                 TerminateProcess(child.hProcess, 1);
+                WaitForSingleObject(child.hProcess, 250);
+                pickerScope.finished = true;
                 break;
             }
             MSG msg{};
@@ -1712,21 +1758,13 @@ void SettingsWindow::OnChooseVideo() {
             }
             if (quitReceived) {
                 WaitForSingleObject(child.hProcess, 250);
+                pickerScope.finished = true;
                 break;
             }
         }
 
         DWORD exitCode = 1;
         GetExitCodeProcess(child.hProcess, &exitCode);
-        _pickerProcess = nullptr;
-        _inModalDialog = false;
-        CloseHandle(child.hThread);
-        CloseHandle(child.hProcess);
-
-        if (_hwnd && IsWindow(_hwnd)) {
-            EnableWindow(_hwnd, TRUE);
-            if (!_sessionEnding) SetForegroundWindow(_hwnd);
-        }
 
         if (exitCode == 0 && !_sessionEnding) {
             // The helper has exited and writes only one bounded path. Read only what is
@@ -1741,7 +1779,6 @@ void SettingsWindow::OnChooseVideo() {
                 }
             }
         }
-        CloseHandle(child.hStdoutRead);
         if (quitReceived) {
             PostQuitMessage(static_cast<int>(quitCode));
             return;
@@ -1783,7 +1820,7 @@ void SettingsWindow::OnInstallCodecs() {
     if (_codecInstallLaunched || !_lastCodecResult.hasMissing()) return;
     SetWindowTextW(_lblCodecStatus, Tr("CodecInstalling", _app->Settings().language));
     _codecInstallLaunched = true;
-    if (IsCtrlEnabled(_btnInstallCodec)) EnableWindow(_btnInstallCodec, FALSE);
+    SetControlEnabled(_btnInstallCodec, false);
     try {
         _codecInstallLaunched = InstallMissingCodecs(_lastCodecResult);
     } catch (...) {
@@ -1826,6 +1863,8 @@ void SettingsWindow::ResetChildHandles() {
     _libraryActiveIdx = -1;
     _scrollX = 0;
     _scrollY = 0;
+    _wheelRemX = 0;
+    _wheelRemY = 0;
     _contentW = 0;
     _contentH = 0;
     _viewW = 0;
@@ -1848,8 +1887,12 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
     if (!self) return DefSubclassProc(hwnd, msg, wParam, lParam);
 
     // RegisterTabStops() installs each subclass with the control's own ID as uIdSubclass; reading it
-    // back avoids a GetDlgCtrlID() call on every message (mouse moves, hit tests, paints).
-    const bool isCombo = IsOwnerDrawComboId(static_cast<int>(uIdSubclass));
+    // back avoids GetDlgCtrlID()/GetClassNameW() on every message (mouse moves, wheels, keys, paints).
+    const int ctrlId = static_cast<int>(uIdSubclass);
+    const bool isCombo = IsOwnerDrawComboId(ctrlId);
+    const bool isTrackBar = (ctrlId == ID_TRK_VOL);
+    const bool isListBox = (ctrlId == ID_LIST_LIB);
+    const bool isButton = IsCheckboxId(ctrlId) || IsPushButtonId(ctrlId);
 
     switch (msg) {
     case WM_SETFOCUS:
@@ -1897,7 +1940,8 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
 
     case WM_MOUSEMOVE:
         if (isCombo && self->_hotCombo != hwnd) {
-            self->_hotCombo = hwnd;
+            HWND prev = std::exchange(self->_hotCombo, hwnd);
+            if (prev && IsWindow(prev)) InvalidateRect(prev, nullptr, FALSE);
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1917,13 +1961,13 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
     case WM_MOUSEWHEEL:
         // Combo boxes change their selection on wheel and trackbars move on wheel. Forward the wheel
         // to the page instead so scrolling the settings never silently rewrites a setting.
-        if (IsClassName(hwnd, L"ComboBox") || IsClassName(hwnd, TRACKBAR_CLASSW)) {
+        if (isCombo || isTrackBar) {
             SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wParam, lParam);
             return 0;
         }
         // A library list that already shows every row has nothing of its own to scroll; swallowing
         // the wheel there left the page unable to scroll while the pointer sat on the list box.
-        if (IsClassName(hwnd, L"ListBox")) {
+        if (isListBox) {
             RECT client{};
             const LRESULT rows = SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
             const int itemH = (self->_listItemH > 0)
@@ -1940,7 +1984,7 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
         break;
 
     case WM_MOUSEHWHEEL:
-        if (IsClassName(hwnd, L"ComboBox") || IsClassName(hwnd, TRACKBAR_CLASSW)) {
+        if (isCombo || isTrackBar) {
             SendMessageW(GetParent(hwnd), WM_MOUSEHWHEEL, wParam, lParam);
             return 0;
         }
@@ -1952,7 +1996,7 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
             self->FocusStep((GetKeyState(VK_SHIFT) & 0x8000) != 0);
             return 0;
         case VK_RETURN:
-            if (IsClassName(hwnd, L"Button")) {
+            if (isButton) {
                 SendMessageW(hwnd, BM_CLICK, 0, 0);
                 return 0;
             }
@@ -1961,7 +2005,7 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
             // Esc closes the settings page, except while a drop-down list is open (the combo owns
             // that key then) or while a modal picker is running.
             if (self->_hwnd && !self->_inModalDialog && !self->_sessionEnding) {
-                const bool comboDropOpen = IsClassName(hwnd, L"ComboBox") &&
+                const bool comboDropOpen = isCombo &&
                                            SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != FALSE;
                 if (!comboDropOpen) {
                     PostMessageW(self->_hwnd, WM_CLOSE, 0, 0);
@@ -1973,9 +2017,7 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
         case VK_NEXT: {
             // Page keys belong to the focused list box / trackbar / combo; anywhere else they page
             // the whole settings body, so every card stays reachable without a mouse.
-            const bool nativePage = IsClassName(hwnd, L"ComboBox") ||
-                                    IsClassName(hwnd, L"ListBox") ||
-                                    IsClassName(hwnd, TRACKBAR_CLASSW);
+            const bool nativePage = isCombo || isListBox || isTrackBar;
             if (self->_scrollV && !nativePage) {
                 const int page = std::max<int>(self->S(64), self->_viewH - self->S(40));
                 self->ScrollTo(self->_scrollY + (wParam == VK_PRIOR ? -page : page));
@@ -2086,8 +2128,11 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         RebuildThemeBrushes();
         RecreateFonts();
         if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
-            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            // Apply the suggested width/height as well as position so MonitorFromWindow() inside
+            // LayoutAllControls() resolves the destination monitor when dragging high-DPI -> low-DPI.
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
         }
         // LayoutAllControls() re-derives the whole size for the new DPI and keeps the position above.
         LayoutAllControls();
@@ -2138,17 +2183,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_NOTIFY: {
         auto* hdr = reinterpret_cast<NMHDR*>(lParam);
-        if (hdr && hdr->code == NM_CUSTOMDRAW && IsCheckboxId(GetDlgCtrlID(hdr->hwndFrom))) {
+        if (hdr && hdr->code == NM_CUSTOMDRAW && IsCheckboxId(static_cast<int>(hdr->idFrom))) {
             auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
             if (!cd) break;
             if (cd->dwDrawStage == CDDS_PREPAINT) {
-                // The native button draws first (state, focus, hot tracking); we repaint the label
-                // and glyph afterwards in colors that stay readable on the card background.
-                return CDRF_NOTIFYPOSTPAINT;
-            }
-            if (cd->dwDrawStage == CDDS_POSTPAINT) {
+                // Draw the entire checkbox ourselves in PREPAINT and skip the native pass to avoid
+                // double-painting over the ComCtl6 glyph and text on every repaint.
                 DrawCheckboxOverlay(cd->hdc, hdr->hwndFrom, cd->rc, cd->uItemState);
-                return CDRF_DODEFAULT;
+                return CDRF_SKIPDEFAULT;
             }
             return CDRF_DODEFAULT;
         }
@@ -2159,9 +2201,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (!dis || !IsOwnerDrawComboId(static_cast<int>(dis->CtlID))) break;
 
-        // Only drop-down list items arrive here: ControlSubclassProc() paints the closed field itself
-        // (WM_PAINT/WM_PRINTCLIENT -> PaintComboField), so the combo never sends WM_DRAWITEM with
-        // ODS_COMBOBOXEDIT or itemID -1 for it.
+        // Win32 updates the closed combo field directly via GetDC + WM_DRAWITEM(ODS_COMBOBOXEDIT)
+        // on focus, CB_SETCURSEL, keyboard navigation, and dropdown commit, bypassing WM_PAINT.
+        // Redirect that repaint to PaintComboField() so the rounded border and chevron stay intact.
+        if (dis->itemState & ODS_COMBOBOXEDIT) {
+            InvalidateRect(dis->hwndItem, nullptr, FALSE);
+            return TRUE;
+        }
+        if (dis->itemID == static_cast<UINT>(-1)) return TRUE;
         HDC hdc = dis->hDC;
         const bool selected = (dis->itemState & ODS_SELECTED) != 0;
         const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
@@ -2274,7 +2321,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // Keyboard/click moves end with TB_LINEUP/TB_PAGEDOWN/TB_TOP/... and never send
             // TB_ENDTRACK, so persisting only on ENDTRACK used to drop arrow-key volume changes.
             const WORD code = LOWORD(wParam);
-            const bool persist = (code == TB_ENDTRACK || code == SB_ENDSCROLL ||
+            const bool persist = (code == TB_ENDTRACK ||
                                   code == TB_LINEUP || code == TB_LINEDOWN ||
                                   code == TB_PAGEUP || code == TB_PAGEDOWN ||
                                   code == TB_TOP || code == TB_BOTTOM ||
@@ -2317,14 +2364,20 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         const int step = (lines == WHEEL_PAGESCROLL)
             ? std::max<int>(S(64), _viewH - S(40))
             : S(30) * static_cast<int>(std::min<UINT>(lines, 100));
-        const int amount = (delta * step) / WHEEL_DELTA;
         const bool shift = (LOWORD(wParam) & MK_SHIFT) != 0;
+        const bool horizontal = _scrollH && (shift || !_scrollV);
+        int& rem = horizontal ? _wheelRemX : _wheelRemY;
+        const int scaled = delta * step;
+        if ((rem > 0 && scaled < 0) || (rem < 0 && scaled > 0)) rem = 0;
+        const int total = rem + scaled;
+        const int amount = total / WHEEL_DELTA;
+        rem = total % WHEEL_DELTA;
         // Shift+wheel pans sideways where there is a horizontal scrollbar; on a screen that only
         // scrolls sideways the plain wheel does the same instead of doing nothing.
-        if (_scrollH && (shift || !_scrollV)) {
-            ScrollToX(_scrollX - amount);
+        if (horizontal) {
+            if (amount != 0) ScrollToX(_scrollX - amount);
         } else {
-            ScrollTo(_scrollY - amount);
+            if (amount != 0) ScrollTo(_scrollY - amount);
         }
         return 0;
     }
@@ -2332,7 +2385,12 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_MOUSEHWHEEL: {
         if (_sessionEnding || !_scrollH) break;
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        ScrollToX(_scrollX + delta * S(30) / WHEEL_DELTA);
+        const int scaled = delta * S(30);
+        if ((_wheelRemX > 0 && scaled < 0) || (_wheelRemX < 0 && scaled > 0)) _wheelRemX = 0;
+        const int total = _wheelRemX + scaled;
+        const int amount = total / WHEEL_DELTA;
+        _wheelRemX = total % WHEEL_DELTA;
+        if (amount != 0) ScrollToX(_scrollX + amount);
         return 0;
     }
 
@@ -2341,11 +2399,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         const int id = LOWORD(wParam);
         const int code = HIWORD(wParam);
         switch (id) {
-        case ID_BTN_IMPORT: OnChooseVideo(); break;
-        case ID_BTN_PAUSE: _app->ToggleManualPause(); break;
-        case ID_BTN_OPTIMIZE: _app->OptimizeLibrary(); break;
+        case ID_BTN_IMPORT: if (code == BN_CLICKED) OnChooseVideo(); break;
+        case ID_BTN_PAUSE: if (code == BN_CLICKED) _app->ToggleManualPause(); break;
+        case ID_BTN_OPTIMIZE: if (code == BN_CLICKED) _app->OptimizeLibrary(); break;
         case ID_BTN_OPENDIR:
-            ShellExecuteW(_hwnd, L"open", GetWallpapersDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (code == BN_CLICKED) {
+                ShellExecuteW(_hwnd, L"open", GetWallpapersDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
             break;
         case ID_LIST_LIB: {
             const bool retryNeeded = !_app->HasActiveWallpaper() || _app->HasWallpaperError();
@@ -2354,7 +2414,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (idx >= 0 && idx < (int)_libraryFiles.size()) {
                     const fs::path curActive = ResolvePortablePath(_app->Settings().activeWallpaper);
                     std::error_code eqEc;
-                    if (retryNeeded || curActive.empty() || !fs::equivalent(curActive, _libraryFiles[idx], eqEc)) {
+                    if (retryNeeded || curActive.empty() ||
+                        !fs::equivalent(fs::path(NativePath(curActive)), fs::path(NativePath(_libraryFiles[idx])), eqEc)) {
                         // Applying pushes a fresh library back through SyncFromController(), and the
                         // row being applied is a reference into _libraryFiles: neither may be
                         // rebuilt while the list box is still unwinding this notification.
@@ -2368,9 +2429,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CHK_MUTE:
             if (code != BN_CLICKED) break;
             _app->Settings().mute = (SendMessageW(_chkMute, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            if (IsCtrlEnabled(_trkVol) == _app->Settings().mute) {
-                EnableWindow(_trkVol, _app->Settings().mute ? FALSE : TRUE);
-            }
+            SetControlEnabled(_trkVol, !_app->Settings().mute);
             UpdateMuteLabel();
             _app->ApplySettingsChanged();
             break;
@@ -2385,8 +2444,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_DESKTOP:
             if (code == CBN_SELCHANGE) {
                 const int sel = (int)SendMessageW(_cmbTbDesktop, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarDesktopStyle = std::clamp(sel, 0, 3);
-                _app->ApplySettingsChanged();
+                if (sel >= 0) {
+                    _app->Settings().taskbarDesktopStyle = std::clamp(sel, 0, 3);
+                    _app->ApplySettingsChanged();
+                }
             }
             break;
         case ID_CHK_TB_DYN_MAX:
@@ -2398,8 +2459,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_MAX:
             if (code == CBN_SELCHANGE) {
                 const int sel = (int)SendMessageW(_cmbTbMax, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarMaximizedStyle = std::clamp(sel, 0, 3);
-                _app->ApplySettingsChanged();
+                if (sel >= 0) {
+                    _app->Settings().taskbarMaximizedStyle = std::clamp(sel, 0, 3);
+                    _app->ApplySettingsChanged();
+                }
             }
             break;
         case ID_CHK_TB_DYN_START:
@@ -2411,8 +2474,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_START:
             if (code == CBN_SELCHANGE) {
                 const int sel = (int)SendMessageW(_cmbTbStart, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarStartStyle = std::clamp(sel, 0, 3);
-                _app->ApplySettingsChanged();
+                if (sel >= 0) {
+                    _app->Settings().taskbarStartStyle = std::clamp(sel, 0, 3);
+                    _app->ApplySettingsChanged();
+                }
             }
             break;
         case ID_CHK_TB_HIDE_LINE:
@@ -2423,8 +2488,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_TB_ICON_STYLE:
             if (code == CBN_SELCHANGE) {
                 const int sel = (int)SendMessageW(_cmbTbIconStyle, CB_GETCURSEL, 0, 0);
-                _app->Settings().taskbarIconStyle = std::clamp(sel, 0, 2);
-                _app->ApplySettingsChanged();
+                if (sel >= 0) {
+                    _app->Settings().taskbarIconStyle = std::clamp(sel, 0, 2);
+                    _app->ApplySettingsChanged();
+                }
             }
             break;
         case ID_CHK_FULL:
@@ -2442,8 +2509,8 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             _app->Settings().pauseOnBattery = (SendMessageW(_chkBat, BM_GETCHECK, 0, 0) == BST_CHECKED);
             _app->ApplySettingsChanged();
             break;
-        case ID_BTN_CHECK_CODEC: OnCheckCodecs(); break;
-        case ID_BTN_INSTALL_CODEC: OnInstallCodecs(); break;
+        case ID_BTN_CHECK_CODEC: if (code == BN_CLICKED) OnCheckCodecs(); break;
+        case ID_BTN_INSTALL_CODEC: if (code == BN_CLICKED) OnInstallCodecs(); break;
         case ID_CHK_AUTOSTART:
             if (code != BN_CLICKED) break;
             _app->SetAutoStart(SendMessageW(_chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2451,11 +2518,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_CMB_LANG:
             if (code == CBN_SELCHANGE) {
                 const int sel = (int)SendMessageW(_cmbLang, CB_GETCURSEL, 0, 0);
-                _app->Settings().language = (sel == 1) ? L"zh-CN" : (sel == 2 ? L"en-US" : L"system");
-                // Re-localizing refills this very combo (CB_RESETCONTENT/CB_ADDSTRING), which must
-                // not happen inside the CBN_SELCHANGE notification the combo is still processing;
-                // the controller applies the new language on the next message-loop iteration.
-                RequestDeferred(kDeferApplyLanguage);
+                if (sel >= 0) {
+                    _app->Settings().language = (sel == 1) ? L"zh-CN" : (sel == 2 ? L"en-US" : L"system");
+                    // Re-localizing refills this very combo (CB_RESETCONTENT/CB_ADDSTRING), which must
+                    // not happen inside the CBN_SELCHANGE notification the combo is still processing;
+                    // the controller applies the new language on the next message-loop iteration.
+                    RequestDeferred(kDeferApplyLanguage);
+                }
             }
             break;
         default:
@@ -2487,13 +2556,10 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DESTROY:
         _libraryFiles.clear();
         _libraryFiles.shrink_to_fit();
-        _libraryActiveIdx = -1;
         // Reset the whole result: a stale "media services unavailable" verdict must not survive into
         // the next time this window is created from the tray.
         _lastCodecResult = CodecCheckResult{};
         _appliedLang.clear();
-        _plan = LayoutPlan{};
-        _layoutValid = false;
         return 0;
 
     default:

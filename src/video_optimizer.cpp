@@ -1,6 +1,8 @@
 #include "video_optimizer.h"
 #include "codec_checker.h"
+#include "desktop_host.h"
 #include "settings_store.h"
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
@@ -65,6 +67,20 @@ bool ParseUInt(const wchar_t* text, UINT32 lo, UINT32 hi, UINT32& out) {
     return true;
 }
 
+// Properties that a plain 8-bit SDR H.264 re-encode would distort (non-square PAR, rotation, HDR).
+bool IsUnsupportedVideoType(IMFMediaType* type) {
+    if (!type) return true;
+    UINT32 parNum = 1, parDen = 1;
+    if (SUCCEEDED(MFGetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, &parNum, &parDen)) &&
+        parNum && parDen && parNum != parDen) {
+        return true;
+    }
+    if (MFGetAttributeUINT32(type, MF_MT_VIDEO_ROTATION, 0) != 0) return true;
+    const UINT32 transfer = MFGetAttributeUINT32(type, MF_MT_TRANSFER_FUNCTION, 0);
+    const UINT32 primaries = MFGetAttributeUINT32(type, MF_MT_VIDEO_PRIMARIES, 0);
+    return transfer == kTransferPQ || transfer == kTransferHLG || primaries == kPrimariesBT2020;
+}
+
 // Same subtype and the same frame size (video) or sample rate and channel count (audio).
 bool SameEssentialFormat(IMFMediaType* a, IMFMediaType* b, bool video) {
     if (!a || !b) return false;
@@ -75,18 +91,31 @@ bool SameEssentialFormat(IMFMediaType* a, IMFMediaType* b, bool video) {
         return SUCCEEDED(MFGetAttributeSize(a, MF_MT_FRAME_SIZE, &wa, &ha)) &&
                SUCCEEDED(MFGetAttributeSize(b, MF_MT_FRAME_SIZE, &wb, &hb)) && wa == wb && ha == hb;
     }
-    return MFGetAttributeUINT32(a, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) == MFGetAttributeUINT32(b, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) &&
-           MFGetAttributeUINT32(a, MF_MT_AUDIO_NUM_CHANNELS, 0) == MFGetAttributeUINT32(b, MF_MT_AUDIO_NUM_CHANNELS, 0);
+    const UINT32 rateA = MFGetAttributeUINT32(a, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+    const UINT32 rateB = MFGetAttributeUINT32(b, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+    const UINT32 chA = MFGetAttributeUINT32(a, MF_MT_AUDIO_NUM_CHANNELS, 0);
+    const UINT32 chB = MFGetAttributeUINT32(b, MF_MT_AUDIO_NUM_CHANNELS, 0);
+    if (rateA == 0 || rateA != rateB || chA == 0 || chA != chB) return false;
+    if (sa == MFAudioFormat_PCM) {
+        const UINT32 bitsA = MFGetAttributeUINT32(a, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        const UINT32 bitsB = MFGetAttributeUINT32(b, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        if (bitsA == 0 || bitsA != bitsB) return false;
+    }
+    return true;
 }
 
-int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UINT32 maxH, UINT32 maxFps) {
+int TranscodeWithManager(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UINT32 maxH, UINT32 maxFps,
+                         IMFDXGIDeviceManager* dxgiManager) {
+    const std::wstring nativeSrc = NativePath(fs::path(src));
+    const std::wstring nativeDst = NativePath(fs::path(dst));
     ComPtr<IMFAttributes> readerAttrs;
-    if (FAILED(MFCreateAttributes(&readerAttrs, 2))) return kRcFailed;
+    if (FAILED(MFCreateAttributes(&readerAttrs, dxgiManager ? 3 : 2))) return kRcFailed;
     // Advanced processing lets the reader decode, scale and convert the frame rate in one step.
     readerAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     readerAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    if (dxgiManager) readerAttrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgiManager);
     ComPtr<IMFSourceReader> reader;
-    if (FAILED(MFCreateSourceReaderFromURL(src.c_str(), readerAttrs.Get(), &reader))) return kRcFailed;
+    if (FAILED(MFCreateSourceReaderFromURL(nativeSrc.c_str(), readerAttrs.Get(), &reader))) return kRcFailed;
 
     // ReadSample(ANY_STREAM) reports real stream indices, so pick the first video/audio by index.
     DWORD videoIdx = MAXDWORD;
@@ -119,18 +148,11 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
         return kRcUnsupported;
     }
     // Things a plain 8-bit SDR re-encode would get wrong: keep those files untouched.
-    UINT32 parNum = 1, parDen = 1;
-    if (SUCCEEDED(MFGetAttributeRatio(videoNative.Get(), MF_MT_PIXEL_ASPECT_RATIO, &parNum, &parDen)) &&
-        parNum && parDen && parNum != parDen) {
-        return kRcUnsupported;
-    }
-    if (MFGetAttributeUINT32(videoNative.Get(), MF_MT_VIDEO_ROTATION, 0) != 0) return kRcUnsupported;
-    const UINT32 transfer = MFGetAttributeUINT32(videoNative.Get(), MF_MT_TRANSFER_FUNCTION, 0);
-    const UINT32 primaries = MFGetAttributeUINT32(videoNative.Get(), MF_MT_VIDEO_PRIMARIES, 0);
-    if (transfer == kTransferPQ || transfer == kTransferHLG || primaries == kPrimariesBT2020) return kRcUnsupported;
+    if (IsUnsupportedVideoType(videoNative.Get())) return kRcUnsupported;
 
     // Frame rate: keep every n-th frame (60 -> 30, 59.94 -> 29.97, 50 -> 25), so motion stays even.
     const double srcFps = static_cast<double>(rateNum) / rateDen;
+    if (!std::isfinite(srcFps) || srcFps < 1.0 || srcFps > 1000.0) return kRcUnsupported;
     const UINT32 step = srcFps > maxFps + 0.5 ? static_cast<UINT32>(std::ceil(srcFps / maxFps - 1e-6)) : 1u;
     const uint64_t rawDen = static_cast<uint64_t>(rateDen) * step;
     const uint64_t rateGcd = std::gcd<uint64_t>(rateNum, rawDen);
@@ -170,6 +192,7 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
     if (FAILED(reader->SetCurrentMediaType(videoIdx, nullptr, rawType.Get()))) return kRcFailed;
     ComPtr<IMFMediaType> rawCurrent;
     if (FAILED(reader->GetCurrentMediaType(videoIdx, &rawCurrent))) return kRcFailed;
+    if (IsUnsupportedVideoType(rawCurrent.Get())) return kRcUnsupported;
 
     LONGLONG duration = 0;
     PROPVARIANT var;
@@ -183,7 +206,7 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
     // Never spend more bits than the source had (it already looked fine at that rate).
     double bitrate = static_cast<double>(outW) * outH * outFps * kBitsPerPixel;
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (duration > 0 && GetFileAttributesExW(NativePath(fs::path(src)).c_str(), GetFileExInfoStandard, &fad)) {
+    if (duration > 0 && GetFileAttributesExW(nativeSrc.c_str(), GetFileExInfoStandard, &fad)) {
         const double bytes = static_cast<double>((static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
         const double sourceBps = bytes * 8.0 * 1e7 / static_cast<double>(duration);
         if (sourceBps > 0) bitrate = std::min(bitrate, sourceBps);
@@ -191,12 +214,13 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
     bitrate = std::clamp(bitrate, 1.5e6, 60e6);
 
     ComPtr<IMFAttributes> writerAttrs;
-    if (FAILED(MFCreateAttributes(&writerAttrs, 2))) return kRcFailed;
+    if (FAILED(MFCreateAttributes(&writerAttrs, dxgiManager ? 3 : 2))) return kRcFailed;
     writerAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
     // The destination is a staging name without a usable extension: name the container explicitly.
     writerAttrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    if (dxgiManager) writerAttrs->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiManager);
     ComPtr<IMFSinkWriter> writer;
-    if (FAILED(MFCreateSinkWriterFromURL(dst.c_str(), nullptr, writerAttrs.Get(), &writer))) return kRcFailed;
+    if (FAILED(MFCreateSinkWriterFromURL(nativeDst.c_str(), nullptr, writerAttrs.Get(), &writer))) return kRcFailed;
 
     ComPtr<IMFMediaType> encType;
     if (FAILED(MFCreateMediaType(&encType))) return kRcFailed;
@@ -212,43 +236,50 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
     if (FAILED(writer->AddStream(encType.Get(), &videoOut))) return kRcFailed;
     if (FAILED(writer->SetInputMediaType(videoOut, rawCurrent.Get(), nullptr))) return kRcFailed;
 
-    // Audio is kept: AAC is copied as is, anything else is re-encoded to AAC. If neither works the
-    // whole optimization fails and the caller keeps the original file, so no wallpaper loses sound.
+    // Audio is kept: raw MP4 AAC with AudioSpecificConfig is copied as is, anything else (including
+    // ADTS AAC in MKV/MOV, MP3, Vorbis, Opus, WMA, etc.) is decoded to native-rate PCM and encoded
+    // to AAC. If neither works, fail so no wallpaper loses sound.
     DWORD audioOut = MAXDWORD;
     ComPtr<IMFMediaType> audioWriterInput;  // the type the writer was told to expect on the audio stream
     if (audioIdx != MAXDWORD) {
         GUID subtype{};
         audioNative->GetGUID(MF_MT_SUBTYPE, &subtype);
-        if (subtype == MFAudioFormat_AAC) {
-            if (FAILED(reader->SetCurrentMediaType(audioIdx, nullptr, audioNative.Get())) ||
-                FAILED(writer->AddStream(audioNative.Get(), &audioOut)) ||
+        UINT32 userDataLen = 0;
+        const bool canCopyAac = (subtype == MFAudioFormat_AAC) &&
+                                (MFGetAttributeUINT32(audioNative.Get(), MF_MT_AAC_PAYLOAD_TYPE, 0) == 0) &&
+                                SUCCEEDED(audioNative->GetBlobSize(MF_MT_USER_DATA, &userDataLen)) &&
+                                userDataLen >= 2 &&
+                                SUCCEEDED(reader->SetCurrentMediaType(audioIdx, nullptr, audioNative.Get()));
+        if (canCopyAac) {
+            if (FAILED(writer->AddStream(audioNative.Get(), &audioOut)) ||
                 FAILED(writer->SetInputMediaType(audioOut, audioNative.Get(), nullptr))) {
                 return kRcFailed;
             }
             audioWriterInput = audioNative;
         } else {
+            // Request 16-bit PCM without forcing 48 kHz / stereo so the decoder keeps the native
+            // sample rate and channel layout (IMFSourceReader does not insert an audio resampler).
             ComPtr<IMFMediaType> pcm;
             if (FAILED(MFCreateMediaType(&pcm))) return kRcFailed;
             pcm->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             pcm->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
             pcm->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            pcm->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
-            pcm->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-            pcm->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
-            pcm->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4);
             ComPtr<IMFMediaType> pcmCurrent;
             if (FAILED(reader->SetCurrentMediaType(audioIdx, nullptr, pcm.Get())) ||
                 FAILED(reader->GetCurrentMediaType(audioIdx, &pcmCurrent))) {
                 return kRcFailed;
             }
+            const UINT32 sampleRate = MFGetAttributeUINT32(pcmCurrent.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+            const UINT32 channels = MFGetAttributeUINT32(pcmCurrent.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0);
+            if (sampleRate == 0 || channels == 0) return kRcFailed;
             ComPtr<IMFMediaType> aac;
             if (FAILED(MFCreateMediaType(&aac))) return kRcFailed;
             aac->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             aac->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
             aac->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            aac->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
-            aac->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-            aac->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);  // 192 kbit/s
+            aac->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+            aac->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+            aac->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, channels == 1 ? 12000u : 24000u);  // 96 / 192 kbit/s
             aac->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
             if (FAILED(writer->AddStream(aac.Get(), &audioOut)) ||
                 FAILED(writer->SetInputMediaType(audioOut, pcmCurrent.Get(), nullptr))) {
@@ -262,10 +293,12 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
 
     const LONGLONG frameDuration = std::max<LONGLONG>(1, std::llround(1e7 * outRateDen / outRateNum));
     LONGLONG nextSlot = LLONG_MIN;
+    bool hasBaseTs = false;
+    LONGLONG baseTs = 0;
     bool videoDone = false;
     bool audioDone = audioOut == MAXDWORD;
     UINT32 framesWritten = 0;
-    int lastPercent = -1;
+    int lastPercent = 0;
     ULONGLONG lastReportTick = GetTickCount64();
     ReportProgress(0);
     while (!videoDone || !audioDone) {
@@ -278,9 +311,9 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
         if (flags & MF_SOURCE_READERF_ERROR) return kRcFailed;
         // A mid-stream format change would need a new encoder configuration; leave such files alone.
         if (flags & (MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) {
-            // Sources commonly refine a type on the first sample (an AAC stream did exactly that in
-            // testing). That is harmless as long as what reaches the writer keeps its shape; a real
-            // mid-stream format change would need a new encoder configuration, so give up on those.
+            // Sources commonly refine a type on the first sample (including bitstream-signaled HDR
+            // or PAR from HEVC/H.264 VUI, or AAC metadata). Re-check HDR/PAR/rotation as well as
+            // the writer's expected shape before continuing.
             ComPtr<IMFMediaType> current;
             const bool isVideo = stream == videoIdx;
             if ((stream != videoIdx && stream != audioIdx) ||
@@ -288,21 +321,35 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
                 !SameEssentialFormat(current.Get(), isVideo ? rawCurrent.Get() : audioWriterInput.Get(), isVideo)) {
                 return kRcUnsupported;
             }
+            if (isVideo) {
+                ComPtr<IMFMediaType> refreshedNative;
+                if (IsUnsupportedVideoType(current.Get()) ||
+                    (SUCCEEDED(reader->GetNativeMediaType(videoIdx, 0, &refreshedNative)) &&
+                     refreshedNative && IsUnsupportedVideoType(refreshedNative.Get()))) {
+                    return kRcUnsupported;
+                }
+            }
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             if (stream == videoIdx) videoDone = true;
             else if (stream == audioIdx) audioDone = true;
         }
+        if (!hasBaseTs && (sample || (flags & MF_SOURCE_READERF_STREAMTICK))) {
+            hasBaseTs = true;
+            baseTs = (ts < 0) ? ts : 0;
+        }
+        const LONGLONG adjTs = ts - baseTs;
         if (flags & MF_SOURCE_READERF_STREAMTICK) {
             const DWORD out = stream == videoIdx ? videoOut : audioOut;
-            if (out != MAXDWORD) writer->SendStreamTick(out, ts);
+            if (out != MAXDWORD && adjTs >= 0) writer->SendStreamTick(out, adjTs);
         }
-        if (!sample) continue;
+        if (!sample || adjTs < 0) continue;
+        if (baseTs != 0) sample->SetSampleTime(adjTs);
         if (stream == videoIdx) {
             // The reader normally converts the rate itself; this only thins out what it did not.
-            if (nextSlot != LLONG_MIN && ts < nextSlot - frameDuration / 4) continue;
-            nextSlot = (nextSlot == LLONG_MIN ? ts : nextSlot) + frameDuration;
-            if (nextSlot <= ts) nextSlot = ts + frameDuration;
+            if (nextSlot != LLONG_MIN && adjTs < nextSlot - frameDuration / 4) continue;
+            nextSlot = (nextSlot == LLONG_MIN ? adjTs : nextSlot) + frameDuration;
+            if (nextSlot <= adjTs) nextSlot = adjTs + frameDuration;
             sample->SetSampleDuration(frameDuration);
             if (FAILED(writer->WriteSample(videoOut, sample.Get()))) return kRcFailed;
             ++framesWritten;
@@ -311,11 +358,12 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
         }
         const ULONGLONG nowTick = GetTickCount64();
         if (duration > 0) {
-            const int percent = static_cast<int>(std::clamp<LONGLONG>(ts * 100 / duration, 0, 99));
-            if (percent != lastPercent || nowTick - lastReportTick >= 2000) {
-                lastPercent = percent;
+            const int percent = static_cast<int>(std::clamp(
+                std::floor(static_cast<double>(adjTs) * 100.0 / static_cast<double>(duration)), 0.0, 99.0));
+            if (percent > lastPercent || nowTick - lastReportTick >= 2000) {
+                if (percent > lastPercent) lastPercent = percent;
                 lastReportTick = nowTick;
-                ReportProgress(percent);
+                ReportProgress(lastPercent >= 0 ? lastPercent : percent);
             }
         } else if (nowTick - lastReportTick >= 2000) {
             lastReportTick = nowTick;
@@ -328,17 +376,47 @@ int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UIN
     return kRcWritten;
 }
 
+int Transcode(const std::wstring& src, const std::wstring& dst, UINT32 maxW, UINT32 maxH, UINT32 maxFps) {
+    ComPtr<ID3D11Device> d3dDevice;
+    ComPtr<IMFDXGIDeviceManager> dxgiManager;
+    if (ProbeVideoRuntime().d3d11) {
+        constexpr D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+        };
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                        levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                        &d3dDevice, nullptr, nullptr)) && d3dDevice) {
+            ComPtr<ID3D10Multithread> mt;
+            if (SUCCEEDED(d3dDevice.As(&mt)) && mt) mt->SetMultithreadProtected(TRUE);
+            UINT resetToken = 0;
+            if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, &dxgiManager)) && dxgiManager &&
+                FAILED(dxgiManager->ResetDevice(d3dDevice.Get(), resetToken))) {
+                dxgiManager.Reset();
+            }
+        }
+    }
+    int rc = TranscodeWithManager(src, dst, maxW, maxH, maxFps, dxgiManager.Get());
+    if (rc == kRcFailed && dxgiManager) {
+        // Retry once without a shared D3D11 manager in case a hardware MFT rejected surface sharing.
+        DeleteFileW(NativePath(fs::path(dst)).c_str());
+        dxgiManager.Reset();
+        d3dDevice.Reset();
+        rc = TranscodeWithManager(src, dst, maxW, maxH, maxFps, nullptr);
+    }
+    return rc;
+}
+
 } // namespace
 
 VideoTarget CurrentWallpaperTarget() {
     VideoTarget target;
-    // The desktop host spans the union of all monitors; this process is per-monitor DPI aware, so
-    // the virtual-screen metrics are physical pixels.
-    const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (w >= 320 && h >= 240) {
-        target.width = static_cast<UINT32>(w);
-        target.height = static_cast<UINT32>(h);
+    // Share the desktop host's DPI-aware monitor union so mixed-DPI virtual desktops match.
+    RECT virtualRc{};
+    if (GetDesktopVirtualRect(virtualRc) &&
+        (virtualRc.right - virtualRc.left) >= 320 && (virtualRc.bottom - virtualRc.top) >= 240) {
+        target.width = std::clamp<UINT32>(static_cast<UINT32>(virtualRc.right - virtualRc.left), 64u, 32768u);
+        target.height = std::clamp<UINT32>(static_cast<UINT32>(virtualRc.bottom - virtualRc.top), 64u, 32768u);
     } else {
         // Unknown layout: never shrink, only cap the frame rate.
         target.width = 32768;
@@ -370,16 +448,7 @@ OptimizeOutcome OptimizeVideoViaHelper(const fs::path& src, const fs::path& dst,
         return OptimizeOutcome::Failed;
     }
     // Tie the child to this process: if Leapaper exits or crashes mid-transcode, the encoder goes too.
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-            !AssignProcessToJobObject(job, child.hProcess)) {
-            CloseHandle(job);
-            job = nullptr;
-        }
-    }
+    HANDLE job = AttachProcessToKillOnCloseJob(child.hProcess);
 
     OptimizeOutcome outcome = OptimizeOutcome::Failed;
     bool exited = false;
@@ -443,8 +512,10 @@ int RunVideoOptimizeSubprocess(int argc, wchar_t** argv) {
     // A crash in a codec must not pop a WER dialog for an invisible helper; the parent sees "failed".
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::error_code ec;
-    if (!fs::is_regular_file(fs::path(src), ec)) return kRcFailed;
-    if (fs::equivalent(fs::path(src), fs::path(dst), ec)) return kRcUsage;
+    const fs::path nativeSrcPath(NativePath(fs::path(src)));
+    const fs::path nativeDstPath(NativePath(fs::path(dst)));
+    if (!fs::is_regular_file(nativeSrcPath, ec)) return kRcFailed;
+    if (fs::equivalent(nativeSrcPath, nativeDstPath, ec)) return kRcUsage;
     if (!ProbeVideoRuntime().CanProbe()) return kRcFailed;
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return kRcFailed;
     int rc = kRcFailed;
