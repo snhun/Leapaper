@@ -27,6 +27,7 @@
 #include <cwchar>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -91,11 +92,10 @@ constexpr uint64_t kEntryLivenessSweepMs = 30000ull;
 
 std::atomic<int> g_inFlightDiagAttempts{ 0 };
 
-constexpr WPARAM kApplyNormal            = 0;
-constexpr WPARAM kApplyRestore           = 1;
-constexpr WPARAM kApplyRestoreAndAck     = 2;
-constexpr WPARAM kApplyRestoreAndDestroy = 3;
-constexpr WPARAM kApplyDestroyOnly       = 4;
+constexpr WPARAM kApplyNormal        = 0;
+constexpr WPARAM kApplyRestore       = 1;
+constexpr WPARAM kApplyRestoreAndAck = 2;
+constexpr WPARAM kApplyDestroyOnly   = 3;
 
 using PFN_InitializeXamlDiagnosticsEx = HRESULT(WINAPI*)(
     LPCWSTR endPointName,
@@ -132,11 +132,13 @@ template <typename K, typename V>
 class SmallMap {
 public:
     using Storage = std::vector<std::pair<K, V>>;
+    using mapped_type = V;
     using iterator = typename Storage::iterator;
 
     iterator begin() { return _items.begin(); }
     iterator end() { return _items.end(); }
     size_t size() const { return _items.size(); }
+    bool empty() const { return _items.empty(); }
     void clear() { _items.clear(); }
 
     iterator find(const K& key) {
@@ -648,10 +650,7 @@ class LeapaperTapSite final : public IObjectWithSite, public IVisualTreeServiceC
 public:
     LeapaperTapSite() { ++g_moduleRefs; }
     ~LeapaperTapSite() {
-        if (_ownsSiteClaim) {
-            g_siteReady.store(false, std::memory_order_release);
-            ResetReadyEvent();
-        }
+        ResetReadyEventForSite();
         StopWatcher();
         CloseSharedState();
         ReleaseSiteClaim();
@@ -689,49 +688,64 @@ public:
         }
     }
 
+    void DetachSite(bool unadvise, bool stopWatcher) {
+        _detaching.store(true, std::memory_order_release);
+        ResetReadyEventForSite();
+        if (stopWatcher) {
+            StopWatcher();
+        }
+        CloseSharedState();
+        // Each per-thread window restores the overrides it applied in its kMsgDestroyDispatch
+        // handler, on the thread that owns those XAML elements. The site claim is what
+        // serialises "the old site has finished restoring" against "the next site captures the
+        // original values", and OriginalProperty::Capture stores whatever local value it finds,
+        // so dropping the claim here while those restores are still queued would let a
+        // successor site capture our overrides as the original values — the taskbar would then
+        // stay transparent (or keep the wrong theme) until Explorer restarts.
+        // Every posted window therefore acks by releasing the claim itself once its restore is
+        // done (see WM_NCDESTROY); with no window left there is nothing to wait for. The
+        // destructor releases the claim as a backstop when a window never acked (thread already
+        // gone), which is also the only case where the claim can outlive this call.
+        BeginUiWindowTeardown();
+        ComPtr<IVisualTreeService3> vtsToUnadvise;
+        ComPtr<IXamlDiagnostics> diagToRelease;
+        ComPtr<IUnknown> siteToRelease;
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            _handleToKey.clear();
+            _sourceIslandHwnds.clear();
+            _hasPendingSourceIslands.store(false, std::memory_order_release);
+            vtsToUnadvise = std::move(_vts);
+            diagToRelease = std::move(_xamlDiag);
+            siteToRelease = std::move(_site);
+        }
+        if (unadvise && vtsToUnadvise) {
+            vtsToUnadvise->UnadviseVisualTreeChange(this);
+        }
+        diagToRelease.Reset();
+        siteToRelease.Reset();
+        bool releaseClaimNow = false;
+        bool signalRetireNow = false;
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            _siteDetached = true;
+            if (!_retireInProgress && _pendingCleanupWindows.empty()) {
+                releaseClaimNow = true;
+                if (_signalRetireRestored && !_retireSignaled) {
+                    _retireSignaled = true;
+                    signalRetireNow = true;
+                }
+            }
+        }
+        if (signalRetireNow) SignalRestoredEvent();
+        // ReleaseSiteClaim() also clears g_initStarted once g_siteOwner drops to 0.
+        if (releaseClaimNow) ReleaseSiteClaim();
+    }
+
     HRESULT SetSiteImpl(IUnknown* pUnkSite) {
         if (!pUnkSite) {
             if (_detaching.exchange(true, std::memory_order_acq_rel)) return S_OK;
-            if (_ownsSiteClaim) {
-                g_siteReady.store(false, std::memory_order_release);
-                ResetReadyEvent();
-            }
-            StopWatcher();
-            CloseSharedState();
-            // Each per-thread window restores the overrides it applied in its kMsgDestroyDispatch
-            // handler, on the thread that owns those XAML elements. The site claim is what
-            // serialises "the old site has finished restoring" against "the next site captures the
-            // original values", and OriginalProperty::Capture stores whatever local value it finds,
-            // so dropping the claim here while those restores are still queued would let a
-            // successor site capture our overrides as the original values — the taskbar would then
-            // stay transparent (or keep the wrong theme) until Explorer restarts.
-            // Every posted window therefore acks by releasing the claim itself once its restore is
-            // done (see WM_NCDESTROY); with no window left there is nothing to wait for. The
-            // destructor releases the claim as a backstop when a window never acked (thread already
-            // gone), which is also the only case where the claim can outlive this call.
-            BeginUiWindowTeardown();
-            ComPtr<IVisualTreeService3> vtsToUnadvise;
-            ComPtr<IXamlDiagnostics> diagToRelease;
-            ComPtr<IUnknown> siteToRelease;
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                _handleToKey.clear();
-                vtsToUnadvise = std::move(_vts);
-                diagToRelease = std::move(_xamlDiag);
-                siteToRelease = std::move(_site);
-            }
-            if (vtsToUnadvise) {
-                vtsToUnadvise->UnadviseVisualTreeChange(this);
-            }
-            diagToRelease.Reset();
-            siteToRelease.Reset();
-            bool releaseClaimNow = false;
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                _siteDetached = true;
-                releaseClaimNow = _teardownWindows.empty();
-            }
-            if (releaseClaimNow) ReleaseSiteClaim();
+            DetachSite(/*unadvise=*/true, /*stopWatcher=*/true);
             return S_OK;
         }
 
@@ -747,9 +761,14 @@ public:
         {
             leapaper::SrwLockGuard lock(_mtx);
             _siteDetached = false;
+            _siteRetired = false;
+            _retireInProgress = false;
+            _signalRetireRestored = false;
+            _retireSignaled = false;
             _site = pUnkSite;
         }
         _detaching.store(false, std::memory_order_release);
+        _retired.store(false, std::memory_order_release);
         _ownsSiteClaim = true;
 
         // _xamlDiag is read by OnVisualTreeChange on every XAML UI thread, so it is published and
@@ -772,41 +791,14 @@ public:
         }
 
         if (!advised || !localDiag || !StartWatcher()) {
-            // AdviseVisualTreeChange starts replaying the live tree right away, so dispatch windows,
-            // registered entries (with kMsgApplyTapState already queued) and even a signalled ready
-            // event can exist by now. Tear
+            // AdviseVisualTreeChange starts replaying the live tree right away, so dispatch windows
+            // and registered entries (with kMsgApplyTapState already queued) can exist by now. Tear
             // them down exactly like SetSite(nullptr) does: block further applies, let each window
-            // clean up on its own thread, and keep the claim until they have acked. Dropping the
-            // claim right away would leave those windows applying overrides with no watcher left
-            // to restore them, and would pin this site (each window holds a reference) for good.
-            _detaching.store(true, std::memory_order_release);
-            ResetReadyEvent(); // a replayed BackgroundFill may already have signalled it
-            BeginUiWindowTeardown();
-            ComPtr<IVisualTreeService3> vtsToUnadvise;
-            ComPtr<IXamlDiagnostics> diagToRelease;
-            ComPtr<IUnknown> siteToRelease;
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                _handleToKey.clear();
-                vtsToUnadvise = std::move(_vts);
-                diagToRelease = std::move(_xamlDiag);
-                siteToRelease = std::move(_site);
-            }
-            if (advised && vtsToUnadvise) vtsToUnadvise->UnadviseVisualTreeChange(this);
-            diagToRelease.Reset();
-            siteToRelease.Reset();
-            bool releaseClaimNow = false;
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                _siteDetached = true;
-                releaseClaimNow = _teardownWindows.empty();
-            }
-            // ReleaseSiteClaim() also clears g_initStarted once g_siteOwner drops to 0.
-            if (releaseClaimNow) ReleaseSiteClaim();
+            // clean up on its own thread, and keep the claim until they have acked.
+            DetachSite(/*unadvise=*/advised, /*stopWatcher=*/false);
             return E_FAIL;
         }
-        g_siteReady.store(true, std::memory_order_release);
-        SignalReadyEventForSite();
+        MarkSiteReady();
         return S_OK;
     }
 
@@ -836,7 +828,7 @@ public:
     }
 
     HRESULT OnVisualTreeChangeImpl(
-        ParentChildRelation,
+        ParentChildRelation relation,
         VisualElement element,
         VisualMutationType mutationType) {
         if (_retired.load(std::memory_order_acquire) || _detaching.load(std::memory_order_acquire)) return S_OK;
@@ -849,6 +841,10 @@ public:
             PendingDrops localDrops{};
             {
                 leapaper::SrwLockGuard lock(_mtx);
+                if (auto sit = _sourceIslandHwnds.find(element.Handle); sit != _sourceIslandHwnds.end()) {
+                    _sourceIslandHwnds.erase(sit);
+                    _hasPendingSourceIslands.store(!_sourceIslandHwnds.empty(), std::memory_order_release);
+                }
                 auto hasDrainTarget = [&](DWORD ownerTid) {
                     auto uit = _uiWindows.find(ownerTid);
                     return uit != _uiWindows.end() && uit->second && IsWindow(uit->second);
@@ -953,6 +949,16 @@ public:
 
         if (mutationType != Add) return S_OK;
 
+        HWND pendingIslandHwnd = nullptr;
+        if (relation.Parent != 0 && _hasPendingSourceIslands.load(std::memory_order_acquire)) {
+            leapaper::SrwLockGuard lock(_mtx);
+            if (auto it = _sourceIslandHwnds.find(relation.Parent); it != _sourceIslandHwnds.end()) {
+                pendingIslandHwnd = it->second;
+                _sourceIslandHwnds.erase(it);
+                _hasPendingSourceIslands.store(!_sourceIslandHwnds.empty(), std::memory_order_release);
+            }
+        }
+
         const bool interestingName = element.Name &&
             (wcscmp(element.Name, L"BackgroundFill") == 0 ||
              wcscmp(element.Name, L"BackgroundStroke") == 0);
@@ -960,7 +966,7 @@ public:
             wcsstr(element.Type, L"DesktopWindowXamlSource") != nullptr ||
             wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
             wcsstr(element.Type, L"TaskbarBackground") != nullptr;
-        if (!interestingName && !interestingType) return S_OK;
+        if (!pendingIslandHwnd && !interestingName && !interestingType) return S_OK;
 
         ComPtr<IXamlDiagnostics> xamlDiag;
         {
@@ -998,6 +1004,15 @@ public:
                         PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
                     }
                 }
+            } else if (islandHwnd) {
+                // Content has not been assigned yet (put_Content arrives later): remember the
+                // island HWND keyed by the XamlSource handle so the first attached content root
+                // still resolves its taskbar HWND / HMONITOR on multi-monitor setups.
+                leapaper::SrwLockGuard lock(_mtx);
+                if (!_detaching.load(std::memory_order_acquire) && !_retired.load(std::memory_order_acquire)) {
+                    _sourceIslandHwnds[element.Handle] = islandHwnd;
+                    _hasPendingSourceIslands.store(true, std::memory_order_release);
+                }
             }
             return S_OK;
         }
@@ -1006,15 +1021,27 @@ public:
         if (SUCCEEDED(insp.As(&depObj)) && depObj) {
             auto factories = GetUiFactoriesForCurrentThread();
             auto* vth = factories ? factories->GetVth() : nullptr;
+            if (pendingIslandHwnd) {
+                uint64_t tbHwnd = 0;
+                uint64_t monId = 0;
+                ResolveIslandTargets(pendingIslandHwnd, tbHwnd, monId);
+                RegisterThemeRoot(depObj.Get(), element.Handle, pendingIslandHwnd, tbHwnd, monId, false);
+                WalkSubtree(depObj.Get(), vth, 0, tbHwnd, monId);
+                if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
+                    PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                }
+                return S_OK;
+            }
             const bool isContainer = element.Type &&
                 (wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
                  wcsstr(element.Type, L"TaskbarBackground") != nullptr);
-            TryRegisterElement(depObj.Get(), element.Handle, vth, 0, 0, !isContainer);
             if (isContainer) {
                 WalkSubtree(depObj.Get(), vth, 0, 0, 0);
                 if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
                     PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
                 }
+            } else {
+                TryRegisterElement(depObj.Get(), element.Handle, vth, 0, 0, true);
             }
         }
         return S_OK;
@@ -1026,7 +1053,7 @@ public:
 
     void ApplyCurrentOnUiThread(DWORD tid, WPARAM mode, int retryAttempt = 0) {
         // A detaching or retired site only restores (its windows are already being torn down and
-        // restore everything in kMsgDestroyDispatch / kApplyRestoreAndDestroy). A kApplyNormal or
+        // restore everything in kMsgDestroyDispatch / kApplyDestroyOnly). A kApplyNormal or
         // busy-retry timer still queued ahead of that teardown would otherwise re-apply overrides
         // a moment before they are restored, i.e. needless XAML writes into a tree being detached.
         if (mode == kApplyNormal &&
@@ -1209,31 +1236,16 @@ public:
             wchar_t evtName[128]{};
             leapaper::FormatTapReadyEventName(GetSelfTapHash(), GetCurrentProcessId(), evtName, 128);
             g_readyEvtHandle = CreateEventW(nullptr, TRUE, TRUE, evtName);
+            if (!g_readyEvtHandle && GetLastError() == ERROR_ACCESS_DENIED) {
+                g_readyEvtHandle = OpenEventW(EVENT_MODIFY_STATE, FALSE, evtName);
+            }
         }
         if (g_readyEvtHandle) {
             SetEvent(g_readyEvtHandle);
         }
     }
 
-    static void SignalReadyEvent() {
-        leapaper::SrwLockGuard lock(g_readyEvtMtx);
-        // Re-check under the ready-event lock so a concurrent SetSite(nullptr) or retire cannot
-        // have its ResetReadyEvent() undone by an in-flight hook callback.
-        if (!g_siteReady.load(std::memory_order_acquire)) return;
-        SignalReadyEventLocked();
-    }
-
-    void SignalReadyEventForSite() {
-        leapaper::SrwLockGuard lock(g_readyEvtMtx);
-        if (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire) ||
-            g_siteOwner.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(this)) {
-            return;
-        }
-        SignalReadyEventLocked();
-    }
-
-    static void ResetReadyEvent() {
-        leapaper::SrwLockGuard lock(g_readyEvtMtx);
+    static void ResetReadyEventLocked() {
         if (g_readyEvtHandle) {
             ResetEvent(g_readyEvtHandle);
             CloseHandle(g_readyEvtHandle);
@@ -1246,6 +1258,35 @@ public:
                 CloseHandle(ready);
             }
         }
+    }
+
+    static void SignalReadyEvent() {
+        leapaper::SrwLockGuard lock(g_readyEvtMtx);
+        // Re-check under the ready-event lock so a concurrent SetSite(nullptr) or retire cannot
+        // have its ResetReadyEventForSite() undone by an in-flight hook callback.
+        if (!g_siteReady.load(std::memory_order_acquire) || g_siteOwner.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        SignalReadyEventLocked();
+    }
+
+    void MarkSiteReady() {
+        leapaper::SrwLockGuard lock(g_readyEvtMtx);
+        if (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire) ||
+            g_siteOwner.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(this)) {
+            return;
+        }
+        g_siteReady.store(true, std::memory_order_release);
+        SignalReadyEventLocked();
+    }
+
+    void ResetReadyEventForSite() {
+        leapaper::SrwLockGuard lock(g_readyEvtMtx);
+        if (g_siteOwner.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(this)) {
+            return;
+        }
+        g_siteReady.store(false, std::memory_order_release);
+        ResetReadyEventLocked();
     }
 
     static void SignalRestoredEvent(uint64_t session = 0) {
@@ -1481,23 +1522,29 @@ private:
             if (site) {
                 const DWORD tid = GetCurrentThreadId();
                 try {
+                    bool wasTracked = false;
                     {
                         leapaper::SrwLockGuard lock(site->_mtx);
                         if (auto it = site->_uiWindows.find(tid); it != site->_uiWindows.end() && it->second == hwnd) {
                             site->_uiWindows.erase(it);
+                            wasTracked = true;
+                        }
+                        if (!wasTracked &&
+                            std::find(site->_pendingCleanupWindows.begin(), site->_pendingCleanupWindows.end(), hwnd) !=
+                                site->_pendingCleanupWindows.end()) {
+                            wasTracked = true;
                         }
                     }
-                    // The owner thread is tearing its window down (thread exit, taskbar re-host): release
-                    // its XAML entries and queued drops here, on that thread, like the posted kMsgDestroyDispatch
-                    // path does. Otherwise those apartment-affine objects stay pinned in this DLL and are
-                    // eventually released from whichever thread drops the last site reference.
-                    // No dependency-property writes on this path: the window was destroyed from the
-                    // outside, so the elements it styled may already be gone (see RestoreDroppedEntries).
-                    site->CleanupThreadEntriesOnUiThread(tid, false);
-                    // Ack any SetSite(nullptr) teardown or hot-swap retirement budget for this window:
-                    // after the cleanup above its overrides are back, so the site claim may go.
-                    site->AckWindowTeardown(hwnd);
-                    site->AckRetireWindow(hwnd);
+                    // Only tear down this thread's XAML entries if hwnd was a tracked dispatch window.
+                    // A rejected window destroyed synchronously in EnsureUiWindowForCurrentThread()
+                    // must never drop the live window's restore snapshots before teardown runs.
+                    if (wasTracked) {
+                        // No dependency-property writes on this path: the window was destroyed from the
+                        // outside, so the elements it styled may already be gone (see RestoreDroppedEntries).
+                        site->CleanupThreadEntriesOnUiThread(tid, false);
+                        site->AckRestoreWindowAllSessions(hwnd);
+                        site->AckCleanupWindow(hwnd);
+                    }
                 } catch (...) {
                     // Never unwind out of Explorer's window procedure; still balance AddRef below.
                 }
@@ -1510,7 +1557,8 @@ private:
                 const UINT_PTR timerId = static_cast<UINT_PTR>(wParam);
                 if (timerId >= kApplyRetryTimerFirst && timerId < kApplyRetryTimerLast) {
                     KillTimer(hwnd, timerId);
-                    if (site && !site->_retired.load(std::memory_order_acquire)) {
+                    if (site && !site->_retired.load(std::memory_order_acquire) &&
+                        !site->_detaching.load(std::memory_order_acquire)) {
                         site->ApplyCurrentOnUiThread(
                             GetCurrentThreadId(), kApplyNormal,
                             static_cast<int>(timerId - kApplyRetryTimerFirst) + 1);
@@ -1522,17 +1570,15 @@ private:
                 if (site) {
                     const DWORD tid = GetCurrentThreadId();
                     if (wParam == kApplyDestroyOnly) {
+                        // CleanupThreadEntriesOnUiThread(tid, true) restores Fill, Stroke and
+                        // ThemeRoot overrides in-place on this UI thread; DestroyWindow then acks
+                        // retirement via WM_NCDESTROY.
                         site->CleanupThreadEntriesOnUiThread(tid);
                         DestroyWindow(hwnd);
-                    } else if (wParam == kApplyRestoreAndDestroy) {
-                        site->ApplyCurrentOnUiThread(tid, kApplyRestore);
-                        site->CleanupThreadEntriesOnUiThread(tid);
-                        DestroyWindow(hwnd); // WM_NCDESTROY acks retire and releases the window's site reference
                     } else {
                         site->ApplyCurrentOnUiThread(tid, wParam);
-                        if (wParam == kApplyRestoreAndAck &&
-                            site->_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                            SignalRestoredEvent(static_cast<uint64_t>(lParam));
+                        if (wParam == kApplyRestoreAndAck) {
+                            site->AckRestoreWindow(hwnd, static_cast<uint64_t>(lParam));
                         }
                     }
                 }
@@ -1573,10 +1619,12 @@ private:
     }
 
     HWND EnsureUiWindowForCurrentThread() {
-        if (_retired.load(std::memory_order_acquire) || _detaching.load(std::memory_order_acquire)) return nullptr;
         const DWORD tid = GetCurrentThreadId();
         {
             leapaper::SrwLockGuard lock(_mtx);
+            if (_retired.load(std::memory_order_acquire) || _detaching.load(std::memory_order_acquire)) {
+                return nullptr;
+            }
             auto it = _uiWindows.find(tid);
             if (it != _uiWindows.end() && IsWindow(it->second)) return it->second;
         }
@@ -1601,8 +1649,9 @@ private:
         return hwnd;
     }
 
-    // Publish pending windows before posting. The last window and the completed detach must both
-    // be observed under the same lock, regardless of which happens first.
+    // Publish pending windows before posting. Both SetSite(nullptr) teardown and watcher retirement
+    // share _pendingCleanupWindows so the site claim is never released while any UI window still
+    // holds active XAML overrides.
     void BeginUiWindowTeardown() {
         std::vector<HWND> targets;
         {
@@ -1610,7 +1659,7 @@ private:
             for (auto& [tid, hwnd] : _uiWindows) {
                 if (hwnd && IsWindow(hwnd)) {
                     targets.push_back(hwnd);
-                    _teardownWindows.push_back(hwnd);
+                    _pendingCleanupWindows.push_back(hwnd);
                 }
             }
             _uiWindows.clear();
@@ -1619,42 +1668,73 @@ private:
             if (!PostMessageW(h, kMsgDestroyDispatch, 0, 0) && !IsWindow(h)) {
                 // A full message queue is not an acknowledgement. Keep the claim while a live
                 // window can still hold modified properties; its WM_NCDESTROY can release it.
-                AckWindowTeardown(h);
+                AckCleanupWindow(h);
             }
         }
     }
 
-    // One ack per marked window, from its own WM_NCDESTROY (always runs when a window dies, also
-    // when the thread is exiting) or from the failed post above. The ack that takes the budget to
-    // zero releases the site claim: by then this thread's overrides are back, so a successor site
-    // captures the stock values instead of ours.
-    void AckWindowTeardown(HWND hwnd) {
+    void AckCleanupWindow(HWND hwnd) {
         bool releaseClaimNow = false;
+        bool signalRetireNow = false;
         {
             leapaper::SrwLockGuard lock(_mtx);
-            const auto it = std::find(_teardownWindows.begin(), _teardownWindows.end(), hwnd);
-            if (it == _teardownWindows.end()) return;
-            _teardownWindows.erase(it);
-            releaseClaimNow = (_siteDetached && _teardownWindows.empty());
+            const auto it = std::find(_pendingCleanupWindows.begin(), _pendingCleanupWindows.end(), hwnd);
+            if (it == _pendingCleanupWindows.end()) return;
+            _pendingCleanupWindows.erase(it);
+            if (!_retireInProgress && _pendingCleanupWindows.empty() && (_siteDetached || _siteRetired)) {
+                releaseClaimNow = true;
+                if (_signalRetireRestored && !_retireSignaled) {
+                    _retireSignaled = true;
+                    signalRetireNow = true;
+                }
+            }
         }
+        if (signalRetireNow) SignalRestoredEvent();
         if (releaseClaimNow) ReleaseSiteClaim();
     }
 
-    void AckRetireWindow(HWND hwnd) {
-        bool finishRetireNow = false;
+    void AckRestoreWindow(HWND hwnd, uint64_t session) {
+        bool signalNow = false;
         {
             leapaper::SrwLockGuard lock(_mtx);
-            const auto it = std::find(_retireWindows.begin(), _retireWindows.end(), hwnd);
-            if (it == _retireWindows.end()) return;
-            _retireWindows.erase(it);
-            if (_siteRetired && !_retireSignaled && _retireWindows.empty()) {
-                _retireSignaled = true;
-                finishRetireNow = true;
+            for (auto it = _pendingRestoreAcks.begin(); it != _pendingRestoreAcks.end(); ) {
+                if (it->session == session) {
+                    auto wit = std::find(it->windows.begin(), it->windows.end(), hwnd);
+                    if (wit != it->windows.end()) {
+                        it->windows.erase(wit);
+                        if (it->windows.empty()) {
+                            signalNow = true;
+                            it = _pendingRestoreAcks.erase(it);
+                            break;
+                        }
+                        break;
+                    }
+                }
+                ++it;
             }
         }
-        if (finishRetireNow) {
-            SignalRestoredEvent();
-            ReleaseSiteClaim();
+        if (signalNow) SignalRestoredEvent(session);
+    }
+
+    void AckRestoreWindowAllSessions(HWND hwnd) {
+        std::vector<uint64_t> completedSessions;
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            for (auto it = _pendingRestoreAcks.begin(); it != _pendingRestoreAcks.end(); ) {
+                auto wit = std::find(it->windows.begin(), it->windows.end(), hwnd);
+                if (wit != it->windows.end()) {
+                    it->windows.erase(wit);
+                }
+                if (it->windows.empty()) {
+                    completedSessions.push_back(it->session);
+                    it = _pendingRestoreAcks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (uint64_t session : completedSessions) {
+            SignalRestoredEvent(session);
         }
     }
 
@@ -1779,7 +1859,6 @@ private:
         WindowsDeleteString(hName);
 
         if (!isFill && !isStroke) return;
-        if (IsInsideHoverFlyout(depObj, vth)) return;
 
         ComPtr<WUX::IUIElement> ui;
         if (FAILED(depObj->QueryInterface(IID_PPV_ARGS(&ui))) || !ui) return;
@@ -1792,6 +1871,37 @@ private:
         depObj->QueryInterface(IID_PPV_ARGS(&unk));
         InstanceHandle key = unk ? reinterpret_cast<InstanceHandle>(unk.Get()) : diagHandle;
         if (key == 0) return;
+
+        // Fast path: skip WinRT ancestor walks (IsInsideHoverFlyout + 32-level GetParent) when this
+        // element is already tracked on this UI thread with resolved target IDs.
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            if (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire) ||
+                _uiWindows.find(tid) == _uiWindows.end()) {
+                return;
+            }
+            auto tryFastUpdate = [&](auto& map) -> bool {
+                auto it = map.find(key);
+                if (it == map.end() || !it->second) return false;
+                auto& entry = *it->second;
+                if (entry.themeRootKey == 0) return false;
+                if ((taskbarHwnd != 0 && entry.taskbarHwnd == 0) || (monitorId != 0 && entry.monitorId == 0)) {
+                    entry.taskbarHwnd = taskbarHwnd ? taskbarHwnd : entry.taskbarHwnd;
+                    entry.monitorId = monitorId ? monitorId : entry.monitorId;
+                }
+                if (entry.taskbarHwnd == 0 && entry.monitorId == 0) return false;
+                entry.uiThreadId = tid;
+                if (diagHandle != 0) _handleToKey[diagHandle] = key;
+                return true;
+            };
+            const bool alreadyReady = isFill ? tryFastUpdate(_fills) : tryFastUpdate(_strokes);
+            if (alreadyReady) {
+                if (postApply) PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                return;
+            }
+        }
+
+        if (IsInsideHoverFlyout(depObj, vth)) return;
 
         InstanceHandle rootKey = 0;
         bool hasTaskbarAncestor = (taskbarHwnd != 0 || monitorId != 0);
@@ -1836,88 +1946,49 @@ private:
             return;
         }
 
-        if (isFill) {
-            bool registered = false;
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                if (!_detaching.load(std::memory_order_acquire) &&
-                    !_retired.load(std::memory_order_acquire) &&
-                    _uiWindows.find(tid) != _uiWindows.end()) {
-                    if (diagHandle != 0) {
-                        _handleToKey[diagHandle] = key;
-                    }
-                    uint64_t resolvedTb = taskbarHwnd;
-                    uint64_t resolvedMon = monitorId;
-                    if ((resolvedTb == 0 || resolvedMon == 0) && rootKey != 0) {
-                        if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end() && rit->second) {
-                            if (resolvedTb == 0) resolvedTb = rit->second->taskbarHwnd;
-                            if (resolvedMon == 0) resolvedMon = rit->second->monitorId;
-                        }
-                    }
-                    auto it = _fills.find(key);
-                    if (it == _fills.end()) {
-                        auto entry = std::make_shared<FillEntry>();
-                        entry->key = key;
-                        entry->themeRootKey = rootKey;
-                        entry->taskbarHwnd = resolvedTb;
-                        entry->monitorId = resolvedMon;
-                        entry->fillUi = ui;
-                        entry->uiThreadId = tid;
-                        _fills[key] = std::move(entry);
-                    } else {
-                        it->second->uiThreadId = tid;
-                        if (rootKey != 0) it->second->themeRootKey = rootKey;
-                        if (resolvedTb != 0) it->second->taskbarHwnd = resolvedTb;
-                        if (resolvedMon != 0) it->second->monitorId = resolvedMon;
-                    }
-                    registered = true;
+        auto upsertEntry = [&](auto& map, auto assignUi) -> bool {
+            leapaper::SrwLockGuard lock(_mtx);
+            if (_detaching.load(std::memory_order_acquire) ||
+                _retired.load(std::memory_order_acquire) ||
+                _uiWindows.find(tid) == _uiWindows.end()) {
+                return false;
+            }
+            if (diagHandle != 0) {
+                _handleToKey[diagHandle] = key;
+            }
+            uint64_t resolvedTb = taskbarHwnd;
+            uint64_t resolvedMon = monitorId;
+            if ((resolvedTb == 0 || resolvedMon == 0) && rootKey != 0) {
+                if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end() && rit->second) {
+                    if (resolvedTb == 0) resolvedTb = rit->second->taskbarHwnd;
+                    if (resolvedMon == 0) resolvedMon = rit->second->monitorId;
                 }
             }
-            if (!registered) return;
-            if (postApply) {
-                PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+            auto it = map.find(key);
+            if (it == map.end()) {
+                using EntryT = typename std::remove_reference_t<decltype(map)>::mapped_type::element_type;
+                auto entry = std::make_shared<EntryT>();
+                entry->key = key;
+                entry->themeRootKey = rootKey;
+                entry->taskbarHwnd = resolvedTb;
+                entry->monitorId = resolvedMon;
+                assignUi(*entry);
+                entry->uiThreadId = tid;
+                map[key] = std::move(entry);
+            } else {
+                it->second->uiThreadId = tid;
+                if (rootKey != 0) it->second->themeRootKey = rootKey;
+                if (resolvedTb != 0) it->second->taskbarHwnd = resolvedTb;
+                if (resolvedMon != 0) it->second->monitorId = resolvedMon;
             }
-            SignalReadyEventForSite();
-        } else if (isStroke) {
-            bool registered = false;
-            {
-                leapaper::SrwLockGuard lock(_mtx);
-                if (!_detaching.load(std::memory_order_acquire) &&
-                    !_retired.load(std::memory_order_acquire) &&
-                    _uiWindows.find(tid) != _uiWindows.end()) {
-                    if (diagHandle != 0) {
-                        _handleToKey[diagHandle] = key;
-                    }
-                    uint64_t resolvedTb = taskbarHwnd;
-                    uint64_t resolvedMon = monitorId;
-                    if ((resolvedTb == 0 || resolvedMon == 0) && rootKey != 0) {
-                        if (auto rit = _themeRoots.find(rootKey); rit != _themeRoots.end() && rit->second) {
-                            if (resolvedTb == 0) resolvedTb = rit->second->taskbarHwnd;
-                            if (resolvedMon == 0) resolvedMon = rit->second->monitorId;
-                        }
-                    }
-                    auto it = _strokes.find(key);
-                    if (it == _strokes.end()) {
-                        auto entry = std::make_shared<StrokeEntry>();
-                        entry->key = key;
-                        entry->themeRootKey = rootKey;
-                        entry->taskbarHwnd = resolvedTb;
-                        entry->monitorId = resolvedMon;
-                        entry->ui = ui;
-                        entry->uiThreadId = tid;
-                        _strokes[key] = std::move(entry);
-                    } else {
-                        it->second->uiThreadId = tid;
-                        if (rootKey != 0) it->second->themeRootKey = rootKey;
-                        if (resolvedTb != 0) it->second->taskbarHwnd = resolvedTb;
-                        if (resolvedMon != 0) it->second->monitorId = resolvedMon;
-                    }
-                    registered = true;
-                }
-            }
-            if (registered && postApply) {
-                PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
-            }
+            return true;
+        };
+
+        const bool registered = isFill
+            ? upsertEntry(_fills, [&](FillEntry& e) { e.fillUi = ui; })
+            : upsertEntry(_strokes, [&](StrokeEntry& e) { e.ui = ui; });
+        if (registered && postApply) {
+            PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
         }
     }
 
@@ -2018,6 +2089,7 @@ private:
             ComPtr<WUC::IVisual> newVisual;
             if (FAILED(entry.compositor->CreateSpriteVisual(&newSprite)) || !newSprite ||
                 FAILED(newSprite.As(&newVisual)) || !newVisual) {
+                CloseAndResetComPtr(newSprite);
                 return false;
             }
             ComPtr<WUC::IVisual2> visual2;
@@ -2280,15 +2352,15 @@ private:
                 entry.lastDarkFrost = targetFrostKey;
                 return true;
             }
+            // Detach sprite->put_Brush(nullptr) before closing local targetBrush/bdBrush so the
+            // sprite never briefly references an already-closed composition brush.
+            const bool dead = IsDeadObjectHr(hrVis) || IsDeadObjectHr(hr1) || IsDeadObjectHr(hr2) || IsDeadObjectHr(hr3);
+            ResetFillResources(entry, &factories, true);
             if (!canReuseEffectBrush) {
                 CloseAndResetComPtr(targetBrush);
                 CloseAndResetComPtr(bdBrush);
             }
-            if (IsDeadObjectHr(hrVis) || IsDeadObjectHr(hr1) || IsDeadObjectHr(hr2) || IsDeadObjectHr(hr3)) {
-                ResetFillResources(entry, &factories, true);
-                return false;
-            }
-            ResetFillResources(entry, &factories, true);
+            if (dead) return false;
         }
         return true;
     }
@@ -2359,7 +2431,8 @@ private:
     }
 
     bool DispatchUpdate(WPARAM mode, uint64_t session = 0) {
-        const bool isRetire = (mode == kApplyRestoreAndDestroy || mode == kApplyDestroyOnly);
+        const bool isRetire = (mode == kApplyDestroyOnly);
+        const bool trackRestoreAck = (mode == kApplyRestoreAndAck);
         std::vector<HWND> targets;
         {
             leapaper::SrwLockGuard lock(_mtx);
@@ -2367,37 +2440,38 @@ private:
             for (const auto& [tid, hwnd] : _uiWindows) {
                 if (hwnd && IsWindow(hwnd)) {
                     targets.push_back(hwnd);
-                    if (isRetire) _retireWindows.push_back(hwnd);
+                    if (isRetire) _pendingCleanupWindows.push_back(hwnd);
                 }
             }
             if (isRetire) {
                 _uiWindows.clear();
                 _handleToKey.clear();
+                _sourceIslandHwnds.clear();
+                _hasPendingSourceIslands.store(false, std::memory_order_release);
+            }
+            if (trackRestoreAck && !targets.empty()) {
+                _pendingRestoreAcks.push_back(PendingRestoreAck{ session, targets });
             }
         }
-        const bool trackRestoreAck = (mode == kApplyRestoreAndAck);
-        if (trackRestoreAck) {
-            _pendingRestoreAcks.store(static_cast<LONG>(targets.size()) + 1, std::memory_order_release);
+        if (trackRestoreAck && targets.empty()) {
+            SignalRestoredEvent(session);
         }
         for (HWND hwnd : targets) {
             if (!PostMessageW(hwnd, kMsgApplyTapState, mode, static_cast<LPARAM>(session))) {
                 if (trackRestoreAck) {
-                    _pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel);
+                    AckRestoreWindow(hwnd, session);
                 } else if (isRetire && !IsWindow(hwnd)) {
-                    AckRetireWindow(hwnd);
+                    AckCleanupWindow(hwnd);
                 }
             }
         }
-        if (trackRestoreAck) {
-            if (_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                SignalRestoredEvent(session);
-            }
-        } else if (isRetire) {
+        if (isRetire) {
             bool finishRetireNow = false;
             {
                 leapaper::SrwLockGuard lock(_mtx);
                 _siteRetired = true;
-                if (!_retireSignaled && _retireWindows.empty()) {
+                _retireInProgress = false;
+                if (!_retireSignaled && _pendingCleanupWindows.empty()) {
                     _retireSignaled = true;
                     finishRetireNow = true;
                 }
@@ -2442,10 +2516,12 @@ private:
         if (_stopEvent) SetEvent(_stopEvent);
         if (_watcherThread) {
             // This runs on Explorer's XAML UI thread whenever SetSite(nullptr) arrives, so the wait
-            // is bounded tightly: the watcher is parked in WaitForMultipleObjects on its own
-            // duplicate of _stopEvent and wakes up immediately, and it owns that duplicate, so a
-            // timeout only means "stop asking", never a handle it could still use.
-            if (GetThreadId(_watcherThread) != GetCurrentThreadId()) WaitForSingleObject(_watcherThread, 200);
+            // is bounded tightly: if the watcher already entered retirement it may be calling
+            // UnadviseVisualTreeChange, so do not stall the UI thread waiting on it.
+            if (!_retired.load(std::memory_order_acquire) &&
+                GetThreadId(_watcherThread) != GetCurrentThreadId()) {
+                WaitForSingleObject(_watcherThread, 200);
+            }
             CloseHandle(_watcherThread);
             _watcherThread = nullptr;
         }
@@ -2463,9 +2539,15 @@ private:
         wchar_t updateName[128]{};
         leapaper::FormatTapUpdateEventName(selfHash, updateName, ARRAYSIZE(updateName));
         HANDLE updateEvt = CreateEventW(nullptr, FALSE, FALSE, updateName);
+        if (!updateEvt && GetLastError() == ERROR_ACCESS_DENIED) {
+            updateEvt = OpenEventW(SYNCHRONIZE, FALSE, updateName);
+        }
         // Listen to the legacy upgrade event as well, for downgrades / hot swaps.
         // Share it only when a different host version is actually starting, not on each update.
         HANDLE legacyUpdateEvt = CreateEventW(nullptr, FALSE, FALSE, leapaper::kTapUpdateEvtName);
+        if (!legacyUpdateEvt && GetLastError() == ERROR_ACCESS_DENIED) {
+            legacyUpdateEvt = OpenEventW(SYNCHRONIZE, FALSE, leapaper::kTapUpdateEvtName);
+        }
         HANDLE hostProc = nullptr;
         HWND hostHwnd = nullptr;
         uint32_t trackedPid = 0;
@@ -2505,28 +2587,30 @@ private:
                     // must not run when the site already asked this thread to stop (SetSite(nullptr)
                     // may have moved on to a successor site in the meantime).
                     if (WaitForSingleObject(args->stop, 0) == WAIT_OBJECT_0) break;
-                    self->_retired.store(true, std::memory_order_release);
-                    g_siteReady.store(false, std::memory_order_release);
-                    ResetReadyEvent();
-                    self->CloseSharedState();
                     ComPtr<IVisualTreeService3> vtsToUnadvise;
                     ComPtr<IXamlDiagnostics> diagToRelease;
                     ComPtr<IUnknown> siteToRelease;
                     {
                         leapaper::SrwLockGuard lock(self->_mtx);
+                        if (self->_detaching.load(std::memory_order_acquire)) break;
+                        self->_retired.store(true, std::memory_order_release);
+                        self->_retireInProgress = true;
+                        self->_signalRetireRestored = true;
                         vtsToUnadvise = std::move(self->_vts);
                         diagToRelease = std::move(self->_xamlDiag);
                         siteToRelease = std::move(self->_site);
                     }
+                    self->ResetReadyEventForSite();
+                    self->CloseSharedState();
                     if (vtsToUnadvise) {
                         vtsToUnadvise->UnadviseVisualTreeChange(self);
                     }
                     diagToRelease.Reset();
                     siteToRelease.Reset();
-                    const WPARAM retireMode = restoredAfterExit ? kApplyDestroyOnly : kApplyRestoreAndDestroy;
-                    // DispatchUpdate signals the restored event and releases the site claim once
-                    // every UI window finishes restoring and destroys itself (or immediately if none).
-                    self->DispatchUpdate(retireMode);
+                    // DispatchUpdate(kApplyDestroyOnly) restores overrides via
+                    // CleanupThreadEntriesOnUiThread on each UI thread, destroys the dispatch
+                    // window, and signals the restored event + releases the site claim once done.
+                    self->DispatchUpdate(kApplyDestroyOnly);
                     break;
                 }
                 if (st.hostExiting != 0) {
@@ -2580,6 +2664,7 @@ private:
                     }
                 }
             } else if (rr == ReadResult::Unavailable && !restoredAfterExit) {
+                self->CloseSharedState();
                 self->DispatchUpdate(kApplyRestore);
                 restoredAfterExit = true;
                 if (hostProc) { CloseHandle(hostProc); hostProc = nullptr; }
@@ -2667,12 +2752,20 @@ private:
         }
     }
 
-    std::atomic<LONG> _pendingRestoreAcks{ 0 };
-    std::vector<HWND> _teardownWindows; // guarded by _mtx
-    std::vector<HWND> _retireWindows;   // guarded by _mtx
-    bool _siteDetached = false;        // guarded by _mtx
-    bool _siteRetired = false;         // guarded by _mtx
-    bool _retireSignaled = false;      // guarded by _mtx
+    struct PendingRestoreAck {
+        uint64_t session = 0;
+        std::vector<HWND> windows;
+    };
+
+    SmallMap<InstanceHandle, HWND> _sourceIslandHwnds; // guarded by _mtx
+    std::atomic<bool> _hasPendingSourceIslands{ false };
+    std::vector<PendingRestoreAck> _pendingRestoreAcks; // guarded by _mtx
+    std::vector<HWND> _pendingCleanupWindows;           // guarded by _mtx (shared by teardown & retire)
+    bool _siteDetached = false;                         // guarded by _mtx
+    bool _siteRetired = false;                          // guarded by _mtx
+    bool _retireInProgress = false;                     // guarded by _mtx
+    bool _signalRetireRestored = false;                 // guarded by _mtx
+    bool _retireSignaled = false;                       // guarded by _mtx
     std::atomic<bool> _detaching{ false };
     std::atomic<bool> _retired{ false };
     std::atomic<bool> _ownsSiteClaim{ false };
@@ -2713,8 +2806,13 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE LockServer(BOOL fLock) override {
-        if (fLock) ++g_moduleRefs;
-        else --g_moduleRefs;
+        if (fLock) {
+            ++g_moduleRefs;
+        } else {
+            LONG cur = g_moduleRefs.load(std::memory_order_acquire);
+            while (cur > 0 && !g_moduleRefs.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            }
+        }
         return S_OK;
     }
 

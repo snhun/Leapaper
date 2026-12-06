@@ -22,7 +22,7 @@ public:
     void SyncStatusOnly();
     HWND Handle() const { return _hwnd; }
     bool IsOpen() const { return _hwnd != nullptr && IsWindow(_hwnd); }
-    void PrepareForAppExit();
+    bool PrepareForAppExit();
 
 private:
     // One laid-out control in content space: (0, 0) is the client origin at scroll offset zero.
@@ -70,7 +70,8 @@ private:
     void LayoutAllControls();   // recompute metrics for the current text/DPI, then apply them
     void RebuildLayout();
     void ApplyPlacements();     // scroll offset only: no text measuring, no GDI object churn
-    bool UpdateScrollMetrics();
+    bool UpdateScrollMetrics(bool clampPosition = true);
+    void CloseOpenCombos() const;
     // The cached plan no longer matches the current text/DPI; the next LayoutAllControls() rebuilds it.
     void InvalidateLayout() { _layoutValid = false; }
     void ScrollTo(int y);
@@ -127,6 +128,8 @@ private:
     HANDLE _pickerProcess = nullptr;
     bool _layingOut = false;
     bool _sessionEnding = false;
+    bool _inSizeMove = false;
+    bool _metricsDirty = false;
     bool _layoutValid = false;    // the cached plan matches the current fonts and DPI
     bool _layoutPending = false;  // another layout was requested while a pass was running
     bool _scrollV = false;
@@ -135,8 +138,6 @@ private:
     int _scrollY = 0;
     int _wheelRemX = 0;
     int _wheelRemY = 0;
-    int _contentW = 0;
-    int _contentH = 0;
     int _viewW = 0;
     int _viewH = 0;
 

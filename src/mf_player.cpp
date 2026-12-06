@@ -92,7 +92,7 @@ static void ReportDCompFailure(HRESULT hr, const wchar_t* op) {
     {
         SrwLockGuard guard(lock);
         for (const wchar_t*& slot : reported) {
-            if (slot == op) break;
+            if (slot && wcscmp(slot, op) == 0) break;
             if (!slot) {
                 slot = op;
                 log = true;
@@ -109,6 +109,7 @@ static void ReportDCompFailure(HRESULT hr, const wchar_t* op) {
 class DCompEngineNotify final : public IMFMediaEngineNotify {
     LONG _ref = 1;
     std::atomic<HWND> _notifyHwnd;
+    std::atomic<uint32_t> _loadGen{ 0 };
 public:
     explicit DCompEngineNotify(HWND hwnd) : _notifyHwnd(hwnd) {}
 
@@ -116,6 +117,7 @@ public:
     // Re-target notifications after the host window is swapped; keeps the engine (and its
     // callback registration) alive instead of rebuilding it just to change the HWND.
     void Attach(HWND hwnd) { _notifyHwnd.store(hwnd); }
+    void SetGeneration(uint32_t gen) { _loadGen.store(gen, std::memory_order_release); }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -150,29 +152,30 @@ public:
             }
         }
         HWND hwnd = _notifyHwnd.load();
+        const LPARAM genParam = static_cast<LPARAM>(_loadGen.load(std::memory_order_acquire));
         switch (event) {
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_META_READY, 0, 0);
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_META_READY, 0, genParam);
             break;
         case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE:
             if (param1 == 0 && hwnd && IsWindow(hwnd)) {
-                PostMessageW(hwnd, WM_MF_BIND_SURFACE, 1, 0);
+                PostMessageW(hwnd, WM_MF_BIND_SURFACE, 1, genParam);
             }
             break;
         case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_BIND_SURFACE, 0, 0);
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_BIND_SURFACE, 0, genParam);
             break;
         case MF_MEDIA_ENGINE_EVENT_TIMELINE_MARKER:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_LOOP_MARKER, 0, 0);
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_LOOP_MARKER, 0, genParam);
             break;
         case MF_MEDIA_ENGINE_EVENT_SEEKED:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_SEEKED, 0, 0);
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_SEEKED, 0, genParam);
             break;
         case MF_MEDIA_ENGINE_EVENT_ENDED:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ENDED, 0, 0);
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ENDED, 0, genParam);
             break;
         case MF_MEDIA_ENGINE_EVENT_ERROR:
-            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ERROR, param1, 0);
+            if (hwnd && IsWindow(hwnd)) PostMessageW(hwnd, WM_MF_ERROR, param1, genParam);
             break;
         default:
             break;
@@ -198,7 +201,12 @@ namespace {
 
 static SrwLock g_cropCacheMtx;
 static bool g_cropCacheLoaded = false;
-static std::vector<std::pair<std::string, MFVideoNormalizedRect>> g_cropCache;
+// Immortal allocation: BorderCropProbeThreadProc may be detached on bounded shutdown timeout, so
+// the cache container must never be destroyed by CRT atexit() while a worker thread is unwinding.
+static auto& CropCache() {
+    static auto* cache = new std::vector<std::pair<std::string, MFVideoNormalizedRect>>();
+    return *cache;
+}
 static constexpr std::string_view kCropCacheKeyVersion = "visible-v2|";
 
 static bool ParseCropRectCsv(std::string_view csv, MFVideoNormalizedRect& outRect) {
@@ -237,10 +245,11 @@ static size_t FormatCropRectCsv(const MFVideoNormalizedRect& r, char* dst, size_
 }
 
 static auto FindCropCacheEntryLocked(std::string_view key) {
-    for (auto it = g_cropCache.begin(); it != g_cropCache.end(); ++it) {
+    auto& cache = CropCache();
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
         if (it->first == key) return it;
     }
-    return g_cropCache.end();
+    return cache.end();
 }
 
 static std::string BuildCropCacheKey(const std::wstring& path) {
@@ -289,10 +298,11 @@ static void EnsureCropCacheLoadedLocked() {
         if (!key.starts_with(kCropCacheKeyVersion)) continue; // older probes could count decoder padding
         MFVideoNormalizedRect rect{};
         if (ParseCropRectCsv(line.substr(eq + 1), rect)) {
-            if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
+            auto& cache = CropCache();
+            if (auto it = FindCropCacheEntryLocked(key); it != cache.end()) {
                 it->second = rect;
-            } else if (g_cropCache.size() < 256) {
-                g_cropCache.emplace_back(std::string(key), rect);
+            } else if (cache.size() < 256) {
+                cache.emplace_back(std::string(key), rect);
             }
         }
     }
@@ -303,8 +313,9 @@ static bool LookupCropCache(const std::wstring& path, MFVideoNormalizedRect& out
     if (key.empty()) return false;
     SrwLockGuard lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
+    auto& cache = CropCache();
     auto it = FindCropCacheEntryLocked(key);
-    if (it == g_cropCache.end()) return false;
+    if (it == cache.end()) return false;
     outRect = it->second;
     return true;
 }
@@ -314,7 +325,8 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
     if (key.empty()) return;
     SrwLockGuard lock(g_cropCacheMtx);
     EnsureCropCacheLoadedLocked();
-    if (auto it = FindCropCacheEntryLocked(key); it != g_cropCache.end()) {
+    auto& cache = CropCache();
+    if (auto it = FindCropCacheEntryLocked(key); it != cache.end()) {
         if (std::fabs(it->second.left - rect.left) < 1e-5f &&
             std::fabs(it->second.top - rect.top) < 1e-5f &&
             std::fabs(it->second.right - rect.right) < 1e-5f &&
@@ -323,16 +335,16 @@ static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect
         }
         it->second = rect;
     } else {
-        if (g_cropCache.size() >= 256) {
-            g_cropCache.erase(g_cropCache.begin());
+        if (cache.size() >= 256) {
+            cache.erase(cache.begin());
         }
-        g_cropCache.emplace_back(std::move(key), rect);
+        cache.emplace_back(std::move(key), rect);
     }
 
     std::string out;
-    out.reserve(g_cropCache.size() * 72);
+    out.reserve(cache.size() * 72);
     char buf[96];
-    for (const auto& [k, r] : g_cropCache) {
+    for (const auto& [k, r] : cache) {
         if (const size_t n = FormatCropRectCsv(r, buf, sizeof(buf)); n > 0) {
             out.append(k);
             out.push_back('=');
@@ -727,6 +739,7 @@ static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
 
         MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
         if (!ProbeVideoBordersViaHelper(jobPath, state->activeGen, jobGen, nr)) {
+            if (state->activeGen.load() != jobGen) continue;
             // No conclusion: helper unavailable, spawn/permission failure, 15 s cap, unsupported
             // profile. Nothing is persisted for that case - a transient failure must never pin
             // "no crop" onto the file (and the runtime/permission ones are not about the file at
@@ -995,16 +1008,17 @@ bool MediaFoundationPlayer::RetargetComposition(HWND newHostHwnd) {
     // (never confirmed, no loop marker, no crop probe). Re-derive them from the engine state; both
     // handlers re-check that state and are idempotent, so a duplicate with a late real event is harmless.
     const USHORT readyState = _engineEx->GetReadyState();
+    const LPARAM genParam = static_cast<LPARAM>(_loadGeneration.load(std::memory_order_acquire));
     if (_hasVideo.load() && !_metadataReady && readyState >= MF_MEDIA_ENGINE_READY_HAVE_METADATA) {
-        PostMessageW(newHostHwnd, WM_MF_META_READY, 0, 0);
+        PostMessageW(newHostHwnd, WM_MF_META_READY, 0, genParam);
     }
     if (_hasVideo.load() && !_presentedFrame.load() && readyState >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA) {
-        PostMessageW(newHostHwnd, WM_MF_BIND_SURFACE, 0, 0);
+        PostMessageW(newHostHwnd, WM_MF_BIND_SURFACE, 0, genParam);
     }
     if (_hasVideo.load() && !_sourceFailed.load()) {
         ComPtr<IMFMediaError> err;
         if (SUCCEEDED(_engineEx->GetError(&err)) && err && err->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR) {
-            PostMessageW(newHostHwnd, WM_MF_ERROR, static_cast<WPARAM>(err->GetErrorCode()), 0);
+            PostMessageW(newHostHwnd, WM_MF_ERROR, static_cast<WPARAM>(err->GetErrorCode()), genParam);
         }
     }
     // Retarget pending and running probes. If the result was already posted to a destroyed
@@ -1026,7 +1040,8 @@ bool MediaFoundationPlayer::RetargetComposition(HWND newHostHwnd) {
     _lastHeight = 0;
     _lastVideoW = 0;
     _lastVideoH = 0;
-    BindDirectCompositionSurface(true);
+    const bool boundOk = BindDirectCompositionSurface(true);
+    if (!boundOk) return false;
     if (_dcompSurface) return true;
 
     // Either nothing was ever presented (paused before the first frame) or the host has no client
@@ -1094,8 +1109,12 @@ bool MediaFoundationPlayer::NeedsPipelineRecovery() const {
     return !_appShutdown.load() && !_currentPath.empty() && (!_engineEx || HasLostDevice());
 }
 
-void MediaFoundationPlayer::OnPlaybackError() {
-    if (_shuttingDown.load() || !_engineEx || !_hasVideo.load()) return;
+bool MediaFoundationPlayer::IsStaleEventGen(uint32_t eventGen) const {
+    return eventGen != 0 && eventGen != _loadGeneration.load(std::memory_order_acquire);
+}
+
+void MediaFoundationPlayer::OnPlaybackError(uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || !_hasVideo.load()) return;
     if (_d3dDevice && FAILED(_d3dDevice->GetDeviceRemovedReason())) {
         const ULONGLONG now = GetTickCount64();
         if (_lastErrorRecoverTick && now - _lastErrorRecoverTick < 5000u) {
@@ -1110,7 +1129,8 @@ void MediaFoundationPlayer::OnPlaybackError() {
     // A notification queued during a switch may belong to the previous source.
     ComPtr<IMFMediaError> error;
     if (SUCCEEDED(_engineEx->GetError(&error)) && error && error->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR) {
-        if (_seamlessLoopForLoad && _loopExtension && _loopExtension->WasWrappedForLastLoad() && !_currentPath.empty()) {
+        const uint32_t curGen = _loadGeneration.load(std::memory_order_acquire);
+        if (_seamlessLoopForLoad && _loopExtension && _loopExtension->WasWrappedForLoad(curGen) && !_currentPath.empty()) {
             // Transparent fallback: if a specific container/codec disagrees with the continuous
             // looping wrapper, remember it for this session and reload on the stock MF pipeline.
             AppendLog(L"Seamless loop wrapper hit playback error (code=" + std::to_wstring(error->GetErrorCode()) +
@@ -1185,6 +1205,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _metadataReady = false;
     CancelLoopMarker();
     const uint32_t gen = ++_loadGeneration;
+    if (_notify) _notify->SetGeneration(gen);
     if (_cropState) _cropState->activeGen.store(gen);
     // Per-source state starts clean and is only advanced by events of the source about to be set.
     _presentedFrame.store(false);
@@ -1195,7 +1216,7 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _seamlessLoopForLoad = !SeamlessLoopDisabledByEnv() && !IsSeamlessLoopFallbackPath(path);
     if (_loopExtension) {
         _loopExtension->ResetLastLoadFlag();
-        _loopExtension->SetEnabled(_seamlessLoopForLoad);
+        _loopExtension->SetEnabled(_seamlessLoopForLoad, gen);
     }
 
     HRESULT hr = _engineEx->SetSource(bstr);
@@ -1320,8 +1341,9 @@ void MediaFoundationPlayer::ArmLoopMarker() {
     if (SUCCEEDED(_engineEx->SetTimelineMarkerTimer(marker))) _loopMarkerTime = marker;
 }
 
-void MediaFoundationPlayer::OnLoopMarker() {
-    if (!_engineEx || _paused.load() || !_hasVideo.load() || _loopMarkerTime <= 0.0 || _engineEx->IsSeeking()) return;
+void MediaFoundationPlayer::OnLoopMarker(uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || _paused.load() || !_hasVideo.load() ||
+        _loopMarkerTime <= 0.0 || _engineEx->IsSeeking()) return;
     const double at = _engineEx->GetCurrentTime();
     const double duration = _engineEx->GetDuration();
     const double expectedMarker = _loopMarkerTime;
@@ -1344,8 +1366,8 @@ void MediaFoundationPlayer::OnLoopMarker() {
     }
 }
 
-void MediaFoundationPlayer::OnSeekCompleted() {
-    if (!_engineEx) return;
+void MediaFoundationPlayer::OnSeekCompleted(uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx) return;
     // Native fallback and explicit seeks can both invalidate a pending marker.
     CancelLoopMarker();
     ArmLoopMarker();
@@ -1386,8 +1408,8 @@ void MediaFoundationPlayer::SyncAudioStreamSelection() {
     }
 }
 
-void MediaFoundationPlayer::OnMetadataReady() {
-    if (!_engineEx || !_hasVideo.load()) return;
+void MediaFoundationPlayer::OnMetadataReady(uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || !_hasVideo.load()) return;
     if (!_engineEx->HasVideo()) {
         // A LOADEDMETADATA that was already in flight for the replaced source (quick switch, or the
         // old engine during a rebuild) can arrive after SetSource(); the new source then still
@@ -1403,8 +1425,9 @@ void MediaFoundationPlayer::OnMetadataReady() {
     BindDirectCompositionSurface();
 }
 
-void MediaFoundationPlayer::OnFirstFrameReady() {
-    if (!_engineEx || !_hasVideo.load() || !_engineEx->HasVideo()) return;
+void MediaFoundationPlayer::OnFirstFrameReady(uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || !_hasVideo.load() || !_engineEx->HasVideo()) return;
+    if (_engineEx->GetReadyState() < MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA) return;
     // Only reset device-lost recovery throttle once a frame actually decodes.
     _consecutiveErrorRecovers = 0;
     _lastRestartAttemptTick = 0;
@@ -1445,8 +1468,8 @@ bool MediaFoundationPlayer::IsSourceFailed() const {
 
 // ENDED is normally suppressed when native looping is enabled. Keep a fallback
 // for a real end of stream, not for stale notifications after a source switch.
-void MediaFoundationPlayer::OnPlaybackEnded() {
-    if (_shuttingDown.load() || !_engineEx || _paused.load() || !_hasVideo.load()) return;
+void MediaFoundationPlayer::OnPlaybackEnded(uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || _paused.load() || !_hasVideo.load()) return;
     // A queued ENDED may come from the source we just replaced; only act on a genuinely ended one.
     if (!_engineEx->IsEnded()) return;
     CancelLoopMarker();
@@ -1461,14 +1484,16 @@ void MediaFoundationPlayer::OnPlaybackEnded() {
     }
 }
 
-void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
-    if (!_engineEx || !_dcompDevice || !_dcompVisual || !_hostHwnd) return;
+bool MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate, uint32_t eventGen) {
+    if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || !_dcompDevice || !_dcompVisual || !_hostHwnd) {
+        return false;
+    }
 
     RECT rc{};
-    if (!GetClientRect(_hostHwnd, &rc)) return;
+    if (!GetClientRect(_hostHwnd, &rc)) return false;
     const LONG dstW = rc.right - rc.left;
     const LONG dstH = rc.bottom - rc.top;
-    if (dstW <= 0 || dstH <= 0) return;
+    if (dstW <= 0 || dstH <= 0) return true;
 
     DWORD vidW = 0, vidH = 0;
     if (FAILED(_engineEx->GetNativeVideoSize(&vidW, &vidH))) {
@@ -1487,7 +1512,7 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
     if (!forceUpdate && hasSwapchain && hSwapchain == _lastBoundHandle &&
         dstW == _lastWidth && dstH == _lastHeight &&
         vidW == _lastVideoW && vidH == _lastVideoH) {
-        return;
+        return true;
     }
 
     // Start from auto-detected content rect (with baked-in black/white bars stripped),
@@ -1565,6 +1590,7 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
         }
     }
 
+    bool ok = true;
     if (hasSwapchain) {
         if (hSwapchain != _lastBoundHandle) {
             // Keep the previous surface alive until the new one is proven usable: a failed
@@ -1578,13 +1604,24 @@ void MediaFoundationPlayer::BindDirectCompositionSurface(bool forceUpdate) {
                 if (SUCCEEDED(contentHr)) {
                     _dcompSurface = newSurface;
                     _lastBoundHandle = hSwapchain;
+                } else {
+                    ok = false;
                 }
+            } else {
+                ok = false;
             }
         }
-        if (_dcompSurface) ReportDCompFailure(_dcompDevice->Commit(), L"Commit");
+        if (_dcompSurface) {
+            const HRESULT commitHr = _dcompDevice->Commit();
+            ReportDCompFailure(commitHr, L"Commit");
+            if (FAILED(commitHr)) ok = false;
+        }
     } else if (forceUpdate || updatedStream) {
-        ReportDCompFailure(_dcompDevice->Commit(), L"Commit");
+        const HRESULT commitHr = _dcompDevice->Commit();
+        ReportDCompFailure(commitHr, L"Commit");
+        if (FAILED(commitHr)) ok = false;
     }
+    return ok;
 }
 
 void MediaFoundationPlayer::CommitSurface() {

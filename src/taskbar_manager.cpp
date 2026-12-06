@@ -3,6 +3,7 @@
 #include "settings_store.h"
 #include "win_utils.h"
 #include <dwmapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <algorithm>
@@ -94,6 +95,48 @@ static BOOL CALLBACK EnumMonitorAutoHideProc(HMONITOR hMon, HDC, LPRECT lprcMon,
     return TRUE;
 }
 
+// Builds a SECURITY_ATTRIBUTES granting Full Access to the current user and SYSTEM with a
+// Medium-integrity SACL (NW) so Medium-integrity explorer.exe can open/signal TAP IPC objects
+// even when Leapaper.exe is launched elevated. Falls back to nullptr (default descriptor) on error.
+struct TapIpcSecurity {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+
+    TapIpcSecurity() {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return;
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        std::vector<BYTE> buf(needed);
+        LPWSTR sidStr = nullptr;
+        if (needed > 0 && GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+            const auto* user = reinterpret_cast<const TOKEN_USER*>(buf.data());
+            ConvertSidToStringSidW(user->User.Sid, &sidStr);
+        }
+        CloseHandle(token);
+        if (!sidStr) return;
+
+        std::wstring sddl = L"D:(A;;GA;;;";
+        sddl += sidStr;
+        sddl += L")(A;;GA;;;SY)S:(ML;;NW;;;ME)";
+        LocalFree(sidStr);
+
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) && sd) {
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+        }
+    }
+    ~TapIpcSecurity() {
+        if (sd) LocalFree(sd);
+    }
+    TapIpcSecurity(const TapIpcSecurity&) = delete;
+    TapIpcSecurity& operator=(const TapIpcSecurity&) = delete;
+
+    SECURITY_ATTRIBUTES* Ptr() { return sd ? &sa : nullptr; }
+};
+
 } // namespace
 
 class TaskbarManager::StartVisibilitySink final : public IAppVisibilityEvents {
@@ -148,7 +191,8 @@ void TaskbarManager::EnsureTapReadyEventForPid(DWORD explorerPid) {
     }
     wchar_t readyEvtName[128]{};
     FormatTapReadyEventName(_tapDllHash, explorerPid, readyEvtName, 128);
-    _tapReadyEvt = CreateEventW(nullptr, TRUE, FALSE, readyEvtName);
+    TapIpcSecurity sec;
+    _tapReadyEvt = CreateEventW(sec.Ptr(), TRUE, FALSE, readyEvtName);
     _tapReadyEvtPid = _tapReadyEvt ? explorerPid : 0;
 }
 
@@ -175,7 +219,8 @@ bool TaskbarManager::InitTapIpc() {
         AppendLog(std::wstring(L"TaskbarManager: TAP IPC unavailable (") + api + L" failed, err=" +
                   std::to_wstring(err) + L"); taskbar styling cannot attach.");
     };
-    _tapMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TapSharedState), kTapIpcMapName);
+    TapIpcSecurity sec;
+    _tapMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.Ptr(), PAGE_READWRITE, 0, sizeof(TapSharedState), kTapIpcMapName);
     if (!_tapMap) {
         logIpcFailure(L"CreateFileMappingW", GetLastError());
         return false;
@@ -196,7 +241,7 @@ bool TaskbarManager::InitTapIpc() {
     const wchar_t* firstFailedEvent = nullptr;
     DWORD firstEventError = ERROR_SUCCESS;
     const auto createEvent = [&](const wchar_t* label, BOOL manualReset, const wchar_t* name) {
-        HANDLE event = CreateEventW(nullptr, manualReset, FALSE, name);
+        HANDLE event = CreateEventW(name ? sec.Ptr() : nullptr, manualReset, FALSE, name);
         if (!event && !firstFailedEvent) {
             firstEventError = GetLastError();
             firstFailedEvent = label;
@@ -413,10 +458,29 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
                 fs::file_size(nativeCandidate, ec) == srcSize && !ec &&
                 ComputeFileFnv64(nativeCandidate.c_str()) == arg->dllHash) {
                 stageDll = candidate;
-            } else {
+            } else if (!isStale()) {
                 ec.clear();
-                if (fs::copy_file(nativeSrcDll, nativeCandidate, fs::copy_options::overwrite_existing, ec)) {
-                    stageDll = candidate;
+                wchar_t tmpSuffix[48]{};
+                swprintf_s(tmpSuffix, L".%lu.%llu.tmp",
+                           static_cast<unsigned long>(GetCurrentThreadId()),
+                           static_cast<unsigned long long>(arg->token));
+                fs::path tmpPath = candidate;
+                tmpPath += tmpSuffix;
+                const fs::path nativeTmp(NativePath(tmpPath));
+                if (fs::copy_file(nativeSrcDll, nativeTmp, fs::copy_options::overwrite_existing, ec)) {
+                    if (MoveFileExW(nativeTmp.c_str(), nativeCandidate.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        stageDll = candidate;
+                    } else {
+                        DeleteFileW(nativeTmp.c_str());
+                        ec.clear();
+                        if (hasSrcSize && fs::exists(nativeCandidate, ec) && !ec &&
+                            fs::file_size(nativeCandidate, ec) == srcSize && !ec &&
+                            ComputeFileFnv64(nativeCandidate.c_str()) == arg->dllHash) {
+                            stageDll = candidate;
+                        }
+                    }
+                } else {
+                    DeleteFileW(nativeTmp.c_str());
                 }
             }
         }
@@ -846,10 +910,9 @@ void TaskbarManager::OnTaskbarCreated() {
     }
     // The previous Explorer process is gone, so no old TAP instance remains to retire-wait on.
     _tapIpcExisted = false;
-    if (_tapPreviousNotified) {
-        if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
-        if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
-    }
+    _tapPreviousNotified = true;
+    if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
+    if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
     SyncDynamicSubscriptions();
     if (_config.enabled && !_sessionLocked) ResetState();
 }
@@ -872,7 +935,7 @@ void TaskbarManager::OnSettingChange(UINT uiAction, LPARAM lParam) {
     if (!_initialized || !_config.enabled || _sessionLocked) return;
     if (uiAction == SPI_SETWORKAREA) {
         ResetState();
-    } else if (lParam != 0) {
+    } else if (uiAction == 0 && lParam != 0) {
         const wchar_t* section = reinterpret_cast<const wchar_t*>(lParam);
         if (_wcsicmp(section, L"ImmersiveColorSet") == 0) {
             // Accent color and Transparency Effects changes also broadcast ImmersiveColorSet
@@ -1067,6 +1130,7 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
     }
 
     const bool inGracePeriod = (GetTickCount64() - self->_startOpenedTick) < 350u;
+    if (inGracePeriod) return;
 
     bool launcherVis = false;
     const bool known = self->QueryAppVisibilityLauncherOpen(launcherVis);
@@ -1077,13 +1141,9 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
 
     const bool hwndVisible = self->_startMenuHwnd && self->IsStartMenuHwndStillVisible();
     if (self->_startMenuHwnd && !hwndVisible) {
-        if (!inGracePeriod) {
-            self->SetStartMenuOpenState(false, nullptr, nullptr, true);
-            return;
-        }
+        self->SetStartMenuOpenState(false, nullptr, nullptr, true);
+        return;
     }
-
-    if (inGracePeriod) return;
 
     const bool fgIsTransient = fg && self->IsStartOrShellTransientWindow(fg);
     if (!fgIsTransient && !hwndVisible) {
@@ -1155,7 +1215,9 @@ void TaskbarManager::TickKeepAlive() {
         auto& failures = _tapCtx->consecutiveFailures;
         uint32_t observed = failures.load(std::memory_order_acquire);
         if (observed >= 5u) {
-            failures.compare_exchange_strong(observed, observed - 1u, std::memory_order_acq_rel);
+            // Reset to 4 so every 60 s slow tick guarantees one recovery attempt even if failures
+            // accumulated past 5 (e.g., from multiple transient errors).
+            failures.compare_exchange_strong(observed, 4u, std::memory_order_acq_rel);
         }
     }
     if (SyncExplorerTapState(true)) return;
@@ -1329,6 +1391,12 @@ const TaskbarManager::MonitorInfo* TaskbarManager::FindTaskbar(HMONITOR mon) con
 
 void TaskbarManager::InsertTaskbar(HMONITOR mon, HWND hwnd) {
     if (auto* existing = FindTaskbar(mon)) {
+        // Never let a secondary taskbar (e.g., hidden auto-hide fallback) clobber Shell_TrayWnd.
+        if (existing->taskbarWindow != hwnd &&
+            ClassNameEquals(existing->taskbarWindow, L"Shell_TrayWnd") &&
+            ClassNameEquals(hwnd, L"Shell_SecondaryTrayWnd")) {
+            return;
+        }
         existing->taskbarWindow = hwnd;
         existing->maximizedWindows.clear();
         return;
@@ -1382,9 +1450,9 @@ void TaskbarManager::ResetState(bool attach) {
 
     _resetting = false;
 
-    InitTapIpc();
+    const bool ipcReady = InitTapIpc();
     RefreshAllAttributes(true);
-    if (attach && xamlExplorerPid != 0) {
+    if (attach && ipcReady && xamlExplorerPid != 0) {
         EnsureXamlTapAttached(xamlExplorerPid, PublishPolicy::OnFirstPush);
     }
 }

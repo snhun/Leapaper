@@ -8,9 +8,9 @@
 
 struct IAppVisibility;
 
-namespace leapaper { struct TapMonitorEntry; }
-
 namespace leapaper {
+
+struct TapMonitorEntry;
 
 enum class TaskbarStyle : int {
     Normal = 0,

@@ -38,14 +38,14 @@ public:
     bool RecreateDCompTarget();
     bool LoadFile(const std::wstring& path, bool startPaused = false);
     void UpdateCurrentPath(const std::wstring& newPath);
-    void OnMetadataReady();
-    void OnFirstFrameReady();
-    void OnPlaybackEnded();
-    void OnLoopMarker();
-    void OnSeekCompleted();
+    void OnMetadataReady(uint32_t eventGen = 0);
+    void OnFirstFrameReady(uint32_t eventGen = 0);
+    void OnPlaybackEnded(uint32_t eventGen = 0);
+    void OnLoopMarker(uint32_t eventGen = 0);
+    void OnSeekCompleted(uint32_t eventGen = 0);
     void OnCropReady(uint32_t generation);
-    void OnPlaybackError();
-    void BindDirectCompositionSurface(bool forceUpdate = false);
+    void OnPlaybackError(uint32_t eventGen = 0);
+    bool BindDirectCompositionSurface(bool forceUpdate = false, uint32_t eventGen = 0);
     void CommitSurface();
     void SetPaused(bool paused);
     void SetMuted(bool muted);
@@ -83,6 +83,7 @@ private:
 
     bool IsSeamlessLoopFallbackPath(const std::wstring& path) const;
     void RememberSeamlessLoopFallback(const std::wstring& path);
+    bool IsStaleEventGen(uint32_t eventGen) const;
 
     HWND _hostHwnd = nullptr;
     bool _initialized = false;

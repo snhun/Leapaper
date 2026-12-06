@@ -195,22 +195,26 @@ unsigned __stdcall CopyWallpaper(void* param) {
                 AppendLog(L"Wallpaper import: the video was kept as is (not re-encodable here).");
             }
             if (!handled && !job.cancelled.load()) {
+                // Use a fresh staging name for the fallback copy so a slow-exiting optimizer child
+                // still closing its handle to `staging` cannot trigger ERROR_FILE_EXISTS.
+                const fs::path copyStaging = StagingPathIn(job.destination.parent_path());
+                const auto nativeCopyStaging = NativePath(copyStaging);
                 job.lastProgressTick.store(GetTickCount64(), std::memory_order_relaxed);
-                const BOOL copied = CopyFileExW(nativeSource.c_str(), nativeStaging.c_str(), CheckImportCancellation,
+                const BOOL copied = CopyFileExW(nativeSource.c_str(), nativeCopyStaging.c_str(), CheckImportCancellation,
                                                &job, nullptr, COPY_FILE_FAIL_IF_EXISTS);
                 const DWORD copyError = copied ? ERROR_SUCCESS : GetLastError();
                 fs::path movedDest;
                 // Never overwrite a destination claimed since the UI chose its name; pick a fresh
                 // free library name on collision instead of discarding the finished copy.
                 job.succeeded = copied && !job.cancelled.load() &&
-                                MoveToFreeLibraryName(nativeStaging, job.destination.parent_path(),
+                                MoveToFreeLibraryName(nativeCopyStaging, job.destination.parent_path(),
                                                       job.destination.stem().wstring(),
                                                       job.destination.extension().wstring(),
                                                       movedDest, job.destination);
                 if (job.succeeded) {
                     job.destination = std::move(movedDest);
                 } else if (copyError != ERROR_FILE_EXISTS && copyError != ERROR_ALREADY_EXISTS) {
-                    DeleteFileW(nativeStaging.c_str());
+                    DeleteFileW(nativeCopyStaging.c_str());
                 }
             }
         }
@@ -353,7 +357,7 @@ public:
         twc.lpszClassName = L"LeapaperTrayOwnerClass";
         RegisterClassExW(&twc);
 
-        _trayHwnd = CreateWindowExW(0, L"LeapaperTrayOwnerClass", L"LeapaperTray", 0, 0, 0, 0, 0, nullptr, nullptr, _hInst, this);
+        _trayHwnd = CreateWindowExW(0, L"LeapaperTrayOwnerClass", L"LeapaperTray", 0, 0, 0, 0, 0, nullptr, nullptr, _hInst, nullptr);
         if (!_trayHwnd) {
             g_instance = nullptr;
             return false;
@@ -441,7 +445,14 @@ private:
         std::error_code ec;
         if (_shutdownDone) return false;
         if (!fs::is_regular_file(fs::path(NativePath(fullPath)), ec) || !PreparePlayer()) {
-            ShowWallpaperError();
+            // Only latch the persistent error state when no wallpaper is currently playing;
+            // clicking a deleted library entry while another clip is active should refresh the
+            // library rather than leaving the status stuck on "Failed" permanently.
+            if (!HasActiveWallpaper()) {
+                ShowWallpaperError();
+            } else {
+                SyncSettingsAll(true);
+            }
             AppendLog(L"ApplyWallpaper: media file unavailable or player initialization failed.");
             return false;
         }
@@ -527,7 +538,7 @@ public:
             DetachLibraryNotification(*_libraryJob);
             _libraryJob->cancelled.store(true);
         }
-        if (_settingsWnd) _settingsWnd->PrepareForAppExit();
+        if (_settingsWnd && _settingsWnd->PrepareForAppExit()) _preferencesDirty = true;
         // Revert Explorer changes before video teardown, which can be delayed by a codec.
         if (_hostAttached && _hostHwnd) ShowWindow(_hostHwnd, SW_HIDE);
         _taskbar.Shutdown(endingSession);
@@ -899,6 +910,7 @@ private:
 
     void InstallProgmanReorderHook() {
         RemoveProgmanReorderHook();
+        if (!IsRaisedDesktopLayout()) return;
         HWND progman = GetCachedProgman();
         if (!progman) return;
         DWORD pid = 0;
@@ -939,10 +951,7 @@ private:
     bool CreateHostWindow() {
         RECT virtualRc{};
         if (!GetDesktopVirtualRect(virtualRc)) {
-            virtualRc.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            virtualRc.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            virtualRc.right = virtualRc.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            virtualRc.bottom = virtualRc.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            virtualRc = RECT{ 0, 0, 1, 1 };
         }
         _hostHwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -951,7 +960,7 @@ private:
             WS_POPUP,
             virtualRc.left, virtualRc.top,
             virtualRc.right - virtualRc.left, virtualRc.bottom - virtualRc.top,
-            nullptr, nullptr, _hInst, this);
+            nullptr, nullptr, _hInst, nullptr);
         _hostAttached = false;
         _hostNeedsRebind = _hostHwnd != nullptr;
         return _hostHwnd != nullptr;
@@ -1060,8 +1069,8 @@ private:
         SyncSettingsAll(true);
     }
 
-    void OnWallpaperFirstFrame() {
-        _player.OnFirstFrameReady();
+    void OnWallpaperFirstFrame(uint32_t eventGen = 0) {
+        _player.OnFirstFrameReady(eventGen);
         if (!HasActiveWallpaper() || !_player.HasPresentedFrame()) return;
         _fallbackWallpaper.clear();
         if (_confirmedWallpaper != _settings.activeWallpaper) {
@@ -1315,30 +1324,30 @@ private:
         if (g_instance) {
             switch (msg) {
             case WM_MF_META_READY:
-                g_instance->_player.OnMetadataReady();
+                g_instance->_player.OnMetadataReady(static_cast<uint32_t>(lParam));
                 g_instance->CheckSourceStatus();
                 return 0;
             case WM_MF_BIND_SURFACE:
                 if (wParam == 0) {
-                    g_instance->OnWallpaperFirstFrame();
+                    g_instance->OnWallpaperFirstFrame(static_cast<uint32_t>(lParam));
                 } else {
-                    g_instance->_player.BindDirectCompositionSurface(true);
+                    g_instance->_player.BindDirectCompositionSurface(true, static_cast<uint32_t>(lParam));
                 }
                 return 0;
             case WM_MF_ENDED:
-                g_instance->_player.OnPlaybackEnded();
+                g_instance->_player.OnPlaybackEnded(static_cast<uint32_t>(lParam));
                 return 0;
             case WM_MF_LOOP_MARKER:
-                g_instance->_player.OnLoopMarker();
+                g_instance->_player.OnLoopMarker(static_cast<uint32_t>(lParam));
                 return 0;
             case WM_MF_SEEKED:
-                g_instance->_player.OnSeekCompleted();
+                g_instance->_player.OnSeekCompleted(static_cast<uint32_t>(lParam));
                 return 0;
             case WM_MF_CROP_READY:
                 g_instance->_player.OnCropReady(static_cast<uint32_t>(wParam));
                 return 0;
             case WM_MF_ERROR:
-                g_instance->_player.OnPlaybackError();
+                g_instance->_player.OnPlaybackError(static_cast<uint32_t>(lParam));
                 g_instance->CheckSourceStatus();
                 return 0;
             case WM_SIZE:
@@ -1454,7 +1463,7 @@ private:
             } else if (wParam == TIMER_IDLE_TRIM) {
                 KillTimer(hwnd, TIMER_IDLE_TRIM);
                 g_instance->_idleTrimActive = false;
-                if (g_instance->IsEffectivelyPaused()) g_instance->_player.TrimGpuMemory();
+                if (g_instance->IsEffectivelyPaused() || !g_instance->_hostAttached) g_instance->_player.TrimGpuMemory();
             } else if (wParam == TIMER_TASKBAR_KEEPALIVE) {
                 g_instance->_taskbar.TickKeepAlive();
                 g_instance->SyncTaskbarKeepAliveTimer();
@@ -1503,12 +1512,12 @@ private:
             }
             return TRUE;
         case WM_WTSSESSION_CHANGE:
-            if (wParam == WTS_SESSION_LOCK || wParam == WTS_REMOTE_DISCONNECT) {
+            if (wParam == WTS_SESSION_LOCK || wParam == WTS_REMOTE_DISCONNECT || wParam == WTS_CONSOLE_DISCONNECT) {
                 if (!g_instance->_sessionLocked) {
                     g_instance->_sessionLocked = true;
                     g_instance->EnterQuietState();
                 }
-            } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT) {
+            } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT || wParam == WTS_CONSOLE_CONNECT) {
                 if (g_instance->_sessionLocked) {
                     g_instance->_sessionLocked = false;
                     if (!g_instance->_systemSuspended) g_instance->LeaveQuietState();

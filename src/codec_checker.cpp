@@ -70,7 +70,6 @@ CodecCheckResult CheckVideoCodecs() {
     // Probing the runtime first keeps MFStartup from raising an uncatchable delay-load exception on
     // Windows N (see VideoRuntime).
     if (!ProbeVideoRuntime().mfplat) {
-        result.unavailable = true;
         result.codecs = {
             { L"Media Feature Pack (H.264)", false, L"", false, true },
         };
@@ -111,10 +110,19 @@ static bool OpenExternal(const wchar_t* target, const wchar_t* what) {
     return false;
 }
 
+static bool IsValidStoreProductId(const std::wstring& id) {
+    if (id.empty() || id.size() > 32) return false;
+    for (wchar_t ch : id) {
+        const bool ok = (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool InstallMissingCodecs(const CodecCheckResult& result) {
     std::vector<std::wstring> wingetIds;
+    std::vector<std::wstring> storeOnlyIds;
     bool anyLaunched = false;
-    bool needHevc = false;
     bool needMediaFeaturePack = false;
     bool needVp9 = false;
 
@@ -124,13 +132,14 @@ bool InstallMissingCodecs(const CodecCheckResult& result) {
             needMediaFeaturePack = true;
             continue;
         }
+        if (!IsValidStoreProductId(c.storeProductId)) continue;
         if (c.freeViaWinget) {
             wingetIds.push_back(c.storeProductId);
             if (c.storeProductId == L"9N4D0MSMP0PT") {
                 needVp9 = true;
             }
         } else {
-            needHevc = true;
+            storeOnlyIds.push_back(c.storeProductId);
         }
     }
 
@@ -172,8 +181,9 @@ bool InstallMissingCodecs(const CodecCheckResult& result) {
         anyLaunched |= launched;
     }
 
-    if (needHevc) {
-        anyLaunched |= OpenExternal(L"ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ", L"HEVC extension page");
+    for (const auto& id : storeOnlyIds) {
+        std::wstring uri = L"ms-windows-store://pdp/?ProductId=" + id;
+        anyLaunched |= OpenExternal(uri.c_str(), L"Microsoft Store extension page");
     }
 
     if (needMediaFeaturePack) {

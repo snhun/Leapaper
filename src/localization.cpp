@@ -28,7 +28,7 @@ struct StrEntry {
 constexpr StrEntry kStrings[] = {
     // ---- application / tray (shared) ----
     {"AppName", L"跃然壁纸", L"Leapaper"},                                            // [shared]
-    {"SettingsTitle", L"跃然壁纸 · 设置", L"Leapaper · Settings"},                    // [shared]
+    {"SettingsTitle", L"跃然壁纸 · 设置", L"Leapaper · Settings"},
     {"TrayOpenSettings", L"打开设置…", L"Open Settings…"},                            // [shared]
     {"TrayPause", L"暂停壁纸", L"Pause Wallpaper"},                                   // [shared]
     {"TrayResume", L"恢复播放", L"Resume Wallpaper"},                                 // [shared]
@@ -39,11 +39,11 @@ constexpr StrEntry kStrings[] = {
     {"TrayExit", L"退出跃然壁纸", L"Exit Leapaper"},                                  // [shared]
 
     // ---- status line ----
-    {"StatusRunning", L"正在播放", L"Playing"},
-    {"StatusPaused", L"已暂停", L"Paused"},
-    {"StatusLoading", L"正在载入…", L"Loading…"},
-    {"StatusFailed", L"视频无法播放，请检查文件或解码器", L"Cannot play this video. Check the file or codec."},
-    {"StatusIdle", L"未播放", L"Not playing"},
+    {"StatusRunning", L"正在播放", L"Playing"},                                        // [shared]
+    {"StatusPaused", L"已暂停", L"Paused"},                                            // [shared]
+    {"StatusLoading", L"正在载入…", L"Loading…"},                                      // [shared]
+    {"StatusFailed", L"视频无法播放，请检查文件或解码器", L"Cannot play this video. Check the file or codec."}, // [shared]
+    {"StatusIdle", L"未播放", L"Not playing"},                                         // [shared]
 
     // ---- wallpaper & local library ----
     {"SecWallpaper", L"视频壁纸", L"Video Wallpaper"},

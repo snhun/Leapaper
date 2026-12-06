@@ -18,7 +18,7 @@ namespace leapaper {
 
 namespace {
 
-enum ControlIds : int {
+enum ControlIds : INT_PTR {
     ID_BTN_IMPORT = 1001,
     ID_BTN_PAUSE,
     ID_BTN_OPENDIR,
@@ -349,7 +349,7 @@ void SettingsWindow::RecreateFonts() {
         return;
     }
 
-    auto setFont = [](HWND h, HFONT f) { if (h) SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE); };
+    auto setFont = [](HWND h, HFONT f) { if (h) SendMessageW(h, WM_SETFONT, (WPARAM)f, FALSE); };
     setFont(_lblStatus, newSmall);
     setFont(_lblLang, newSmall);
     setFont(_cmbLang, newSmall);
@@ -474,7 +474,8 @@ void SettingsWindow::CreateControls() {
     _btnOpenDir = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_OPENDIR), _hInst, nullptr);
     _btnOptimize = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_OPTIMIZE), _hInst, nullptr);
     _lblLib     = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
-    _listLib    = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY,
+    _listLib    = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                   0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_LIST_LIB), _hInst, nullptr);
 
     _lblSecTaskbar = CreateWindowW(L"STATIC",   L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
@@ -501,7 +502,6 @@ void SettingsWindow::CreateControls() {
     _lblSecCodec     = CreateWindowW(L"STATIC", L"", kLabelStyle, 0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
     _btnCheckCodec   = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_CHECK_CODEC), _hInst, nullptr);
     _btnInstallCodec = CreateWindowW(L"BUTTON", L"", kButtonStyle, 0, 0, 10, 10, _hwnd, reinterpret_cast<HMENU>(ID_BTN_INSTALL_CODEC), _hInst, nullptr);
-    EnableWindow(_btnInstallCodec, FALSE);
     // Missing codec lists are concatenated at runtime, so let the label ellipsize instead of clipping.
     _lblCodecStatus  = CreateWindowW(L"STATIC", L"", kLabelStyle | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS,
                                      0, 0, 10, 10, _hwnd, nullptr, _hInst, nullptr);
@@ -582,19 +582,29 @@ void SettingsWindow::EnsureControlVisible(HWND ctrl) {
         }
     }
     if (_scrollH) {
+        const int visibleW = std::min(found->w, std::max(S(80), _viewW - 2 * pad));
         const int left = found->x - _scrollX;
         if (left < pad) {
             ScrollToX(_scrollX + left - pad);
-        } else if (left + found->w > _viewW - pad) {
-            ScrollToX(_scrollX + left + found->w - _viewW + pad);
+        } else if (left + visibleW > _viewW - pad) {
+            ScrollToX(_scrollX + left + visibleW - _viewW + pad);
+        }
+    }
+}
+
+void SettingsWindow::CloseOpenCombos() const {
+    for (HWND c : { _cmbLang, _cmbTbDesktop, _cmbTbMax, _cmbTbStart, _cmbTbIconStyle }) {
+        if (c && SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) != FALSE) {
+            SendMessageW(c, CB_SHOWDROPDOWN, FALSE, 0);
         }
     }
 }
 
 void SettingsWindow::ScrollTo(int y) {
     if (!_hwnd || !IsWindow(_hwnd)) return;
-    const int next = std::clamp(y, 0, std::max(0, _contentH - _viewH));
+    const int next = std::clamp(y, 0, std::max(0, _plan.contentH - _viewH));
     if (next == _scrollY) return;
+    CloseOpenCombos();
     _scrollY = next;
     SCROLLINFO si{};
     si.cbSize = sizeof(si);
@@ -607,8 +617,9 @@ void SettingsWindow::ScrollTo(int y) {
 
 void SettingsWindow::ScrollToX(int x) {
     if (!_hwnd || !IsWindow(_hwnd)) return;
-    const int next = std::clamp(x, 0, std::max(0, _contentW - _viewW));
+    const int next = std::clamp(x, 0, std::max(0, _plan.contentW - _viewW));
     if (next == _scrollX) return;
+    CloseOpenCombos();
     _scrollX = next;
     SCROLLINFO si{};
     si.cbSize = sizeof(si);
@@ -626,15 +637,14 @@ void SettingsWindow::LayoutAllControls() {
         _layoutPending = true;
         return;
     }
-    _layingOut = true;
+    ScopedFlag layingOut(_layingOut);
     for (int pass = 0; pass < 3; ++pass) {
         _layoutPending = false;
         RebuildLayout();
-        UpdateScrollMetrics();
+        UpdateScrollMetrics(!_inSizeMove);
         ApplyPlacements();
         if (!_layoutPending) break;
     }
-    _layingOut = false;
 }
 
 void SettingsWindow::RebuildLayout() {
@@ -644,7 +654,12 @@ void SettingsWindow::RebuildLayout() {
 
     const auto& lang = _app->Settings().language;
 
-    HDC measureDc = GetDC(_hwnd);
+    struct ScopedDc {
+        HWND hwnd = nullptr;
+        HDC dc = nullptr;
+        ~ScopedDc() { if (dc) ReleaseDC(hwnd, dc); }
+    } measureDcGuard{ _hwnd, GetDC(_hwnd) };
+    HDC measureDc = measureDcGuard.dc;
     auto textW = [&](HFONT font, const wchar_t* text) -> int {
         if (!measureDc || !text || !*text) return 0;
         HGDIOBJ oldFont = font ? SelectObject(measureDc, font) : nullptr;
@@ -666,20 +681,17 @@ void SettingsWindow::RebuildLayout() {
     const int boxW   = S(16);   // checkbox glyph
     const int boxGap = S(8);    // glyph -> label
 
-    // Library box: exactly kLibraryRows rows. The item height comes from the list box itself (it is
-    // set from the measured font in RecreateFonts), and the box height adds the frame the list
-    // draws around its client area, which is what grows with the DPI.
+    // Library box: exactly kLibraryRows rows. Compute the WS_EX_CLIENTEDGE frame directly for _dpi
+    // instead of querying _listLib's pre-DPI window rect during WM_DPICHANGED.
     int listRowH = (_listItemH > 0) ? _listItemH : S(kListItemH);
     if (_listLib) {
         const LRESULT applied = SendMessageW(_listLib, LB_GETITEMHEIGHT, 0, 0);
         if (applied > 0) listRowH = static_cast<int>(applied);
     }
+    RECT listFrame{};
     int listFrameH = 0;
-    if (_listLib) {
-        RECT wr{}, cr{};
-        if (GetWindowRect(_listLib, &wr) && GetClientRect(_listLib, &cr)) {
-            listFrameH = std::max<int>(0, static_cast<int>((wr.bottom - wr.top) - cr.bottom));
-        }
+    if (AdjustWindowRectExForDpi(&listFrame, WS_CHILD, FALSE, WS_EX_CLIENTEDGE, _dpi)) {
+        listFrameH = std::max<int>(0, static_cast<int>(listFrame.bottom - listFrame.top));
     }
     if (listFrameH <= 0) {
         listFrameH = 2 * std::max<int>(1, GetSystemMetricsForDpi(SM_CYEDGE, _dpi));
@@ -889,20 +901,26 @@ void SettingsWindow::RebuildLayout() {
     _plan.contentW = cardW + 2 * margin;
     _plan.contentH = generalBottom + margin;
 
-    if (measureDc) ReleaseDC(_hwnd, measureDc);
     _layoutValid = true;
 }
 
-bool SettingsWindow::UpdateScrollMetrics() {
+bool SettingsWindow::UpdateScrollMetrics(bool clampPosition) {
     if (!_hwnd || !IsWindow(_hwnd)) return false;
+    // Never resize or move an iconic (minimized) window; its GetWindowRect() is (-32000, -32000)
+    // and calling SetWindowPos while WS_MINIMIZE is set corrupts its restore geometry.
+    if (IsIconic(_hwnd)) {
+        _metricsDirty = true;
+        return false;
+    }
+    _metricsDirty = false;
     const bool prevScrollV = _scrollV;
     const bool prevScrollH = _scrollH;
     const int prevScrollX = _scrollX;
     const int prevScrollY = _scrollY;
     const int prevViewW = _viewW;
     const int prevViewH = _viewH;
-    _contentW = _plan.contentW;
-    _contentH = _plan.contentH;
+    const int contentW = _plan.contentW;
+    const int contentH = _plan.contentH;
 
     // On smaller work areas preserve access to all controls with scrollbars.
     const RECT work = MonitorWorkArea(_hwnd);
@@ -932,18 +950,18 @@ bool SettingsWindow::UpdateScrollMetrics() {
     bool needV = false;
     bool needH = false;
     for (int i = 0; i < 4; ++i) {
-        const bool v = _contentH > maxViewH - (needH ? sbH : 0);
-        const bool h = _contentW > maxViewW - (v ? sbW : 0);
+        const bool v = contentH > maxViewH - (needH ? sbH : 0);
+        const bool h = contentW > maxViewW - (v ? sbW : 0);
         if (v == needV && h == needH) break;
         needV = v;
         needH = h;
     }
     _scrollV = needV;
     _scrollH = needH;
-    _viewW = std::min(_contentW, std::max(0, maxViewW - (needV ? sbW : 0)));
-    _viewH = std::min(_contentH, std::max(0, maxViewH - (needH ? sbH : 0)));
-    _scrollX = std::clamp(_scrollX, 0, std::max(0, _contentW - _viewW));
-    _scrollY = std::clamp(_scrollY, 0, std::max(0, _contentH - _viewH));
+    _viewW = std::min(contentW, std::max(0, maxViewW - (needV ? sbW : 0)));
+    _viewH = std::min(contentH, std::max(0, maxViewH - (needH ? sbH : 0)));
+    _scrollX = std::clamp(_scrollX, 0, std::max(0, contentW - _viewW));
+    _scrollY = std::clamp(_scrollY, 0, std::max(0, contentH - _viewH));
 
     DWORD newStyle = baseStyle;
     if (needV) newStyle |= WS_VSCROLL;
@@ -956,7 +974,7 @@ bool SettingsWindow::UpdateScrollMetrics() {
     vsi.cbSize = sizeof(vsi);
     vsi.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
     vsi.nMin = 0;
-    vsi.nMax = std::max(0, _contentH - 1);
+    vsi.nMax = std::max(0, contentH - 1);
     vsi.nPage = static_cast<UINT>(std::max(0, _viewH));
     vsi.nPos = _scrollY;
     SetScrollInfo(_hwnd, SB_VERT, &vsi, TRUE);
@@ -965,7 +983,7 @@ bool SettingsWindow::UpdateScrollMetrics() {
     hsi.cbSize = sizeof(hsi);
     hsi.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
     hsi.nMin = 0;
-    hsi.nMax = std::max(0, _contentW - 1);
+    hsi.nMax = std::max(0, contentW - 1);
     hsi.nPage = static_cast<UINT>(std::max(0, _viewW));
     hsi.nPos = _scrollX;
     SetScrollInfo(_hwnd, SB_HORZ, &hsi, TRUE);
@@ -980,17 +998,19 @@ bool SettingsWindow::UpdateScrollMetrics() {
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | (styleChanged ? SWP_FRAMECHANGED : 0));
     }
 
-    // A language switch changes the window size; keep the frame on the monitor instead of letting
-    // it grow past the bottom/right edge of the work area.
-    GetWindowRect(_hwnd, &cur);
-    int nx = cur.left;
-    int ny = cur.top;
-    if (cur.right > work.right) nx = work.right - (cur.right - cur.left);
-    if (cur.bottom > work.bottom) ny = work.bottom - (cur.bottom - cur.top);
-    if (nx < work.left) nx = work.left;
-    if (ny < work.top) ny = work.top;
-    if (nx != cur.left || ny != cur.top) {
-        SetWindowPos(_hwnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // A language switch or display change can grow the window past the work area; clamp it back
+    // unless the user is mid-drag across a multi-monitor DPI boundary.
+    if (clampPosition && !_inSizeMove) {
+        GetWindowRect(_hwnd, &cur);
+        int nx = cur.left;
+        int ny = cur.top;
+        if (cur.right > work.right) nx = work.right - (cur.right - cur.left);
+        if (cur.bottom > work.bottom) ny = work.bottom - (cur.bottom - cur.top);
+        if (nx < work.left) nx = work.left;
+        if (ny < work.top) ny = work.top;
+        if (nx != cur.left || ny != cur.top) {
+            SetWindowPos(_hwnd, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     return styleChanged ||
            prevScrollV != _scrollV || prevScrollH != _scrollH ||
@@ -1001,21 +1021,33 @@ bool SettingsWindow::UpdateScrollMetrics() {
 void SettingsWindow::ApplyPlacements() {
     if (!_hwnd || !IsWindow(_hwnd) || _plan.items.empty()) return;
     HDWP hdwp = BeginDeferWindowPos(static_cast<int>(_plan.items.size()) + 1);
-    for (const Placement& p : _plan.items) {
-        if (!p.hwnd || !IsWindow(p.hwnd)) continue;
-        const int px = p.x - _scrollX;
-        const int py = p.y - _scrollY;
-        if (hdwp) {
+    bool deferFailed = (hdwp == nullptr);
+    if (hdwp) {
+        for (const Placement& p : _plan.items) {
+            if (!p.hwnd || !IsWindow(p.hwnd)) continue;
+            const int px = p.x - _scrollX;
+            const int py = p.y - _scrollY;
             HDWP next = DeferWindowPos(hdwp, p.hwnd, nullptr, px, py, p.w, p.h,
                                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-            if (next) { hdwp = next; continue; }
-            // Deferred batch failed: flush what it holds, then fall back to direct moves.
-            EndDeferWindowPos(hdwp);
-            hdwp = nullptr;
+            if (!next) {
+                // On failure DeferWindowPos already freed hdwp; do not call EndDeferWindowPos,
+                // and replay all items via MoveWindow so earlier entries are not stranded.
+                hdwp = nullptr;
+                deferFailed = true;
+                break;
+            }
+            hdwp = next;
         }
-        MoveWindow(p.hwnd, px, py, p.w, p.h, FALSE);
+        if (hdwp && !EndDeferWindowPos(hdwp)) {
+            deferFailed = true;
+        }
     }
-    if (hdwp) EndDeferWindowPos(hdwp);
+    if (deferFailed) {
+        for (const Placement& p : _plan.items) {
+            if (!p.hwnd || !IsWindow(p.hwnd)) continue;
+            MoveWindow(p.hwnd, p.x - _scrollX, p.y - _scrollY, p.w, p.h, FALSE);
+        }
+    }
 
     if (IsWindowVisible(_hwnd)) {
         // Children were moved with SWP_NOREDRAW; invalidate them so the next WM_PAINT repaints
@@ -1034,8 +1066,14 @@ void SettingsWindow::ApplyTitleBarDarkMode() {
     }
 }
 
-void SettingsWindow::PrepareForAppExit() {
+bool SettingsWindow::PrepareForAppExit() {
+    // Report whether a deferred language change had not yet been persisted, and also notify the
+    // controller directly in case WM_ENDSESSION reached the settings window before Shutdown().
+    const bool persistLang = (std::exchange(_deferred, 0u) & kDeferApplyLanguage) != 0;
     _sessionEnding = true;
+    if (persistLang && _app) {
+        _app->ApplySettingsChanged(false);
+    }
     if (_pickerProcess) {
         TerminateProcess(_pickerProcess, 1);
     }
@@ -1045,6 +1083,7 @@ void SettingsWindow::PrepareForAppExit() {
     } else if (_hwnd && IsWindow(_hwnd)) {
         ShowWindow(_hwnd, SW_HIDE);
     }
+    return persistLang;
 }
 
 void SettingsWindow::ShowOrActivate() {
@@ -1072,6 +1111,7 @@ void SettingsWindow::ShowOrActivate() {
     if (_hwnd && IsWindow(_hwnd)) {
         if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
         else ShowWindow(_hwnd, SW_SHOW);
+        if (_metricsDirty && _layoutValid && UpdateScrollMetrics(true)) ApplyPlacements();
         HWND fgTarget = GetLastActivePopup(_hwnd);
         SetForegroundWindow((fgTarget && IsWindow(fgTarget)) ? fgTarget : _hwnd);
         SyncFromController(true);
@@ -1358,7 +1398,7 @@ void SettingsWindow::SetControlEnabled(HWND ctrl, bool enabled) {
     const bool hadFocus = (!enabled && GetFocus() == ctrl);
     if (hadFocus) FocusStep(false);
     EnableWindow(ctrl, enabled ? TRUE : FALSE);
-    if (hadFocus && GetFocus() == ctrl && _hwnd && IsWindow(_hwnd)) SetFocus(_hwnd);
+    if (hadFocus && (!GetFocus() || GetFocus() == ctrl) && _hwnd && IsWindow(_hwnd)) SetFocus(_hwnd);
     InvalidateRect(ctrl, nullptr, FALSE);
 }
 
@@ -1417,7 +1457,6 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
     wchar_t volBuf[16]{};
     swprintf_s(volBuf, L"%d%%", s.volume);
     SetTextIfChanged(_lblVolVal, volBuf);
-    UpdateMuteLabel();
 
     SetCheckState(_chkTbEnable, s.taskbarEnabled);
     SetCheckState(_chkTbDynMax, s.taskbarDynamicMaximized);
@@ -1490,6 +1529,7 @@ void SettingsWindow::ApplyLocalization() {
     const bool langChanged = (_appliedLang != lang);
 
     SyncStatusOnly();
+    UpdateMuteLabel();  // 静音 / 音量 depends on both mute state and active language
     SetTextIfChanged(_lblCurWp, s.activeWallpaper.empty() ? Tr("NoWallpaper", lang) : s.activeWallpaper.c_str());
 
     if (!langChanged) {
@@ -1522,7 +1562,6 @@ void SettingsWindow::ApplyLocalization() {
     PopulateIconStyleCombo(_cmbTbIconStyle, lang, s.taskbarIconStyle);
 
     SetWindowTextW(_lblSecAudioPerf, Tr("SecAudioPerf", lang));
-    UpdateMuteLabel();  // 静音 / 音量 depends on the stored state, not just on the language
     SetWindowTextW(_chkFull, Tr("OptFullscreen", lang));
     SetWindowTextW(_chkMax, Tr("OptMaximized", lang));
     SetWindowTextW(_chkBat, Tr("OptBattery", lang));
@@ -1554,11 +1593,14 @@ void SettingsWindow::ApplyLocalization() {
 }
 
 void SettingsWindow::RequestDeferred(UINT work) {
-    if (_deferred & work) return;   // one posted message carries every pending kind
+    const UINT prev = _deferred;
+    if (prev & work) return;   // one posted message carries every pending kind
     _deferred |= work;
-    // If the post fails there is no next iteration to replay it on; drop the bit so a later
-    // RequestDeferred() can queue the work again instead of being blocked by a stale flag.
-    if (!_hwnd || !IsWindow(_hwnd) || !PostMessageW(_hwnd, kMsgDeferred, 0, 0)) _deferred &= ~work;
+    if (prev == 0) {
+        // If the post fails there is no next iteration to replay it on; drop the pending bits so
+        // a later RequestDeferred() can queue the work again instead of being blocked by a stale flag.
+        if (!_hwnd || !IsWindow(_hwnd) || !PostMessageW(_hwnd, kMsgDeferred, 0, 0)) _deferred = 0;
+    }
 }
 
 void SettingsWindow::RunDeferredWork() {
@@ -1626,7 +1668,8 @@ void SettingsWindow::RefreshLibrary() {
         const std::wstring label = (isActive ? L"✓ " : L"   ") + _libraryFiles[added].filename().wstring();
         const auto row = SendMessageW(_listLib, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         if (row == LB_ERR || row == LB_ERRSPACE) break;
-        if (!keepSelected.empty() && _wcsicmp(_libraryFiles[added].c_str(), keepSelected.c_str()) == 0) {
+        if (!keepSelected.empty() &&
+            CompareStringOrdinal(_libraryFiles[added].c_str(), -1, keepSelected.c_str(), -1, TRUE) == CSTR_EQUAL) {
             keepIdx = static_cast<int>(added);
         }
     }
@@ -1676,6 +1719,11 @@ int RunVideoFilePickerSubprocess(HWND ownerHwnd, const std::wstring& langPref) {
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(coHr)) return 1;
     const auto path = PickVideoFile(ownerHwnd, langPref);
+    // Grant foreground activation back to the parent settings window while this helper still
+    // owns foreground rights right after closing the modal file dialog.
+    DWORD ownerPid = 0;
+    GetWindowThreadProcessId(ownerHwnd, &ownerPid);
+    if (ownerPid != 0) AllowSetForegroundWindow(ownerPid);
     const auto utf8 = WideToUtf8(path);
     DWORD written = 0;
     const bool ok = !utf8.empty() &&
@@ -1864,13 +1912,13 @@ void SettingsWindow::ResetChildHandles() {
     _listItemH = 0;
     _plan = LayoutPlan{};
     _layoutValid = false;
+    _inSizeMove = false;
+    _metricsDirty = false;
     _libraryActiveIdx = -1;
     _scrollX = 0;
     _scrollY = 0;
     _wheelRemX = 0;
     _wheelRemY = 0;
-    _contentW = 0;
-    _contentH = 0;
     _viewW = 0;
     _viewH = 0;
     _scrollV = false;
@@ -1964,8 +2012,9 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
 
     case WM_MOUSEWHEEL:
         // Combo boxes change their selection on wheel and trackbars move on wheel. Forward the wheel
-        // to the page instead so scrolling the settings never silently rewrites a setting.
-        if (isCombo || isTrackBar) {
+        // to the page instead so scrolling the settings never silently rewrites a setting—unless
+        // the combo's own drop-down list is currently open.
+        if ((isCombo && SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) == FALSE) || isTrackBar) {
             SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wParam, lParam);
             return 0;
         }
@@ -1988,7 +2037,7 @@ LRESULT CALLBACK SettingsWindow::ControlSubclassProc(HWND hwnd, UINT msg, WPARAM
         break;
 
     case WM_MOUSEHWHEEL:
-        if (isCombo || isTrackBar) {
+        if (isCombo || isTrackBar || isListBox) {
             SendMessageW(GetParent(hwnd), WM_MOUSEHWHEEL, wParam, lParam);
             return 0;
         }
@@ -2074,16 +2123,17 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     } catch (...) {
         self->_syncing = false;
         self->_layingOut = false;
+        self->_inSizeMove = false;
         if (self->_inModalDialog) {
             self->_inModalDialog = false;
             if (self->_hwnd && IsWindow(self->_hwnd)) {
                 EnableWindow(self->_hwnd, TRUE);
-                if (std::exchange(self->_closeAfterModal, false)) {
-                    PostMessageW(self->_hwnd, WM_CLOSE, 0, 0);
-                }
             }
         }
-        return 0;
+        if (std::exchange(self->_closeAfterModal, false) && self->_hwnd && IsWindow(self->_hwnd)) {
+            PostMessageW(self->_hwnd, WM_CLOSE, 0, 0);
+        }
+        return (msg == WM_CREATE) ? -1 : 0;
     }
 }
 
@@ -2103,10 +2153,27 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 1;
 
     case WM_ACTIVATE:
-        // Make Tab work as soon as the window is activated, without stealing focus from a modal dialog.
-        if (LOWORD(wParam) != WA_INACTIVE && !_inModalDialog) {
+        // Restore focus on keyboard/programmatic activation (WA_ACTIVE, not minimized). On
+        // WA_CLICKACTIVE let the clicked child take focus naturally so EnsureControlVisible()
+        // never scrolls controls out from under the cursor before WM_LBUTTONDOWN arrives.
+        if (LOWORD(wParam) == WA_ACTIVE && HIWORD(wParam) == 0 && !_inModalDialog) {
             HWND focus = GetFocus();
             if (!focus || !IsChild(hwnd, focus)) FocusFirstControl();
+        }
+        return 0;
+
+    case WM_ENTERSIZEMOVE:
+        _inSizeMove = true;
+        return 0;
+
+    case WM_EXITSIZEMOVE:
+        _inSizeMove = false;
+        if (!_sessionEnding && _layoutValid && UpdateScrollMetrics(true)) ApplyPlacements();
+        return 0;
+
+    case WM_SIZE:
+        if (wParam == SIZE_RESTORED && !_sessionEnding && _metricsDirty && _layoutValid) {
+            if (UpdateScrollMetrics(true)) ApplyPlacements();
         }
         return 0;
 
@@ -2145,7 +2212,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_SETTINGCHANGE: {
         if (_sessionEnding) return 0;
-        if (lParam != 0) {
+        if (wParam == 0 && lParam != 0) {
             const wchar_t* area = reinterpret_cast<const wchar_t*>(lParam);
             if (_wcsicmp(area, L"ImmersiveColorSet") == 0) {
                 const bool nextDark = IsWindowsDarkTheme();
@@ -2158,19 +2225,19 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
         }
         if (wParam == SPI_SETWORKAREA && _layoutValid) {
-            if (UpdateScrollMetrics()) ApplyPlacements();
+            if (UpdateScrollMetrics(true)) ApplyPlacements();
         }
         return 0;
     }
 
     case WM_DISPLAYCHANGE:
-        if (!_sessionEnding && _layoutValid && UpdateScrollMetrics()) ApplyPlacements();
+        if (!_sessionEnding && _layoutValid && UpdateScrollMetrics(true)) ApplyPlacements();
         return 0;
 
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        PaintCards(hdc);
+        if (hdc) PaintCards(hdc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -2365,15 +2432,17 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         if (lines == 0) return 0;
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        // "One screen at a time" reports WHEEL_PAGESCROLL instead of a line count; any other value is
-        // the user's lines-per-notch setting (up to 100), which must not be silently clamped.
-        const int step = (lines == WHEEL_PAGESCROLL)
-            ? std::max<int>(S(64), _viewH - S(40))
-            : S(30) * static_cast<int>(std::min<UINT>(lines, 100));
         const bool shift = (LOWORD(wParam) & MK_SHIFT) != 0;
         const bool horizontal = _scrollH && (shift || !_scrollV);
+        // "One screen at a time" reports WHEEL_PAGESCROLL instead of a line count; any other value is
+        // the user's lines-per-notch setting (up to 100), which must not be silently clamped.
+        const int pageSpan = horizontal ? _viewW : _viewH;
+        const int step = (lines == WHEEL_PAGESCROLL)
+            ? std::max<int>(S(64), pageSpan - S(40))
+            : S(30) * static_cast<int>(std::min<UINT>(lines, 100));
+        // Store _wheelRemX in scroll-offset sign (+ = scroll right) to match WM_MOUSEHWHEEL.
         int& rem = horizontal ? _wheelRemX : _wheelRemY;
-        const int scaled = delta * step;
+        const int scaled = (horizontal ? -delta : delta) * step;
         if ((rem > 0 && scaled < 0) || (rem < 0 && scaled > 0)) rem = 0;
         const int total = rem + scaled;
         const int amount = total / WHEEL_DELTA;
@@ -2381,7 +2450,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // Shift+wheel pans sideways where there is a horizontal scrollbar; on a screen that only
         // scrolls sideways the plain wheel does the same instead of doing nothing.
         if (horizontal) {
-            if (amount != 0) ScrollToX(_scrollX - amount);
+            if (amount != 0) ScrollToX(_scrollX + amount);
         } else {
             if (amount != 0) ScrollTo(_scrollY - amount);
         }
@@ -2546,18 +2615,22 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (wParam) PrepareForAppExit();
         return 0;
 
-    case WM_CLOSE:
+    case WM_CLOSE: {
         if (_inModalDialog) {
             // The picker owns a modal loop on this thread, so the window cannot go away yet; remember
             // the request and close as soon as the dialog returns (see OnChooseVideo).
             _closeAfterModal = true;
             return 0;
         }
-        // A language picked in the combo waits for a posted message; run it before the window (and
-        // with it the queued message) is destroyed, so the choice is still persisted.
-        RunDeferredWork();
+        // Destroy the window first so ApplySettingsChanged(true) persists the pending language and
+        // updates the tray without triggering a wasted relayout/font rebuild on a closing page.
+        const bool persistLang = (std::exchange(_deferred, 0u) & kDeferApplyLanguage) != 0;
         DestroyWindow(hwnd);
+        if (persistLang && _app && !_sessionEnding) {
+            _app->ApplySettingsChanged(true);
+        }
         return 0;
+    }
 
     case WM_DESTROY:
         _libraryFiles.clear();

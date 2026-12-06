@@ -1,15 +1,16 @@
 #include "settings_store.h"
 #include "srw_lock.h"
-#include <windows.h>
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
-#include <exception>
 #include <limits>
 #include <cwctype>
 #include <string_view>
 #include <utility>
+#if defined(LEAPAPER_SETTINGS_SELFTEST)
+#include <exception>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -120,7 +121,8 @@ const wchar_t* VideoFileDialogFilter() {
 }
 
 const std::wstring& GetCurrentExePath() {
-    static const std::wstring kExePath = []() -> std::wstring {
+    // Immortal allocation so detachable background workers cannot touch a destroyed static during exit().
+    static const std::wstring* kExePath = new std::wstring([]() -> std::wstring {
         std::wstring buf(MAX_PATH, L'\0');
         while (buf.size() <= 32768) {
             DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
@@ -133,8 +135,8 @@ const std::wstring& GetCurrentExePath() {
             buf.resize(std::min<size_t>(buf.size() * 2, 32768));
         }
         return {};
-    }();
-    return kExePath;
+    }());
+    return *kExePath;
 }
 
 bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD pipeBufferSize, HelperProcessPipe& out) {
@@ -164,11 +166,11 @@ bool SpawnSelfWithStdoutPipe(std::wstring_view args, DWORD creationFlags, DWORD 
 
     HANDLE hRead = nullptr;
     HANDLE hWrite = nullptr;
-    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, FALSE };
     PROCESS_INFORMATION pi{};
     BOOL created = FALSE;
     if (CreatePipe(&hRead, &hWrite, &sa, pipeBufferSize) &&
-        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0) &&
+        SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
         UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                   &hWrite, sizeof(HANDLE), nullptr, nullptr)) {
         STARTUPINFOEXW siEx{};
@@ -209,7 +211,7 @@ HANDLE AttachProcessToKillOnCloseJob(HANDLE hProcess) {
 }
 
 std::string WideToUtf8(std::wstring_view w) {
-    if (w.empty() || w.size() > std::numeric_limits<int>::max()) return {};
+    if (w.empty() || w.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return {};
     int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
     if (len <= 0) return {};
     std::string s(static_cast<size_t>(len), '\0');
@@ -218,7 +220,7 @@ std::string WideToUtf8(std::wstring_view w) {
 }
 
 std::wstring Utf8ToWide(std::string_view s) {
-    if (s.empty() || s.size() > std::numeric_limits<int>::max()) return {};
+    if (s.empty() || s.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return {};
     int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (len <= 0) return {};
     std::wstring w(static_cast<size_t>(len), L'\0');
@@ -326,14 +328,12 @@ const fs::path& GetAppRoot() {
 #if defined(LEAPAPER_SETTINGS_SELFTEST)
     if (!g_selfTestRoot.empty()) return g_selfTestRoot;
 #endif
-    static const fs::path kRoot = []() {
-        return fs::path(GetCurrentExePath()).parent_path();
-    }();
-    return kRoot;
+    static const fs::path* kRoot = new fs::path(fs::path(GetCurrentExePath()).parent_path());
+    return *kRoot;
 }
 
 const fs::path& GetDataRoot() {
-    static const fs::path kData = []() {
+    static const fs::path* kData = new fs::path([]() {
         auto dataDir = GetAppRoot() / L"data";
         // A read-only or virtualized install directory makes every later write fail; keep the first
         // failure instead of discarding it, so the cause can be reported once instead of silently
@@ -348,8 +348,8 @@ const fs::path& GetDataRoot() {
             }
         }
         return dataDir;
-    }();
-    return kData;
+    }());
+    return *kData;
 }
 
 fs::path GetConfigFile() { return GetDataRoot() / L"config" / L"settings.ini"; }
@@ -371,6 +371,36 @@ static bool IsRelativeInsideRoot(const fs::path& rel) {
     return first != L"..";
 }
 
+static std::wstring StripExtendedPrefix(std::wstring s) {
+    if (s.starts_with(L"\\\\?\\UNC\\")) return L"\\\\" + s.substr(8);
+    if (s.starts_with(L"\\\\?\\")) return s.substr(4);
+    return s;
+}
+
+static bool TryStripCaseInsensitiveRootPrefix(const fs::path& targetNorm, const fs::path& rootNorm, std::wstring& outRel) {
+    std::wstring targetStr = StripExtendedPrefix(targetNorm.native());
+    std::wstring rootStr = StripExtendedPrefix(rootNorm.native());
+    std::replace(targetStr.begin(), targetStr.end(), L'/', L'\\');
+    std::replace(rootStr.begin(), rootStr.end(), L'/', L'\\');
+    while (rootStr.size() > 3 && rootStr.back() == L'\\') rootStr.pop_back();
+    if (rootStr.empty() || targetStr.size() <= rootStr.size()) return false;
+    if (CompareStringOrdinal(targetStr.c_str(), static_cast<int>(rootStr.size()),
+                             rootStr.c_str(), static_cast<int>(rootStr.size()), TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    size_t relStart = rootStr.size();
+    if (rootStr.back() != L'\\') {
+        if (targetStr[relStart] != L'\\') return false;
+        ++relStart;
+    }
+    if (relStart >= targetStr.size()) return false;
+    const fs::path rel(targetStr.substr(relStart));
+    if (!IsRelativeInsideRoot(rel)) return false;
+    outRel = rel.wstring();
+    std::replace(outRel.begin(), outRel.end(), L'\\', L'/');
+    return true;
+}
+
 std::wstring ToPortablePath(const fs::path& fullPath) {
     if (fullPath.empty()) return {};
     // Anchor a relative input to the app root instead of the current working directory: a caller
@@ -379,31 +409,27 @@ std::wstring ToPortablePath(const fs::path& fullPath) {
     // Normalizing first matters: lexically_relative() does not resolve "..", so
     // "<root>/data/../../x.mp4" would yield "data/../../x.mp4", pass the first-element test below
     // and be stored as a "portable" path that actually points outside the portable folder.
-    const fs::path absolute = (fullPath.is_absolute() ? fullPath : (GetAppRoot() / fullPath)).lexically_normal();
-    // Fast lexical check avoids disk I/O for standard paths directly under GetAppRoot()
-    auto lexRel = absolute.lexically_relative(GetAppRoot());
-    if (IsRelativeInsideRoot(lexRel)) {
-        auto s = lexRel.wstring();
-        std::replace(s.begin(), s.end(), L'\\', L'/');
-        return s;
+    const fs::path appRoot = GetAppRoot().lexically_normal();
+    const fs::path absolute = (fullPath.is_absolute() ? fullPath : (appRoot / fullPath)).lexically_normal();
+    // Fast case-insensitive prefix check avoids disk I/O and handles >= 248-char paths even when
+    // LongPathsEnabled is off or drive/directory casing differs.
+    std::wstring portable;
+    if (TryStripCaseInsensitiveRootPrefix(absolute, appRoot, portable)) {
+        return portable;
     }
-    static const fs::path kCanonicalRoot = []() {
+    static const fs::path* kCanonicalRoot = new fs::path([]() {
         std::error_code rootEc;
-        auto r = fs::weakly_canonical(GetAppRoot(), rootEc);
-        return rootEc ? GetAppRoot() : r;
-    }();
+        auto r = fs::weakly_canonical(fs::path(NativePath(GetAppRoot())), rootEc);
+        return rootEc ? GetAppRoot().lexically_normal() : fs::path(StripExtendedPrefix(r.native())).lexically_normal();
+    }());
     std::error_code ec;
-    auto target = fs::weakly_canonical(absolute, ec);
-    if (ec) return fullPath.wstring();
-    // Both sides are already canonical; fs::relative() would canonicalize them again (two more
-    // rounds of per-component file-system queries) and then do exactly this lexical step.
-    auto rel = target.lexically_relative(kCanonicalRoot);
-    if (IsRelativeInsideRoot(rel)) {
-        auto s = rel.wstring();
-        std::replace(s.begin(), s.end(), L'\\', L'/');
-        return s;
+    auto target = fs::weakly_canonical(fs::path(NativePath(absolute)), ec);
+    if (ec) return absolute.wstring();
+    const fs::path targetClean = fs::path(StripExtendedPrefix(target.native())).lexically_normal();
+    if (TryStripCaseInsensitiveRootPrefix(targetClean, *kCanonicalRoot, portable)) {
+        return portable;
     }
-    return fullPath.wstring();
+    return absolute.wstring();
 }
 
 fs::path ResolvePortablePath(const std::wstring& storedPath) {
@@ -637,10 +663,10 @@ bool LoadSettings(AppSettings& s) { return LoadSettingsFromFile(GetConfigFile(),
 static void BackupConfigBeforeFirstSave(const fs::path& cfgPath) {
     static bool done = false;
     if (done) return;
-    done = true;
     std::error_code existsEc;
     const fs::path nativeCfg(NativePath(cfgPath));
     if (!fs::exists(nativeCfg, existsEc) || existsEc) return;  // first run: nothing to keep yet
+    done = true;
     fs::path bakPath = cfgPath;
     bakPath += L".bak";
     std::error_code copyEc;
@@ -670,7 +696,11 @@ static bool SaveSettingsToFile(const fs::path& cfgPath, const AppSettings& s) {
         }
     };
 
-    appendStr("language", WideToUtf8(s.language));
+    std::string langUtf8 = WideToUtf8(s.language);
+    if (langUtf8.empty() || langUtf8.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+        langUtf8 = "zh-CN";
+    }
+    appendStr("language", langUtf8);
     appendBool("autoStart", s.autoStart);
     appendBool("mute", s.mute);
     appendInt("volume", std::clamp(s.volume, 0, 100));
@@ -680,8 +710,9 @@ static bool SaveSettingsToFile(const fs::path& cfgPath, const AppSettings& s) {
     std::string activeWallpaperUtf8;
     if (!s.activeWallpaper.empty()) {
         activeWallpaperUtf8 = WideToUtf8(s.activeWallpaper);
-        if (activeWallpaperUtf8.empty()) {
-            AppendLog(L"SettingsStore: activeWallpaper contains invalid UTF-16 surrogates; settings.ini was not written.");
+        if (activeWallpaperUtf8.empty() ||
+            activeWallpaperUtf8.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+            AppendLog(L"SettingsStore: activeWallpaper contains invalid characters; settings.ini was not written.");
             return false;
         }
     }
@@ -771,8 +802,8 @@ bool SyncAutoStartRegistry(bool enabled) {
     const auto& exePath = GetCurrentExePath();
     if (exePath.empty()) return false;
     const std::wstring command = L"\"" + exePath + L"\"";
-    // Windows documents a 260-character maximum command line for Run/RunOnce.
-    if (command.size() > MAX_PATH) return false;
+    // Windows documents a 260-character maximum command line (including NUL) for Run/RunOnce.
+    if (command.size() >= MAX_PATH) return false;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, runKey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
                         nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
     wchar_t current[MAX_PATH + 1]{};
@@ -1235,8 +1266,8 @@ static int RunSettingsStoreSelfTest() {
     report.Check(!LoadSettingsFromFile(oddUtf16Path, oddLoaded),
                  "an odd-byte UTF-16 file is rejected as untrusted");
 
-    // Q. Saving an activeWallpaper with an unpaired UTF-16 surrogate fails cleanly instead of
-    //    silently writing an empty activeWallpaper= line.
+    // Q. Saving an activeWallpaper with an unpaired UTF-16 surrogate or newline fails cleanly
+    //    instead of silently writing an empty or injected INI line.
     const fs::path badSurrogateSave = configDir / L"selftest-surrogate-save.ini";
     AppSettings badSaveSettings;
     badSaveSettings.activeWallpaper = L"data/wallpapers/bad";
@@ -1245,6 +1276,41 @@ static int RunSettingsStoreSelfTest() {
     report.Check(!SaveSettingsToFile(badSurrogateSave, badSaveSettings),
                  "saving an unpaired-surrogate activeWallpaper fails instead of erasing it");
     report.Check(!fs::exists(badSurrogateSave), "failed surrogate save does not write a file");
+    badSaveSettings.activeWallpaper = L"data/wallpapers/a.mp4\nvolume=99";
+    report.Check(!SaveSettingsToFile(badSurrogateSave, badSaveSettings),
+                 "saving an activeWallpaper with newline fails cleanly");
+
+    // R. NativePath extended-length prefixing (short, >=248 local, UNC, already-prefixed).
+    report.Check(NativePath(fs::path(L"C:\\short\\a.mp4")) == L"C:\\short\\a.mp4",
+                 "NativePath leaves short paths unprefixed");
+    const std::wstring longLocal = L"C:\\" + std::wstring(260, L'a') + L"\\clip.mp4";
+    report.Check(NativePath(fs::path(longLocal)) == L"\\\\?\\" + longLocal,
+                 "NativePath prefixes long local paths with \\\\?\\");
+    const std::wstring longUnc = L"\\\\server\\share\\" + std::wstring(260, L'b') + L"\\clip.mp4";
+    report.Check(NativePath(fs::path(longUnc)) == L"\\\\?\\UNC\\" + longUnc.substr(2),
+                 "NativePath prefixes long UNC paths with \\\\?\\UNC\\");
+    report.Check(NativePath(fs::path(L"\\\\?\\" + longLocal)) == L"\\\\?\\" + longLocal,
+                 "NativePath does not double-prefix already extended paths");
+
+    // S. UTF-8 BOM + language=system + ReadSmallTextFile outMissing distinction.
+    const fs::path bomPath = configDir / L"selftest-utf8-bom.ini";
+    report.Check(WriteRawTestFile(bomPath, "\xEF\xBB\xBF" "language=system\nvolume=42\n"), "write UTF-8 BOM fixture");
+    AppSettings bomLoaded;
+    report.Check(LoadSettingsFromFile(bomPath, bomLoaded) && bomLoaded.language == L"system" && bomLoaded.volume == 42,
+                 "UTF-8 BOM settings file loads with language=system");
+    bool missingFlag = false;
+    std::string dummyOut;
+    report.Check(!ReadSmallTextFile(configDir / L"does-not-exist.ini", dummyOut, 0, &missingFlag) && missingFlag,
+                 "ReadSmallTextFile reports outMissing=true for absent files");
+
+    // T. ToPortablePath case-insensitive prefix & relative escape normalization.
+    std::wstring upperRoot = GetAppRoot().wstring();
+    for (wchar_t& ch : upperRoot) ch = static_cast<wchar_t>(::towupper(ch));
+    report.Check(ToPortablePath(fs::path(upperRoot) / L"data" / L"wallpapers" / L"demo.mp4") == L"data/wallpapers/demo.mp4",
+                 "ToPortablePath matches app root case-insensitively");
+    const std::wstring escaped = ToPortablePath(fs::path(L"../outside-selftest.mp4"));
+    report.Check(fs::path(escaped).is_absolute() && escaped.find(L"..") == std::wstring::npos,
+                 "ToPortablePath returns a normalized absolute path for relative escapes");
 
     if (report.failures != 0) {
         std::fprintf(stderr, "settings self-test: %d check(s) failed\n", report.failures);

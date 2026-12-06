@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <mfmediaengine.h>
 #include <wrl/client.h>
+#include <cstdint>
 
 namespace leapaper {
 
@@ -12,8 +13,8 @@ namespace leapaper {
 // with virtually zero extra memory.
 class ISeamlessLoopExtension : public IMFMediaEngineExtension {
 public:
-    virtual void SetEnabled(bool enabled) noexcept = 0;
-    virtual bool WasWrappedForLastLoad() const noexcept = 0;
+    virtual void SetEnabled(bool enabled, uint32_t loadGen) noexcept = 0;
+    virtual bool WasWrappedForLoad(uint32_t loadGen) const noexcept = 0;
     virtual void ResetLastLoadFlag() noexcept = 0;
 };
 

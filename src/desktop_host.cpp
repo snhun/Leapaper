@@ -47,11 +47,19 @@ static BOOL CALLBACK EnumTopWindowsProc(HWND topHandle, LPARAM lParam) {
     GetWindowThreadProcessId(shell, &owner);
     if (owner != ctx->shellPid) return TRUE;
     if (!ctx->defView) ctx->defView = shell;
-    // Look for the sibling layer owned by the same shell. Never attach to some other app's WorkerW.
+    // On a classic desktop (Win10 / Win11 <= 23H2) before 0x052C splits Progman, SHELLDLL_DefView
+    // is still a child of Progman (not a WorkerW). Do not grab an unrelated hidden utility WorkerW
+    // behind Progman; wait for 0x052C to create the real visible wallpaper WorkerW sibling.
+    wchar_t topCls[32]{};
+    if (GetClassNameW(topHandle, topCls, ARRAYSIZE(topCls)) <= 0 || wcscmp(topCls, L"WorkerW") != 0) {
+        return TRUE;
+    }
+    // Look for the visible sibling wallpaper layer owned by the same shell.
     for (HWND candidate = topHandle; (candidate = FindWindowExW(nullptr, candidate, L"WorkerW", nullptr));) {
         owner = 0;
         GetWindowThreadProcessId(candidate, &owner);
-        if (owner == ctx->shellPid) {
+        if (owner == ctx->shellPid && IsWindowVisible(candidate) &&
+            FindWindowExW(candidate, nullptr, L"SHELLDLL_DefView", nullptr) == nullptr) {
             ctx->defView = shell;
             ctx->workerW = candidate;
             return FALSE;
@@ -317,6 +325,10 @@ static fs::path GetSlideshowMarkerPath() {
     return GetDataRoot() / L"config" / L".slideshow_suspended";
 }
 
+bool IsRaisedDesktopLayout() {
+    return g_isRaisedDesktop;
+}
+
 HWND GetCachedProgman() {
     return g_cachedProgman;
 }
@@ -333,6 +345,7 @@ static bool WriteSlideshowMarker(const std::wstring& nativePath) {
     const bool committed = WriteFile(file, marker, sizeof(marker) - 1, &written, nullptr) &&
                            written == sizeof(marker) - 1 && FlushFileBuffers(file);
     CloseHandle(file);
+    if (!committed) DeleteFileW(nativePath.c_str());
     return committed;
 }
 
@@ -440,7 +453,8 @@ static bool IsDesktopFocusWindow(HWND hwnd, HWND desktopTop) {
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (!root) root = hwnd;
     if (desktopTop && (hwnd == desktopTop || root == desktopTop)) return true;
-    if (hwnd == GetShellWindow() || root == GetShellWindow() ||
+    HWND shellWnd = GetShellWindow();
+    if (hwnd == shellWnd || root == shellWnd ||
         hwnd == g_cachedProgman || root == g_cachedProgman ||
         hwnd == g_cachedDefView || hwnd == g_cachedWorkerW) {
         return true;
