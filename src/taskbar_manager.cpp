@@ -73,23 +73,20 @@ static bool EraseHwnd(std::vector<HWND>& vec, HWND hwnd) {
     return true;
 }
 
-struct AutoHideMonitorCtx {
-    HWND target = nullptr;
-    HMONITOR found = nullptr;
+struct AutoHideBarMapCtx {
+    std::vector<std::pair<HWND, HMONITOR>> bars;
 };
 
-static BOOL CALLBACK EnumMonitorAutoHideProc(HMONITOR hMon, HDC, LPRECT lprcMon, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<AutoHideMonitorCtx*>(lParam);
+static BOOL CALLBACK EnumMonitorAutoHideBarsProc(HMONITOR hMon, HDC, LPRECT lprcMon, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<AutoHideBarMapCtx*>(lParam);
     constexpr UINT kEdges[4] = { ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT };
     for (UINT edge : kEdges) {
         APPBARDATA abd{};
         abd.cbSize = sizeof(abd);
         abd.uEdge = edge;
         abd.rc = *lprcMon;
-        HWND bar = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &abd));
-        if (bar == ctx->target) {
-            ctx->found = hMon;
-            return FALSE;
+        if (HWND bar = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &abd))) {
+            ctx->bars.emplace_back(bar, hMon);
         }
     }
     return TRUE;
@@ -287,6 +284,7 @@ bool TaskbarManager::InitTapIpc() {
     } else {
         _tapGeneration = 0;
     }
+    _tapPublishedThisSession = false;
     // A recovered IPC layer must be able to report a later failure again.
     _tapIpcFailureLogged = false;
     // Defer actual shared-memory writes to PushTapState() so every update uses the Seqlock protocol.
@@ -362,6 +360,7 @@ void TaskbarManager::ShutdownTapIpc() {
     _tapAttachThreads.clear();
     if (_tapView) { UnmapViewOfFile(_tapView); _tapView = nullptr; }
     if (_tapMap) { CloseHandle(_tapMap); _tapMap = nullptr; }
+    _tapPublishedThisSession = false;
     if (_tapUpdateEvt) { CloseHandle(_tapUpdateEvt); _tapUpdateEvt = nullptr; }
     if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
     if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
@@ -436,15 +435,21 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             fs::path candidate = stageDir / stagedName;
             const fs::path nativeCandidate(NativePath(candidate));
 
+            const std::wstring selfTmpPrefix = std::wstring(L"LeapaperTaskbarTAP_") + hexHash + L".dll." +
+                                               std::to_wstring(GetCurrentProcessId()) + L".";
             for (fs::directory_iterator it(fs::path(NativePath(stageDir)), ec), end; !ec && it != end; it.increment(ec)) {
                 const auto& entry = *it;
                 std::error_code fEc;
                 if (!entry.is_regular_file(fEc) || fEc) continue;
                 const std::wstring fn = entry.path().filename().wstring();
-                if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
+                const auto ext = entry.path().extension();
+                const bool staleDll = (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && ext == L".dll" && fn != stagedName);
+                const bool staleTmp = (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && ext == L".tmp" &&
+                                       fn.rfind(selfTmpPrefix, 0) != 0);
+                if (staleDll || staleTmp) {
                     std::error_code rmEc;
                     fs::remove(fs::path(NativePath(entry.path())), rmEc);
-                    if (rmEc) {
+                    if (rmEc && staleDll) {
                         // Expected while an older Explorer still maps the file, but silent failure
                         // left a directory that never gets reclaimed and no trace at all.
                         AppendLog(L"TaskbarManager: could not remove stale staged DLL " + fn +
@@ -460,8 +465,9 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
                 stageDll = candidate;
             } else if (!isStale()) {
                 ec.clear();
-                wchar_t tmpSuffix[48]{};
-                swprintf_s(tmpSuffix, L".%lu.%llu.tmp",
+                wchar_t tmpSuffix[64]{};
+                swprintf_s(tmpSuffix, L".%lu.%lu.%llu.tmp",
+                           static_cast<unsigned long>(GetCurrentProcessId()),
                            static_cast<unsigned long>(GetCurrentThreadId()),
                            static_cast<unsigned long long>(arg->attachToken));
                 fs::path tmpPath = candidate;
@@ -606,9 +612,9 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, PublishPolicy publ
     const bool alreadyReady = WaitForSingleObject(_tapReadyEvt, 0) == WAIT_OBJECT_0;
 
     // Publish actual monitor styles before the Explorer UI starts the TAP, including on a retry.
-    if (publish == PublishPolicy::Always || _tapGeneration == 0) {
+    if (publish == PublishPolicy::Always || !_tapPublishedThisSession) {
         if (!_taskbars.empty()) RefreshAllAttributes();
-        else if (_tapGeneration == 0) PushTapState({ _config.desktopStyle, !_config.hideTaskbarLine }, false);
+        else if (!_tapPublishedThisSession) PushTapState({ _config.desktopStyle, !_config.hideTaskbarLine }, false);
     }
 
     if (alreadyReady) {
@@ -617,6 +623,8 @@ bool TaskbarManager::EnsureXamlTapAttached(DWORD explorerPid, PublishPolicy publ
             if (_tapLegacyUpdateEvt) { CloseHandle(_tapLegacyUpdateEvt); _tapLegacyUpdateEvt = nullptr; }
             if (_tapPreviousUpdateEvt) { CloseHandle(_tapPreviousUpdateEvt); _tapPreviousUpdateEvt = nullptr; }
         }
+        _tapCtx->consecutiveFailures.store(0, std::memory_order_release);
+        _nextTapRetryTick = 0;
         _tapCtx->tapExplorerPid.store(explorerPid);
         _tapCtx->xamlTapActive.store(true);
         return true;
@@ -718,7 +726,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
         st->restoreAll == nextRestore &&
         st->hostExiting == nextExiting &&
         monitorsMatch &&
-        _tapGeneration > 0) {
+        _tapPublishedThisSession) {
         return;
     }
 
@@ -756,6 +764,7 @@ void TaskbarManager::PushTapState(const Appearance& app, bool restoreAll, bool f
     MemoryBarrier();
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&st->generation), static_cast<LONG>(nextEven));
     _tapGeneration  = nextEven;
+    _tapPublishedThisSession = true;
     if (_tapUpdateEvt) SetEvent(_tapUpdateEvt);
     // Wake a previous version once to let it retire (even when its IPC view was
     // closed during normal exit). It must not receive each live style update.
@@ -1126,7 +1135,8 @@ void CALLBACK TaskbarManager::StartMenuGuardTimerProc(HWND, UINT, UINT_PTR, DWOR
 
     HWND fg = GetForegroundWindow();
     if (!self->_startMenuHwnd && fg && self->IsStartMenuWindow(fg, true)) {
-        self->_startMenuHwnd = fg;
+        HMONITOR startMon = (self->_taskbars.size() <= 1) ? nullptr : MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        self->SetStartMenuOpenState(true, startMon, fg, true);
     }
 
     const bool inGracePeriod = (GetTickCount64() - self->_startOpenedTick) < 350u;
@@ -1285,15 +1295,9 @@ bool TaskbarManager::IsStartMenuVisibleNow() const {
     bool launcherVis = false;
     if (QueryAppVisibilityLauncherOpen(launcherVis)) {
         if (!launcherVis) return false;
-        const bool hwndVisible = _startMenuHwnd && IsStartMenuHwndStillVisible();
-        if (_startMenuHwnd && !hwndVisible) {
-            return false;
-        }
-        HWND fg = GetForegroundWindow();
-        if (fg && IsStartOrShellTransientWindow(fg)) {
-            return true;
-        }
-        return hwndVisible;
+        if (!_startMenuHwnd) return true;
+        if (!IsStartMenuHwndStillVisible()) return false;
+        return true;
     }
 
     HWND candidate = nullptr;
@@ -1362,19 +1366,6 @@ HMONITOR TaskbarManager::QueryStartMenuMonitor() const {
     return MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
 }
 
-HMONITOR TaskbarManager::GetTaskbarMonitor(HWND taskbarHwnd, bool autoHide) const {
-    if (autoHide) {
-        AutoHideMonitorCtx ctx{ taskbarHwnd, nullptr };
-        // EnumDisplayMonitors returns FALSE when the callback stops early after finding a match;
-        // check ctx.found directly instead of the EnumDisplayMonitors return value.
-        EnumDisplayMonitors(nullptr, nullptr, EnumMonitorAutoHideProc, reinterpret_cast<LPARAM>(&ctx));
-        if (ctx.found) {
-            return ctx.found;
-        }
-    }
-    return MonitorFromWindow(taskbarHwnd, MONITOR_DEFAULTTONEAREST);
-}
-
 TaskbarManager::MonitorInfo* TaskbarManager::FindTaskbar(HMONITOR mon) {
     for (auto& info : _taskbars) {
         if (info.monitor == mon) return &info;
@@ -1423,9 +1414,22 @@ void TaskbarManager::ResetState(bool attach) {
     stateData.cbSize = sizeof(stateData);
     const bool autoHide = (SHAppBarMessage(ABM_GETSTATE, &stateData) & ABS_AUTOHIDE) != 0;
 
+    // Collect auto-hide taskbar -> HMONITOR bindings once per ResetState() instead of repeating
+    // EnumDisplayMonitors x 4 ABM_GETAUTOHIDEBAREX RPCs for every taskbar window.
+    AutoHideBarMapCtx autoHideBars;
+    if (autoHide) {
+        EnumDisplayMonitors(nullptr, nullptr, EnumMonitorAutoHideBarsProc, reinterpret_cast<LPARAM>(&autoHideBars));
+    }
+    auto resolveBarMonitor = [&](HWND bar) -> HMONITOR {
+        for (const auto& [ahBar, ahMon] : autoHideBars.bars) {
+            if (ahBar == bar) return ahMon;
+        }
+        return MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
+    };
+
     DWORD xamlExplorerPid = 0;
     if (HWND mainBar = FindExplorerMainTaskbar(&xamlExplorerPid)) {
-        InsertTaskbar(GetTaskbarMonitor(mainBar, autoHide), mainBar);
+        InsertTaskbar(resolveBarMonitor(mainBar), mainBar);
     }
 
     HWND secBar = nullptr;
@@ -1433,7 +1437,7 @@ void TaskbarManager::ResetState(bool attach) {
         DWORD secPid = 0;
         GetWindowThreadProcessId(secBar, &secPid);
         if ((xamlExplorerPid != 0 && secPid == xamlExplorerPid) || IsExplorerWindow(secBar)) {
-            InsertTaskbar(GetTaskbarMonitor(secBar, autoHide), secBar);
+            InsertTaskbar(resolveBarMonitor(secBar), secBar);
         }
     }
 
@@ -1492,13 +1496,22 @@ BOOL CALLBACK TaskbarManager::EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam)
     return TRUE;
 }
 
-void TaskbarManager::ScanMaximizedWindows() {
+bool TaskbarManager::ScanMaximizedWindows() {
+    std::vector<bool> prevHasMax;
+    prevHasMax.reserve(_taskbars.size());
     for (auto& info : _taskbars) {
+        prevHasMax.push_back(!info.maximizedWindows.empty());
         info.maximizedWindows.clear();
     }
+    const bool prevShowingDesktop = _showingDesktop;
     _showingDesktop = false;
     MaxScanContext ctx{ this, false };
     EnumWindows(EnumMaximizedWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    bool changed = (_showingDesktop != prevShowingDesktop);
+    for (size_t i = 0; !changed && i < _taskbars.size(); ++i) {
+        if ((!_taskbars[i].maximizedWindows.empty()) != prevHasMax[i]) changed = true;
+    }
+    return changed;
 }
 
 bool TaskbarManager::IsTrackedUserWindow(HWND hwnd) const {
@@ -1637,10 +1650,12 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
     }
     if (!_config.dynamicMaximized && !_config.dynamicStart) return;
 
-    // Only the maximized-window tracking needs the root window. Resolving it lazily keeps the
-    // Start-only configuration (global SHOW/HIDE/CLOAK/DESTROY hooks) from paying for it per event.
+    // Only the maximized-window tracking needs the root window. Avoid GetAncestor() on already
+    // top-level windows (main.cpp already filters WS_CHILD on non-FOREGROUND/DESTROY events).
     const auto resolveRoot = [hwnd]() {
-        HWND root = (hwnd && IsWindow(hwnd)) ? GetAncestor(hwnd, GA_ROOT) : hwnd;
+        if (!hwnd || !IsWindow(hwnd)) return hwnd;
+        if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) == 0) return hwnd;
+        HWND root = GetAncestor(hwnd, GA_ROOT);
         return root ? root : hwnd;
     };
 
@@ -1664,12 +1679,14 @@ void TaskbarManager::HandleWinEvent(DWORD event, HWND hwnd, LONG idObject, LONG 
         if (_config.dynamicMaximized) {
             const HWND rootHwnd = resolveRoot();
             if (rootHwnd && IsDesktopShellWindow(rootHwnd)) {
-                ScanMaximizedWindows();
-                RefreshAllAttributes(true);
-                ScheduleTransitionReassert();
+                if (ScanMaximizedWindows()) {
+                    RefreshAllAttributes(true);
+                    ScheduleTransitionReassert();
+                }
             } else if (_showingDesktop) {
-                ScanMaximizedWindows();
-                RefreshAllAttributes();
+                if (ScanMaximizedWindows()) {
+                    RefreshAllAttributes();
+                }
             } else {
                 bool changed = PruneInvalidMaximizedWindows();
                 if (rootHwnd && InsertWindow(rootHwnd, false)) {

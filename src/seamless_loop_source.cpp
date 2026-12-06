@@ -144,6 +144,7 @@ public:
         _atEos = false;
         ++_ignoredWrapStarts;
         _clearNextDiscontinuity = true;
+        _trimWrapAudioOverlap = !_isVideo && _hasEmitted;
         _measureCycle0 = false;
         _lastRawPts = -1;
         _cycleOffset = nextOffset;
@@ -153,15 +154,16 @@ public:
     void PrepareExternalStart(bool seeked, LONGLONG offset, LONGLONG requestedAbsolutePos) {
         SrwLockGuard lk(_mtx);
         _paused = false;
-        _atEos = false;
         _clearNextDiscontinuity = false;
-        // Always sync _cycleOffset (including on VT_EMPTY resume) so a stream that was deselected
-        // across earlier wraps (e.g. muted audio) picks up the live cycle offset upon re-selection.
+        _trimWrapAudioOverlap = false;
+        // Always sync _cycleOffset (including on VT_EMPTY resume) so every stream stays aligned.
         _cycleOffset = offset;
         if (seeked) {
+            _atEos = false;
             _pendingExternalSeek = true;
             _pendingTokens.clear();
             _inFlight = 0;
+            _hasEmitted = false;
             _lastEmittedEnd = requestedAbsolutePos;
             _lastRawPts = -1;
             if (offset == 0 && requestedAbsolutePos == 0) {
@@ -179,6 +181,7 @@ public:
         SrwLockGuard lk(_mtx);
         if (_ignoredWrapStarts > 0) --_ignoredWrapStarts;
         _clearNextDiscontinuity = false;
+        _trimWrapAudioOverlap = false;
     }
 
     void DrainPendingRequests();
@@ -270,42 +273,7 @@ public:
         if (*ppSD) (*ppSD)->AddRef();
         return *ppSD ? S_OK : E_UNEXPECTED;
     }
-    STDMETHODIMP RequestSample(IUnknown* pToken) override {
-        ComPtr<IMFMediaStream> inner;
-        bool issueNow = false;
-        {
-            SrwLockGuard lk(_mtx);
-            if (_shutdown) return MF_E_SHUTDOWN;
-            _pendingTokens.emplace_back(pToken);
-            if (!_atEos && _ignoredWrapStarts == 0 && !_pendingExternalSeek && !_paused && _inner) {
-                inner = _inner;
-                ++_inFlight;
-                issueNow = true;
-            }
-        }
-        if (issueNow) {
-            const HRESULT hr = inner->RequestSample(nullptr);
-            if (FAILED(hr)) {
-                SrwLockGuard lk(_mtx);
-                if (_inFlight > 0) --_inFlight;
-                // If an EOS, pause, external seek, or loop wrap raced between unlocking and
-                // RequestSample(), keep the parked token so DrainPendingRequests() fulfills it.
-                if (!_shutdown && (_atEos || _ignoredWrapStarts > 0 || _pendingExternalSeek || _paused ||
-                                   hr == MF_E_INVALIDREQUEST || hr == MF_E_NOTACCEPTING ||
-                                   hr == MF_E_END_OF_STREAM || hr == MF_E_MEDIA_SOURCE_WRONGSTATE)) {
-                    return S_OK;
-                }
-                for (auto it = _pendingTokens.rbegin(); it != _pendingTokens.rend(); ++it) {
-                    if (it->Get() == pToken) {
-                        _pendingTokens.erase(std::next(it).base());
-                        break;
-                    }
-                }
-                return hr;
-            }
-        }
-        return S_OK;
-    }
+    STDMETHODIMP RequestSample(IUnknown* pToken) override;
 
     // IMFAsyncCallback (inner stream event pump)
     STDMETHODIMP GetParameters(DWORD* flags, DWORD* queue) override {
@@ -332,6 +300,8 @@ private:
     int _ignoredWrapStarts = 0;
     bool _pendingExternalSeek = false;
     bool _clearNextDiscontinuity = false;
+    bool _trimWrapAudioOverlap = false;
+    bool _hasEmitted = false;
     bool _measureCycle0 = false;
     bool _hasBounds = false;
     LONGLONG _minPts = 0;
@@ -401,9 +371,26 @@ public:
         // Omitting MF_PD_DURATION tells Media Engine this stream is continuous/unbounded so it
         // never triggers its own EOS drain or seek cycle.
         _publicPd->DeleteItem(MF_PD_DURATION);
-        hr = _inner->BeginGetEvent(this, nullptr);
-        if (FAILED(hr)) return failInit(hr);
+        // Defer _inner->BeginGetEvent() until the caller actually pumps or starts this source so a
+        // cancelled/superseded BeginCreateObject never leaves a COM reference cycle with _inner.
         return S_OK;
+    }
+
+    HRESULT EnsureInnerPumpStarted() {
+        ComPtr<IMFMediaSource> inner;
+        {
+            SrwLockGuard lk(_mtx);
+            if (_shutdown || !_inner) return MF_E_SHUTDOWN;
+            if (_innerPumpStarted) return S_OK;
+            _innerPumpStarted = true;
+            inner = _inner;
+        }
+        const HRESULT hr = inner->BeginGetEvent(this, nullptr);
+        if (FAILED(hr)) {
+            SrwLockGuard lk(_mtx);
+            _innerPumpStarted = false;
+        }
+        return hr;
     }
 
     void OnStreamReachedEos();
@@ -438,6 +425,8 @@ public:
 
     // IMFMediaEventGenerator
     STDMETHODIMP GetEvent(DWORD flags, IMFMediaEvent** ppEvent) override {
+        const HRESULT pumpHr = EnsureInnerPumpStarted();
+        if (FAILED(pumpHr)) return pumpHr;
         ComPtr<IMFMediaEventQueue> eq;
         {
             SrwLockGuard lk(_mtx);
@@ -447,6 +436,8 @@ public:
         return eq ? eq->GetEvent(flags, ppEvent) : MF_E_SHUTDOWN;
     }
     STDMETHODIMP BeginGetEvent(IMFAsyncCallback* cb, IUnknown* state) override {
+        const HRESULT pumpHr = EnsureInnerPumpStarted();
+        if (FAILED(pumpHr)) return pumpHr;
         ComPtr<IMFMediaEventQueue> eq;
         {
             SrwLockGuard lk(_mtx);
@@ -513,6 +504,8 @@ public:
     }
 
     HRESULT ExecuteExternalStart(IMFPresentationDescriptor* pPD, const GUID& timeFormat, const PROPVARIANT* pStartPos) {
+        const HRESULT pumpHr = EnsureInnerPumpStarted();
+        if (FAILED(pumpHr)) return pumpHr;
         ComPtr<IMFMediaSource> inner;
         ComPtr<IMFPresentationDescriptor> innerPd;
         PROPVARIANT mappedPos{};
@@ -522,9 +515,8 @@ public:
             SrwLockGuard lk(_mtx);
             if (_shutdown || !_inner || !_innerPd) return MF_E_SHUTDOWN;
             inner = _inner;
-            _videoWaitingForAudio.store(false, std::memory_order_release);
 
-            // Mirror caller's stream selections (e.g. mute/unmute via ApplyStreamSelections).
+            // Mirror caller's stream selections.
             DWORD count = 0;
             if (pPD && SUCCEEDED(pPD->GetStreamDescriptorCount(&count))) {
                 for (DWORD i = 0; i < count; ++i) {
@@ -545,10 +537,16 @@ public:
             const bool isResume = (!pStartPos || pStartPos->vt == VT_EMPTY);
             if (isResume) {
                 _externalStartOffset = _cycleIndex * _cycleDuration;
-                for (auto& s : _streams) s->PrepareExternalStart(false, _externalStartOffset, 0);
+                bool videoStillAtEos = false;
+                for (auto& s : _streams) {
+                    s->PrepareExternalStart(false, _externalStartOffset, 0);
+                    if (s->IsSelected() && s->IsVideo() && s->IsAtEos()) videoStillAtEos = true;
+                }
+                _videoWaitingForAudio.store(videoStillAtEos, std::memory_order_release);
             } else if (pStartPos->vt == VT_I8) {
-                // Map an absolute presentation-clock position (e.g. 35s during an unmute on a 10s
-                // clip) back into [0, cycleDuration) so the inner demuxer never seeks past EOF.
+                _videoWaitingForAudio.store(false, std::memory_order_release);
+                // Map an absolute presentation-clock position back into [0, cycleDuration) so the
+                // inner demuxer never seeks past EOF.
                 const LONGLONG reqPos = std::max<LONGLONG>(0, pStartPos->hVal.QuadPart);
                 const LONGLONG dur = _cycleDuration > 0 ? _cycleDuration : _pdDuration;
                 LONGLONG innerPos = reqPos;
@@ -588,6 +586,7 @@ public:
         {
             SrwLockGuard lk(_mtx);
             if (_shutdown) return MF_E_SHUTDOWN;
+            _pendingExternalStart.Clear();
             for (auto& s : _streams) s->SetPaused(true);
             inner = _inner;
         }
@@ -812,6 +811,7 @@ private:
     LONG _ref = 1;
     SrwLock _mtx;
     bool _shutdown = false;
+    bool _innerPumpStarted = false;
     int _ignoredWrapStarts = 0;
     PendingExternalStart _pendingExternalStart;
     std::atomic<bool> _videoWaitingForAudio{ false };
@@ -846,6 +846,50 @@ void LoopingMediaStream::AttachInner(IMFMediaStream* inner) {
     if (inner) inner->BeginGetEvent(this, inner);
 }
 
+STDMETHODIMP LoopingMediaStream::RequestSample(IUnknown* pToken) {
+    ComPtr<IMFMediaStream> inner;
+    bool issueNow = false;
+    {
+        SrwLockGuard lk(_mtx);
+        if (_shutdown) return MF_E_SHUTDOWN;
+        _pendingTokens.emplace_back(pToken);
+        if (!_atEos && _ignoredWrapStarts == 0 && !_pendingExternalSeek && !_paused && _inner) {
+            inner = _inner;
+            ++_inFlight;
+            issueNow = true;
+        }
+    }
+    if (issueNow) {
+        const HRESULT hr = inner->RequestSample(nullptr);
+        if (FAILED(hr)) {
+            ComPtr<LoopingMediaSource> parentForEos;
+            {
+                SrwLockGuard lk(_mtx);
+                if (_inFlight > 0) --_inFlight;
+                if (!_shutdown && hr == MF_E_END_OF_STREAM && _ignoredWrapStarts == 0 && !_pendingExternalSeek) {
+                    _atEos = true;
+                    _inFlight = 0;
+                    parentForEos = _parent;
+                } else if (!_shutdown && (_atEos || _ignoredWrapStarts > 0 || _pendingExternalSeek || _paused ||
+                                          hr == MF_E_INVALIDREQUEST || hr == MF_E_NOTACCEPTING ||
+                                          hr == MF_E_END_OF_STREAM || hr == MF_E_MEDIA_SOURCE_WRONGSTATE)) {
+                    return S_OK;
+                } else {
+                    for (auto it = _pendingTokens.rbegin(); it != _pendingTokens.rend(); ++it) {
+                        if (it->Get() == pToken) {
+                            _pendingTokens.erase(std::next(it).base());
+                            break;
+                        }
+                    }
+                    return hr;
+                }
+            }
+            if (parentForEos) parentForEos->OnStreamReachedEos();
+        }
+    }
+    return S_OK;
+}
+
 void LoopingMediaStream::DrainPendingRequests() {
     ComPtr<IMFMediaStream> inner;
     int toIssue = 0;
@@ -859,14 +903,22 @@ void LoopingMediaStream::DrainPendingRequests() {
             inner = _inner;
         }
     }
+    ComPtr<LoopingMediaSource> parentForEos;
     for (int i = 0; i < toIssue; ++i) {
-        if (FAILED(inner->RequestSample(nullptr))) {
+        const HRESULT hr = inner->RequestSample(nullptr);
+        if (FAILED(hr)) {
             SrwLockGuard lk(_mtx);
             const int unissued = toIssue - i;
             _inFlight = (_inFlight > unissued) ? (_inFlight - unissued) : 0;
+            if (!_shutdown && hr == MF_E_END_OF_STREAM && _ignoredWrapStarts == 0 && !_pendingExternalSeek) {
+                _atEos = true;
+                _inFlight = 0;
+                parentForEos = _parent;
+            }
             break;
         }
     }
+    if (parentForEos) parentForEos->OnStreamReachedEos();
 }
 
 STDMETHODIMP LoopingMediaStream::Invoke(IMFAsyncResult* pRes) {
@@ -952,25 +1004,28 @@ STDMETHODIMP LoopingMediaStream::Invoke(IMFAsyncResult* pRes) {
                             sample->DeleteItem(MFSampleExtension_Discontinuity);
                         }
                         const LONGLONG outTs = hasTs ? (ts + _cycleOffset) : _lastEmittedEnd;
-                        if (hasTs && !_isVideo && _cycleOffset > 0 && outTs + dur <= _lastEmittedEnd) {
-                            // Skip tiny AAC tail overlap from the previous cycle to avoid audio clicks
-                            // or SAR timestamp rejection while staying locked to video cycle cadence.
+                        if (hasTs && _trimWrapAudioOverlap && outTs < _lastEmittedEnd) {
+                            // Drop only the tiny AAC tail overlap immediately after a loop wrap so
+                            // SAR never sees backwards timestamps, then emit all subsequent samples
+                            // at exact ts + _cycleOffset (no cumulative 44.1 kHz drift or whole-cycle shift).
                             dropAudioOverlap = true;
                         } else {
                             if (hasTs) {
-                                const LONGLONG finalTs = (!_isVideo && outTs < _lastEmittedEnd) ? _lastEmittedEnd : outTs;
-                                const LONGLONG shift = finalTs - ts;
-                                if (shift != 0) {
-                                    sample->SetSampleTime(finalTs);
+                                _trimWrapAudioOverlap = false;
+                                if (_cycleOffset != 0) {
+                                    sample->SetSampleTime(outTs);
                                     UINT64 dts = 0;
                                     if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &dts))) {
-                                        const LONGLONG newDts = static_cast<LONGLONG>(dts) + shift;
+                                        const LONGLONG newDts = static_cast<LONGLONG>(dts) + _cycleOffset;
                                         if (newDts >= 0) {
                                             sample->SetUINT64(MFSampleExtension_DecodeTimestamp, static_cast<UINT64>(newDts));
                                         }
                                     }
                                 }
-                                if (finalTs + dur > _lastEmittedEnd) _lastEmittedEnd = finalTs + dur;
+                                if (!_hasEmitted || outTs + dur > _lastEmittedEnd) {
+                                    _lastEmittedEnd = outTs + dur;
+                                    _hasEmitted = true;
+                                }
                             }
                             if (!_pendingTokens.empty()) {
                                 token = std::move(_pendingTokens.front());
@@ -998,7 +1053,7 @@ STDMETHODIMP LoopingMediaStream::Invoke(IMFAsyncResult* pRes) {
     } else if (met == MEEndOfStream) {
         {
             SrwLockGuard lk(_mtx);
-            if (_ignoredWrapStarts == 0) {
+            if (_ignoredWrapStarts == 0 && !_pendingExternalSeek) {
                 _atEos = true;
                 _inFlight = 0;
                 parentForEos = _parent;
@@ -1011,8 +1066,8 @@ STDMETHODIMP LoopingMediaStream::Invoke(IMFAsyncResult* pRes) {
         ComPtr<IMFMediaEventQueue> eq;
         {
             SrwLockGuard lk(_mtx);
-            _atEos = false;
             if (_ignoredWrapStarts > 0) {
+                _atEos = false;
                 --_ignoredWrapStarts;
                 swallowed = true;
                 if (FAILED(status)) {
@@ -1023,10 +1078,13 @@ STDMETHODIMP LoopingMediaStream::Invoke(IMFAsyncResult* pRes) {
                     parentForWrapProgress = _parent;
                 }
             } else {
+                if (met == MEStreamSeeked || _pendingExternalSeek) {
+                    _atEos = false;
+                }
                 _pendingExternalSeek = false;
                 offset = _cycleOffset;
                 eq = _events;
-                if (SUCCEEDED(status)) drainNow = true;
+                if (SUCCEEDED(status) && !_atEos) drainNow = true;
             }
         }
         if (wrapFailed && eq) {
@@ -1181,14 +1239,12 @@ void LoopingMediaSource::OnStreamReachedEos() {
 class SeamlessLoopExtension final : public ISeamlessLoopExtension {
 public:
     void SetEnabled(bool enabled, uint32_t loadGen) noexcept override {
+        _wrappedGen.store(0, std::memory_order_release);
         _activeGen.store(loadGen, std::memory_order_release);
         _enabled.store(enabled, std::memory_order_release);
     }
     bool WasWrappedForLoad(uint32_t loadGen) const noexcept override {
         return loadGen != 0 && _wrappedGen.load(std::memory_order_acquire) == loadGen;
-    }
-    void ResetLastLoadFlag() noexcept override {
-        _wrappedGen.store(0, std::memory_order_release);
     }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {

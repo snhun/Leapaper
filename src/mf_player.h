@@ -75,7 +75,6 @@ private:
     bool RebuildPipeline(HWND hostHwnd);
     bool TryRestartPlayback();
     void TearDown();
-    void SyncAudioStreamSelection();
     void ArmLoopMarker();
     void CancelLoopMarker();
     void MaybeStartBorderCropProbe();

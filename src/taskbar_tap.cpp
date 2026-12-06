@@ -50,6 +50,7 @@ std::atomic<bool> g_initStarted{ false };
 // late release from a previous site can never clear the claim a newer site has taken over.
 std::atomic<uintptr_t> g_siteOwner{ 0 };
 std::atomic<bool> g_siteReady{ false };
+std::atomic<bool> g_readyEventSignaled{ false };
 std::atomic<uint64_t> g_selfTapHash{ 0 };
 leapaper::SrwLock g_readyEvtMtx;
 HANDLE g_readyEvtHandle = nullptr;
@@ -628,24 +629,6 @@ static ComPtr<WUC::ICompositionBrush> CreateFreshBlurBrush(
     return outBrush;
 }
 
-static bool IsInsideHoverFlyout(WUX::IDependencyObject* obj, WUXM::IVisualTreeHelperStatics* vth) {
-    if (!obj || !vth) return false;
-    ComPtr<WUX::IDependencyObject> cur = obj;
-    for (int depth = 0; depth < 16 && cur; ++depth) {
-        ComPtr<WUX::IDependencyObject> parent;
-        if (FAILED(vth->GetParent(cur.Get(), &parent)) || !parent) break;
-        HSTRING hClass = nullptr;
-        if (SUCCEEDED(parent->GetRuntimeClassName(&hClass)) && hClass) {
-            const wchar_t* name = WindowsGetStringRawBuffer(hClass, nullptr);
-            bool flyout = (name && wcsstr(name, L"HoverFlyout") != nullptr);
-            WindowsDeleteString(hClass);
-            if (flyout) return true;
-        }
-        cur = parent;
-    }
-    return false;
-}
-
 class LeapaperTapSite final : public IObjectWithSite, public IVisualTreeServiceCallback2 {
 public:
     LeapaperTapSite() { ++g_moduleRefs; }
@@ -921,17 +904,7 @@ public:
                             }
                         }
                     }
-                    for (auto hit = _handleToKey.begin(); hit != _handleToKey.end(); ) {
-                        const InstanceHandle k = hit->second;
-                        if (k == targetKey ||
-                            (_fills.find(k) == _fills.end() &&
-                             _strokes.find(k) == _strokes.end() &&
-                             _themeRoots.find(k) == _themeRoots.end())) {
-                            hit = _handleToKey.erase(hit);
-                        } else {
-                            ++hit;
-                        }
-                    }
+                    PruneOrphanedHandleMappingsLocked(targetKey);
                 }
             }
             if (!localDrops.fills.empty() || !localDrops.strokes.empty() || !localDrops.roots.empty()) {
@@ -964,7 +937,6 @@ public:
              wcscmp(element.Name, L"BackgroundStroke") == 0);
         const bool interestingType = !element.Type ||
             wcsstr(element.Type, L"DesktopWindowXamlSource") != nullptr ||
-            wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
             wcsstr(element.Type, L"TaskbarBackground") != nullptr;
         if (!pendingIslandHwnd && !interestingName && !interestingType) return S_OK;
 
@@ -1001,7 +973,7 @@ public:
                     RegisterThemeRoot(rootDep.Get(), element.Handle, islandHwnd, tbHwnd, monId, false);
                     WalkSubtree(rootDep.Get(), vth, 0, tbHwnd, monId);
                     if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
-                        PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                        PostApplyNormalCoalesced(GetCurrentThreadId(), uiHwnd);
                     }
                 }
             } else if (islandHwnd) {
@@ -1028,17 +1000,16 @@ public:
                 RegisterThemeRoot(depObj.Get(), element.Handle, pendingIslandHwnd, tbHwnd, monId, false);
                 WalkSubtree(depObj.Get(), vth, 0, tbHwnd, monId);
                 if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
-                    PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                    PostApplyNormalCoalesced(GetCurrentThreadId(), uiHwnd);
                 }
                 return S_OK;
             }
             const bool isContainer = element.Type &&
-                (wcsstr(element.Type, L"TaskbarFrame") != nullptr ||
-                 wcsstr(element.Type, L"TaskbarBackground") != nullptr);
+                wcsstr(element.Type, L"TaskbarBackground") != nullptr;
             if (isContainer) {
                 WalkSubtree(depObj.Get(), vth, 0, 0, 0);
                 if (HWND uiHwnd = EnsureUiWindowForCurrentThread()) {
-                    PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+                    PostApplyNormalCoalesced(GetCurrentThreadId(), uiHwnd);
                 }
             } else {
                 TryRegisterElement(depObj.Get(), element.Handle, vth, 0, 0, true);
@@ -1056,9 +1027,16 @@ public:
         // restore everything in kMsgDestroyDispatch / kApplyDestroyOnly). A kApplyNormal or
         // busy-retry timer still queued ahead of that teardown would otherwise re-apply overrides
         // a moment before they are restored, i.e. needless XAML writes into a tree being detached.
-        if (mode == kApplyNormal &&
-            (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire))) {
-            return;
+        if (mode == kApplyNormal) {
+            // Clear coalescing latch BEFORE reading shared state so any update arriving after this
+            // point queues one fresh apply pass.
+            {
+                leapaper::SrwLockGuard lock(_mtx);
+                if (auto it = _applyPending.find(tid); it != _applyPending.end()) it->second = false;
+            }
+            if (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire)) {
+                return;
+            }
         }
         leapaper::TapSharedState st{};
         const auto state = mode == kApplyNormal ? ReadSharedStateEx(st) : ReadResult::Unavailable;
@@ -1111,8 +1089,6 @@ public:
         auto factories = GetUiFactoriesForCurrentThread();
         if (!factories) return;
 
-        SmallMap<InstanceHandle, uint64_t> rootMonitorMap;
-        SmallMap<InstanceHandle, uint64_t> rootTaskbarMap;
         for (const auto& entry : rootsRef) {
             if (entry->islandHwnd && (st.forceNonce != entry->lastForceNonce || entry->monitorId == 0 || entry->taskbarHwnd == 0)) {
                 uint64_t refreshedTb = 0;
@@ -1121,16 +1097,15 @@ public:
                 if (refreshedTb != 0) entry->taskbarHwnd = refreshedTb;
                 if (refreshedMon != 0) entry->monitorId = refreshedMon;
             }
-            if (entry->taskbarHwnd != 0) rootTaskbarMap[entry->key] = entry->taskbarHwnd;
-            if (entry->monitorId != 0)   rootMonitorMap[entry->key] = entry->monitorId;
         }
         auto syncTargetIds = [&](auto& entry) {
             if (entry->themeRootKey != 0) {
-                if (auto tit = rootTaskbarMap.find(entry->themeRootKey); tit != rootTaskbarMap.end()) {
-                    entry->taskbarHwnd = tit->second;
-                }
-                if (auto mit = rootMonitorMap.find(entry->themeRootKey); mit != rootMonitorMap.end()) {
-                    entry->monitorId = mit->second;
+                for (const auto& root : rootsRef) {
+                    if (root->key == entry->themeRootKey) {
+                        if (root->taskbarHwnd != 0) entry->taskbarHwnd = root->taskbarHwnd;
+                        if (root->monitorId != 0) entry->monitorId = root->monitorId;
+                        break;
+                    }
                 }
             }
         };
@@ -1215,16 +1190,7 @@ public:
                     _strokes.erase(it);
                 }
             }
-            for (auto it = _handleToKey.begin(); it != _handleToKey.end(); ) {
-                const InstanceHandle k = it->second;
-                if (_fills.find(k) == _fills.end() &&
-                    _strokes.find(k) == _strokes.end() &&
-                    _themeRoots.find(k) == _themeRoots.end()) {
-                    it = _handleToKey.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            PruneOrphanedHandleMappingsLocked();
         }
         for (auto& f : droppedDeadFills) {
             if (f) ResetFillResources(*f, factories.get(), true, false);
@@ -1242,10 +1208,12 @@ public:
         }
         if (g_readyEvtHandle) {
             SetEvent(g_readyEvtHandle);
+            g_readyEventSignaled.store(true, std::memory_order_release);
         }
     }
 
     static void ResetReadyEventLocked() {
+        g_readyEventSignaled.store(false, std::memory_order_release);
         if (g_readyEvtHandle) {
             ResetEvent(g_readyEvtHandle);
             CloseHandle(g_readyEvtHandle);
@@ -1410,9 +1378,46 @@ private:
     std::shared_ptr<UiThreadFactories> GetUiFactoriesForCurrentThread() {
         const DWORD tid = GetCurrentThreadId();
         leapaper::SrwLockGuard lock(_mtx);
-        auto& ptr = _uiFactories[tid];
-        if (!ptr) ptr = std::make_shared<UiThreadFactories>();
-        return ptr;
+        if (auto it = _uiFactories.find(tid); it != _uiFactories.end() && it->second) {
+            return it->second;
+        }
+        auto created = std::make_shared<UiThreadFactories>();
+        // Only cache STA-affine WinRT factories for threads with a tracked dispatch window whose
+        // WM_NCDESTROY / CleanupThreadEntriesOnUiThread guarantees same-thread release. Probes on
+        // unrelated Explorer XAML threads get a temporary instance released before returning.
+        if (_uiWindows.find(tid) != _uiWindows.end()) {
+            _uiFactories[tid] = created;
+        }
+        return created;
+    }
+
+    void PruneOrphanedHandleMappingsLocked(InstanceHandle forceEraseKey = 0) {
+        for (auto it = _handleToKey.begin(); it != _handleToKey.end(); ) {
+            const InstanceHandle k = it->second;
+            if ((forceEraseKey != 0 && k == forceEraseKey) ||
+                (_fills.find(k) == _fills.end() &&
+                 _strokes.find(k) == _strokes.end() &&
+                 _themeRoots.find(k) == _themeRoots.end())) {
+                it = _handleToKey.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void PostApplyNormalCoalesced(DWORD tid, HWND uiHwnd) {
+        if (!uiHwnd) return;
+        {
+            leapaper::SrwLockGuard lock(_mtx);
+            if (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire)) return;
+            bool& pending = _applyPending[tid];
+            if (pending) return;
+            pending = true;
+        }
+        if (!PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0)) {
+            leapaper::SrwLockGuard lock(_mtx);
+            if (auto it = _applyPending.find(tid); it != _applyPending.end()) it->second = false;
+        }
     }
 
     void DrainPendingDropsOnUiThread(DWORD tid) {
@@ -1487,16 +1492,10 @@ private:
             if (auto sit = _lastLivenessSweepTick.find(tid); sit != _lastLivenessSweepTick.end()) {
                 _lastLivenessSweepTick.erase(sit);
             }
-            for (auto hit = _handleToKey.begin(); hit != _handleToKey.end(); ) {
-                const InstanceHandle k = hit->second;
-                if (_fills.find(k) == _fills.end() &&
-                    _strokes.find(k) == _strokes.end() &&
-                    _themeRoots.find(k) == _themeRoots.end()) {
-                    hit = _handleToKey.erase(hit);
-                } else {
-                    ++hit;
-                }
+            if (auto ait = _applyPending.find(tid); ait != _applyPending.end()) {
+                _applyPending.erase(ait);
             }
+            PruneOrphanedHandleMappingsLocked();
         }
         RestoreDroppedEntries(drops, factoriesToDrop.get(), allowXamlWrites);
         RestoreDroppedEntries(pendingDrops, factoriesToDrop.get(), allowXamlWrites);
@@ -1872,8 +1871,9 @@ private:
         InstanceHandle key = unk ? reinterpret_cast<InstanceHandle>(unk.Get()) : diagHandle;
         if (key == 0) return;
 
-        // Fast path: skip WinRT ancestor walks (IsInsideHoverFlyout + 32-level GetParent) when this
-        // element is already tracked on this UI thread with resolved target IDs.
+        // Fast path: skip the 32-level WinRT ancestor walk when this element is already tracked on
+        // this UI thread with resolved target IDs.
+        bool alreadyReady = false;
         {
             leapaper::SrwLockGuard lock(_mtx);
             if (_detaching.load(std::memory_order_acquire) || _retired.load(std::memory_order_acquire) ||
@@ -1894,33 +1894,36 @@ private:
                 if (diagHandle != 0) _handleToKey[diagHandle] = key;
                 return true;
             };
-            const bool alreadyReady = isFill ? tryFastUpdate(_fills) : tryFastUpdate(_strokes);
-            if (alreadyReady) {
-                if (postApply) PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
-                return;
-            }
+            alreadyReady = isFill ? tryFastUpdate(_fills) : tryFastUpdate(_strokes);
         }
-
-        if (IsInsideHoverFlyout(depObj, vth)) return;
+        if (alreadyReady) {
+            if (postApply) PostApplyNormalCoalesced(tid, uiHwnd);
+            return;
+        }
 
         InstanceHandle rootKey = 0;
         bool hasTaskbarAncestor = (taskbarHwnd != 0 || monitorId != 0);
         if (vth) {
+            // Single upward walk: reject HoverFlyout descendants, verify a taskbar ancestor, and
+            // locate the topmost IFrameworkElement2 theme root in one pass.
             ComPtr<WUX::IDependencyObject> cur = depObj;
             ComPtr<WUX::IDependencyObject> topRoot;
             for (int depth = 0; depth < 32 && cur; ++depth) {
                 ComPtr<WUX::IDependencyObject> up;
                 if (FAILED(vth->GetParent(cur.Get(), &up)) || !up) break;
-                if (!hasTaskbarAncestor) {
+                if (depth < 16 || !hasTaskbarAncestor) {
                     HSTRING hClass = nullptr;
                     if (SUCCEEDED(up->GetRuntimeClassName(&hClass)) && hClass) {
                         const wchar_t* cls = WindowsGetStringRawBuffer(hClass, nullptr);
-                        if (cls && (wcsstr(cls, L"TaskbarFrame") != nullptr ||
-                                    wcsstr(cls, L"TaskbarBackground") != nullptr ||
-                                    wcsstr(cls, L"Taskbar.") != nullptr)) {
+                        const bool isHoverFlyout = (depth < 16 && cls && wcsstr(cls, L"HoverFlyout") != nullptr);
+                        if (!isHoverFlyout && !hasTaskbarAncestor && cls &&
+                            (wcsstr(cls, L"TaskbarFrame") != nullptr ||
+                             wcsstr(cls, L"TaskbarBackground") != nullptr ||
+                             wcsstr(cls, L"Taskbar.") != nullptr)) {
                             hasTaskbarAncestor = true;
                         }
                         WindowsDeleteString(hClass);
+                        if (isHoverFlyout) return;
                     }
                 }
                 ComPtr<WUX::IFrameworkElement2> fe2Check;
@@ -1988,7 +1991,7 @@ private:
             ? upsertEntry(_fills, [&](FillEntry& e) { e.fillUi = ui; })
             : upsertEntry(_strokes, [&](StrokeEntry& e) { e.ui = ui; });
         if (registered && postApply) {
-            PostMessageW(uiHwnd, kMsgApplyTapState, kApplyNormal, 0);
+            PostApplyNormalCoalesced(tid, uiHwnd);
         }
     }
 
@@ -2191,6 +2194,17 @@ private:
         const WUX::ElementTheme wantTheme = (targetIconStyle == static_cast<int>(leapaper::TAP_ICON_LIGHT))
             ? WUX::ElementTheme_Dark : WUX::ElementTheme_Light;
         const bool changed = !entry.originalTheme.changed || entry.lastAppliedIconStyle != targetIconStyle;
+        // On a forced reassert where RequestedTheme is still our override, skip the WinRT write so
+        // unchanged monitors do not trigger a full XAML theme-resource cascade on Explorer's UI thread.
+        if (!changed && !st.hostExiting && !st.restoreAll) {
+            WUX::ElementTheme curTheme = WUX::ElementTheme_Default;
+            const HRESULT readHr = entry.fe2->get_RequestedTheme(&curTheme);
+            if (SUCCEEDED(readHr) && curTheme == wantTheme) {
+                entry.lastForceNonce = st.forceNonce;
+                return true;
+            }
+            if (IsDeadObjectHr(readHr)) return false;
+        }
         auto* prop = factories.GetRequestedThemeProp();
         if (!prop) return true;
         const HRESULT capHr = entry.originalTheme.Capture(entry.depObj.Get(), prop, factories);
@@ -2378,6 +2392,15 @@ private:
         const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
         if (!forced && !st.hostExiting && !st.restoreAll && entry.lastWantShow == wantShow) return true;
         entry.lastSeenTick = GetTickCount64();
+        if (forced && !st.hostExiting && !st.restoreAll && entry.lastWantShow == wantShow && wantShow == 0) {
+            double curOpacity = 1.0;
+            const HRESULT readHr = entry.ui->get_Opacity(&curOpacity);
+            if (SUCCEEDED(readHr) && curOpacity < 0.01) {
+                entry.lastForceNonce = st.forceNonce;
+                return true;
+            }
+            if (IsDeadObjectHr(readHr)) return false;
+        }
         const HRESULT hr = wantShow ? entry.originalOpacity.Restore()
             : ApplyOpacity(entry.ui.Get(), entry.originalOpacity, factories, 0.0);
         if (SUCCEEDED(hr)) {
@@ -2737,6 +2760,7 @@ private:
     SmallMap<DWORD, PendingDrops> _pendingDrops;
     SmallMap<DWORD, std::shared_ptr<UiThreadFactories>> _uiFactories;
     SmallMap<DWORD, uint64_t> _lastLivenessSweepTick;
+    SmallMap<DWORD, bool> _applyPending;
 
     leapaper::SrwLock _ipcMtx;
     HANDLE _ipcMap = nullptr;
@@ -2963,11 +2987,13 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
 }
 
 static void StartTapInitOnce() {
-    if (g_siteReady.load()) {
-        LeapaperTapSite::SignalReadyEvent();
+    if (g_siteReady.load(std::memory_order_acquire)) {
+        if (!g_readyEventSignaled.load(std::memory_order_acquire)) {
+            LeapaperTapSite::SignalReadyEvent();
+        }
         return;
     }
-    if (g_initStarted.exchange(true)) return;
+    if (g_initStarted.load(std::memory_order_acquire) || g_initStarted.exchange(true)) return;
     HMODULE hPinned = nullptr;
     GetModuleHandleExW(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

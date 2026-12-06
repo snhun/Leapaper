@@ -477,8 +477,10 @@ static bool IsDesktopFocusWindow(HWND hwnd, HWND desktopTop) {
 static bool IsValidOccludingCandidate(HWND hwnd, wchar_t* outCls, int outClsCap) {
     if (IsShellOrDesktopWindow(hwnd, outCls, outClsCap)) return false;
     if (wcscmp(outCls, L"ApplicationFrameWindow") == 0 && GetWindowTextLengthW(hwnd) == 0) return false;
-    if (IsIgnoredOverlayProcess(hwnd, outCls)) return false;
+    // Check DWM cloaking before OpenProcess/QueryFullProcessImageNameW so cloaked UWP or
+    // other-virtual-desktop windows are rejected cheaply without process-name lookups.
     if (IsWindowCloakedAttr(hwnd)) return false;
+    if (IsIgnoredOverlayProcess(hwnd, outCls)) return false;
     return true;
 }
 
@@ -491,52 +493,53 @@ struct CombinedOcclusionCtx {
     bool occluded = false;
 };
 
-static BOOL CALLBACK EnumCombinedOcclusionProc(HWND hwnd, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<CombinedOcclusionCtx*>(lParam);
-    // EnumWindows walks top-to-bottom Z-order: anything behind desktopTop (e.g. during Show Desktop)
-    // is obscured by the Desktop itself and cannot cover the wallpaper.
-    if (ctx->desktopTop && hwnd == ctx->desktopTop) return FALSE;
-    if (hwnd == ctx->hostHwnd || hwnd == ctx->settingsHwnd) return TRUE;
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+static bool IsWindowOccludingDesktop(HWND hwnd, const CombinedOcclusionCtx& ctx) {
+    if (!hwnd || hwnd == ctx.hostHwnd || hwnd == ctx.settingsHwnd) return false;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
 
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return TRUE;
-    if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
-    if (IsZeroAlphaLayeredWindow(hwnd, ex)) return TRUE;
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) return false;
+    if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return false;
+    if (IsZeroAlphaLayeredWindow(hwnd, ex)) return false;
 
     // Fast path for maximized windows before monitor/DWM IPC
-    if (ctx->checkMaximized && IsZoomed(hwnd) != FALSE) {
+    if (ctx.checkMaximized && IsZoomed(hwnd) != FALSE) {
         RECT zRc{};
         if (GetWindowRect(hwnd, &zRc) && (zRc.right - zRc.left) >= 200 && (zRc.bottom - zRc.top) >= 150) {
             wchar_t cls[64]{};
-            if (IsValidOccludingCandidate(hwnd, cls, 64)) {
-                ctx->occluded = true;
-                return FALSE;
-            }
+            if (IsValidOccludingCandidate(hwnd, cls, 64)) return true;
         }
-        return TRUE;
+        return false;
     }
 
     RECT rawRc{};
     if (!GetWindowRect(hwnd, &rawRc) || (rawRc.right - rawRc.left) < 400 || (rawRc.bottom - rawRc.top) < 300) {
-        return TRUE;
+        return false;
     }
 
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+    if (!GetMonitorInfoW(mon, &mi)) return false;
 
-    const bool maybeFs  = ctx->checkFullscreen && (ComputeOverlapRatio(rawRc, mi.rcMonitor) >= 0.95);
-    const bool maybeMax = ctx->checkMaximized  && (ComputeOverlapRatio(rawRc, mi.rcWork) >= 0.90);
-    if (!maybeFs && !maybeMax) return TRUE;
+    const bool maybeFs  = ctx.checkFullscreen && (ComputeOverlapRatio(rawRc, mi.rcMonitor) >= 0.95);
+    const bool maybeMax = ctx.checkMaximized  && (ComputeOverlapRatio(rawRc, mi.rcWork) >= 0.90);
+    if (!maybeFs && !maybeMax) return false;
 
     wchar_t cls[64]{};
-    if (!IsValidOccludingCandidate(hwnd, cls, 64)) return TRUE;
+    if (!IsValidOccludingCandidate(hwnd, cls, 64)) return false;
 
     RECT winRc = GetVisualWindowRect(hwnd);
-    if ((maybeFs  && ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98) ||
-        (maybeMax && ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95)) {
+    return (maybeFs  && ComputeOverlapRatio(winRc, mi.rcMonitor) >= 0.98) ||
+           (maybeMax && ComputeOverlapRatio(winRc, mi.rcWork) >= 0.95);
+}
+
+static BOOL CALLBACK EnumCombinedOcclusionProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<CombinedOcclusionCtx*>(lParam);
+    // EnumWindows walks top-to-bottom Z-order: anything behind desktopTop (e.g. during Show Desktop)
+    // is obscured by the Desktop itself and cannot cover the wallpaper.
+    if (ctx->desktopTop && hwnd == ctx->desktopTop) return FALSE;
+    if (IsWindowOccludingDesktop(hwnd, *ctx)) {
         ctx->occluded = true;
         return FALSE;
     }
@@ -565,6 +568,13 @@ bool IsDesktopOccluded(HWND hostHwnd, HWND settingsHwnd, bool checkFullscreen, b
     }
 
     CombinedOcclusionCtx ctx{ hostHwnd, settingsHwnd, desktopTop, effCheckFs, checkMaximized, false };
+    // O(1) fast path: when a non-desktop app is in the foreground, test its top-level root first
+    // before enumerating all 100-300+ top-level windows via EnumWindows.
+    if (fg && !desktopFocused) {
+        HWND fgRoot = GetAncestor(fg, GA_ROOT);
+        if (!fgRoot) fgRoot = fg;
+        if (IsWindowOccludingDesktop(fgRoot, ctx)) return true;
+    }
     EnumWindows(EnumCombinedOcclusionProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.occluded;
 }

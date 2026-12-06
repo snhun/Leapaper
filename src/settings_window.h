@@ -69,7 +69,7 @@ private:
 
     void LayoutAllControls();   // recompute metrics for the current text/DPI, then apply them
     void RebuildLayout();
-    void ApplyPlacements();     // scroll offset only: no text measuring, no GDI object churn
+    void ApplyPlacements(bool positionOnly = false);     // scroll offset only: no text measuring, no GDI object churn
     bool UpdateScrollMetrics(bool clampPosition = true);
     void CloseOpenCombos() const;
     // The cached plan no longer matches the current text/DPI; the next LayoutAllControls() rebuilds it.
@@ -87,7 +87,7 @@ private:
     void UpdateOptimizeButton();  // label and enabled state follow the library job
     void UpdateMuteLabel();     // the audio switch names its own state (静音 / 音量)
     void UpdateTaskbarControlStates();
-    void PaintCards(HDC hdc);
+    void PaintCards(HDC hdc, const RECT* paintRect = nullptr);
     void DrawCheckboxOverlay(HDC hdc, HWND hwnd, const RECT& rc, UINT itemState);
     // The field outline pens are built with the theme (RebuildThemeBrushes), so painting allocates
     // no GDI objects.

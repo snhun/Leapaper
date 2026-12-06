@@ -611,8 +611,8 @@ void SettingsWindow::ScrollTo(int y) {
     si.fMask = SIF_POS;
     si.nPos = _scrollY;
     SetScrollInfo(_hwnd, SB_VERT, &si, TRUE);
-    // Only the offset changed: replay the cached rectangles instead of re-measuring the text.
-    ApplyPlacements();
+    // Only the offset changed: replay the cached coordinates with SWP_NOSIZE.
+    ApplyPlacements(/*positionOnly=*/true);
 }
 
 void SettingsWindow::ScrollToX(int x) {
@@ -626,7 +626,7 @@ void SettingsWindow::ScrollToX(int x) {
     si.fMask = SIF_POS;
     si.nPos = _scrollX;
     SetScrollInfo(_hwnd, SB_HORZ, &si, TRUE);
-    ApplyPlacements();
+    ApplyPlacements(/*positionOnly=*/true);
 }
 
 void SettingsWindow::LayoutAllControls() {
@@ -1018,8 +1018,9 @@ bool SettingsWindow::UpdateScrollMetrics(bool clampPosition) {
            prevViewW != _viewW || prevViewH != _viewH;
 }
 
-void SettingsWindow::ApplyPlacements() {
+void SettingsWindow::ApplyPlacements(bool positionOnly) {
     if (!_hwnd || !IsWindow(_hwnd) || _plan.items.empty()) return;
+    const UINT swpFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | (positionOnly ? SWP_NOSIZE : 0u);
     HDWP hdwp = BeginDeferWindowPos(static_cast<int>(_plan.items.size()) + 1);
     bool deferFailed = (hdwp == nullptr);
     if (hdwp) {
@@ -1027,11 +1028,10 @@ void SettingsWindow::ApplyPlacements() {
             if (!p.hwnd || !IsWindow(p.hwnd)) continue;
             const int px = p.x - _scrollX;
             const int py = p.y - _scrollY;
-            HDWP next = DeferWindowPos(hdwp, p.hwnd, nullptr, px, py, p.w, p.h,
-                                       SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            HDWP next = DeferWindowPos(hdwp, p.hwnd, nullptr, px, py, p.w, p.h, swpFlags);
             if (!next) {
                 // On failure DeferWindowPos already freed hdwp; do not call EndDeferWindowPos,
-                // and replay all items via MoveWindow so earlier entries are not stranded.
+                // and replay all items via SetWindowPos so earlier entries are not stranded.
                 hdwp = nullptr;
                 deferFailed = true;
                 break;
@@ -1045,15 +1045,15 @@ void SettingsWindow::ApplyPlacements() {
     if (deferFailed) {
         for (const Placement& p : _plan.items) {
             if (!p.hwnd || !IsWindow(p.hwnd)) continue;
-            MoveWindow(p.hwnd, p.x - _scrollX, p.y - _scrollY, p.w, p.h, FALSE);
+            SetWindowPos(p.hwnd, nullptr, p.x - _scrollX, p.y - _scrollY, p.w, p.h, swpFlags);
         }
     }
 
     if (IsWindowVisible(_hwnd)) {
-        // Children were moved with SWP_NOREDRAW; invalidate them so the next WM_PAINT repaints
-        // everything. No RDW_UPDATENOW: forcing a synchronous full repaint per wheel notch made
-        // scrolling stutter, while the normal paint cycle already coalesces the pending update.
-        RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        // Children were moved with SWP_NOREDRAW; invalidate and erase them so controls that rely
+        // on WM_ERASEBKGND (trackbar, static labels, listbox) repaint cleanly. No RDW_UPDATENOW:
+        // letting the normal paint cycle coalesce avoids per-wheel-notch stutter.
+        RedrawWindow(_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 }
 
@@ -1209,10 +1209,12 @@ void SettingsWindow::ShowOrActivate() {
     FocusFirstControl();
 }
 
-void SettingsWindow::PaintCards(HDC hdc) {
+void SettingsWindow::PaintCards(HDC hdc, const RECT* paintRect) {
     RECT client{};
     GetClientRect(_hwnd, &client);
-    FillRect(hdc, &client, _bgBrush);
+    const RECT dirty = (paintRect && paintRect->right > paintRect->left && paintRect->bottom > paintRect->top)
+        ? *paintRect : client;
+    FillRect(hdc, &dirty, _bgBrush);
 
     HGDIOBJ oldPen = SelectObject(hdc, _cardBorderPen);
     HGDIOBJ oldBrush = SelectObject(hdc, _cardBgBrush);
@@ -1220,8 +1222,8 @@ void SettingsWindow::PaintCards(HDC hdc) {
     for (const RECT& r : _plan.cards) {
         if (r.right <= r.left || r.bottom <= r.top) continue;
         RECT rr{ r.left - _scrollX, r.top - _scrollY, r.right - _scrollX, r.bottom - _scrollY };
-        if (rr.bottom <= client.top || rr.top >= client.bottom) continue;
-        if (rr.right <= client.left || rr.left >= client.right) continue;
+        if (rr.bottom <= dirty.top || rr.top >= dirty.bottom) continue;
+        if (rr.right <= dirty.left || rr.left >= dirty.right) continue;
         RoundRect(hdc, rr.left, rr.top, rr.right, rr.bottom, rad, rad);
     }
 
@@ -2198,12 +2200,14 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (nextDpi >= 96) _dpi = nextDpi;
         RebuildThemeBrushes();
         RecreateFonts();
-        if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
-            // Apply the suggested width/height as well as position so MonitorFromWindow() inside
-            // LayoutAllControls() resolves the destination monitor when dragging high-DPI -> low-DPI.
-            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left, suggested->bottom - suggested->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!IsIconic(hwnd)) {
+            if (auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                // Apply the suggested width/height as well as position so MonitorFromWindow() inside
+                // LayoutAllControls() resolves the destination monitor when dragging high-DPI -> low-DPI.
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
         // LayoutAllControls() re-derives the whole size for the new DPI and keeps the position above.
         LayoutAllControls();
@@ -2237,8 +2241,13 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (hdc) PaintCards(hdc);
+        if (hdc) PaintCards(hdc, &ps.rcPaint);
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_PRINTCLIENT: {
+        if (HDC hdc = reinterpret_cast<HDC>(wParam)) PaintCards(hdc);
         return 0;
     }
 

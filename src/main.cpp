@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <limits>
 #include <memory>
@@ -110,10 +111,20 @@ struct ImportJob {
     bool transcoded = false;  // destination is a smaller rendition, not a byte copy of source
 };
 
+// GUID_CONSOLE_DISPLAY_STATE ({6FE69556-704A-47A0-8F24-C28D936FDA47}): pauses video & trims VRAM
+// when the monitor powers off without a session lock or full system suspend.
+constexpr GUID kGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
 // Staging names follow the pattern CleanInterruptedImports() removes after a crash.
+// Use a monotonic sequence rather than thread ID so back-to-back calls on the same worker
+// (e.g. optimize fallback copy or library optimization loop) always get a fresh filename.
 fs::path StagingPathIn(const fs::path& dir) {
+    static std::atomic<uint32_t> s_seq{ 0 };
+    const uint32_t seq = s_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
     return dir / (L".leapaper-import-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                  std::to_wstring(GetCurrentThreadId()) + L".tmp");
+                  std::to_wstring(seq) + L".tmp");
 }
 
 // First "<stem><ext>", "<stem>_2<ext>", ... that does not exist yet; empty when none can be chosen.
@@ -370,6 +381,8 @@ public:
         }
 
         EnsureSessionNotification();
+        _displayPowerNotify = RegisterPowerSettingNotification(
+            _trayHwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
 
         _nid.cbSize = sizeof(_nid);
         _nid.hWnd = _trayHwnd;
@@ -398,7 +411,8 @@ public:
             StartQueuedImport();
         }
     }
-    bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || _sessionLocked || _systemSuspended; }
+    bool IsQuietState() const { return _sessionLocked || _systemSuspended || _displayOff; }
+    bool IsEffectivelyPaused() const override { return _manualPaused || _autoPaused || IsQuietState(); }
     bool HasActiveWallpaper() const override { return _wallpaperLoaded; }
     bool IsWallpaperLoading() const override {
         return _wallpaperLoaded && (!_hostAttached || !_player.HasPresentedFrame());
@@ -476,7 +490,7 @@ private:
         // New source allocated fresh decode/swapchain buffers; re-arm idle GPU trim if starting paused.
         _pauseApplied = false;
         // Keep the existing host and composition tree for ordinary source switches.
-        if (hostReady || _sessionLocked || _systemSuspended) ApplyPauseState();
+        if (hostReady || IsQuietState()) ApplyPauseState();
         else AttachWallpaperWithRetry(false);
         SyncSettingsAll(true);
         return true;
@@ -595,6 +609,10 @@ public:
             KillTimer(_trayHwnd, TIMER_SAVE_PREFERENCES);
             KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
             KillTimer(_trayHwnd, TIMER_LIBRARY_OPTIMIZE);
+            if (_displayPowerNotify) {
+                UnregisterPowerSettingNotification(_displayPowerNotify);
+                _displayPowerNotify = nullptr;
+            }
             if (_sessionRegistered) {
                 WTSUnRegisterSessionNotification(_trayHwnd);
                 _sessionRegistered = false;
@@ -710,7 +728,7 @@ private:
                 _settings.activeWallpaper = ToPortablePath(job->destination);
                 if (knownPlayable) {
                     _confirmedWallpaper = _settings.activeWallpaper;
-                    SavePreferences();
+                    QueuePreferenceSave();
                 }
                 _player.UpdateCurrentPath(job->destination.wstring());
             }
@@ -752,7 +770,7 @@ private:
                 SwitchPlaybackTo(item.newPath, false);
             } else if (SamePath(ResolvePortablePath(_confirmedWallpaper), item.oldPath)) {
                 _confirmedWallpaper = ToPortablePath(item.newPath);
-                SavePreferences();
+                QueuePreferenceSave();
             }
         }
         if (syncUi) SyncSettingsAll(true);
@@ -824,7 +842,7 @@ private:
         if (_backgroundStarted || _shutdownDone) return;
         _backgroundStarted = true;
         _taskbar.Initialize(_trayHwnd, WM_START_VISIBILITY, WM_TAP_ATTACHED, BuildTaskbarConfig(_settings));
-        if (_sessionLocked || _systemSuspended) _taskbar.OnSessionLockChanged(true);
+        if (IsQuietState()) _taskbar.OnSessionLockChanged(true);
         SyncTaskbarKeepAliveTimer();
 
         CleanInterruptedImportsOnce();
@@ -849,7 +867,7 @@ private:
             AppendLog(L"AutoStart: failed to synchronize the Windows Run key.");
         }
         _lastAutoPauseMask = CurrentAutoPauseMask();
-        if (!HasActiveWallpaper() || _sessionLocked || _systemSuspended) ApplyPauseState();
+        if (!HasActiveWallpaper() || IsQuietState()) ApplyPauseState();
         if (_settingsWnd->IsOpen()) _settingsWnd->SyncFromController(false);
     }
 
@@ -873,7 +891,7 @@ private:
 
     void SyncAutoPauseHooks() {
         // Unified WinEvent router: register each global hook at most once across AutoPause & TaskbarManager (Sec 6.1)
-        const bool interactive = !_sessionLocked && !_systemSuspended;
+        const bool interactive = !IsQuietState();
         const bool needAutoPause = interactive && HasActiveWallpaper() && !_manualPaused && !_pausedByBattery &&
                                    (_settings.pauseOnFullscreen || _settings.pauseOnMaximized);
         const bool needTbMax   = interactive && _taskbar.NeedsDynamicMaxHooks();
@@ -993,7 +1011,7 @@ private:
     }
 
     void AttachWallpaperWithRetry(bool recreateDCompTarget, bool retryTick = false) {
-        if (!HasActiveWallpaper() || _sessionLocked || _systemSuspended) return;
+        if (!HasActiveWallpaper() || IsQuietState()) return;
         const bool wasAttached = _hostAttached;
         const bool attached = EnsureHostAttached(recreateDCompTarget || _reattachTimerActive);
         if (_player.IsSourceFailed()) {
@@ -1075,7 +1093,7 @@ private:
         _fallbackWallpaper.clear();
         if (_confirmedWallpaper != _settings.activeWallpaper) {
             _confirmedWallpaper = _settings.activeWallpaper;
-            SavePreferences();
+            QueuePreferenceSave();
         }
         if (_hostAttached && !IsEffectivelyPaused()) SuspendSystemSlideshowIfActive();
         UpdateTrayIconAndTip();
@@ -1143,7 +1161,7 @@ private:
         SyncHealthWatchdog();
         const bool needWindowPoll = _settings.pauseOnFullscreen || _settings.pauseOnMaximized;
         const bool wantResumePoll = HasActiveWallpaper() && _autoPaused && !_pausedByBattery && !_manualPaused &&
-                                    !_sessionLocked && !_systemSuspended && needWindowPoll;
+                                    !IsQuietState() && needWindowPoll;
         if (wantResumePoll != _resumePollActive) {
             if (wantResumePoll) {
                 _resumePollActive = (SetTimer(_trayHwnd, TIMER_RESUME_POLL, 3000, nullptr) != 0);
@@ -1158,7 +1176,7 @@ private:
     void SyncHealthWatchdog() {
         // Use notifications normally; the slow fallback also watches unattached hosts while paused.
         const bool needHostWatchdog = HasActiveWallpaper() && (!_hostAttached || !IsEffectivelyPaused());
-        const UINT interval = (_systemSuspended || _sessionLocked) ? 0u :
+        const UINT interval = IsQuietState() ? 0u :
             (!_trayIconAdded || !_sessionRegistered) ? 5000u :
             needHostWatchdog ? 30000u : 0u;
         if (_watchdogInterval == interval) return;
@@ -1188,14 +1206,14 @@ private:
     }
 
     void ScheduleDebouncedEval() {
-        if (_evalPending || !_trayHwnd || _sessionLocked || _systemSuspended) return;
+        if (_evalPending || !_trayHwnd || IsQuietState()) return;
         // Bound the wait from the first event, even when a window generates continuous location updates.
         _evalPending = SetTimer(_trayHwnd, TIMER_EVAL_DEBOUNCE, 140u, nullptr) != 0;
     }
 
     void EvaluateAutoPause(bool applyImmediately = true) {
         // No shell enumeration during manual pause, or on unrelated events in taskbar-only mode.
-        if (_sessionLocked || _systemSuspended || (applyImmediately && (!HasActiveWallpaper() || _manualPaused))) return;
+        if (IsQuietState() || (applyImmediately && (!HasActiveWallpaper() || _manualPaused))) return;
         HWND settingsHwnd = _settingsWnd ? _settingsWnd->Handle() : nullptr;
         const bool byBattery = _settings.pauseOnBattery && IsOnBatteryPower();
         const bool shouldPause = byBattery ||
@@ -1249,7 +1267,7 @@ private:
     }
 
     static void CALLBACK UnifiedWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
-        if (!g_instance || g_instance->_sessionLocked || g_instance->_systemSuspended) return;
+        if (!g_instance || g_instance->IsQuietState()) return;
 
         const bool isSystemGlobalEvt = (event == EVENT_SYSTEM_FOREGROUND ||
                                         event == kEventSystemPeekStart ||
@@ -1280,14 +1298,25 @@ private:
         } else if (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd) {
             const bool isMax = g_instance->_settings.pauseOnMaximized && IsZoomed(hwnd) != FALSE;
             if (isMax) {
-                g_instance->ScheduleDebouncedEval();
+                if (!g_instance->_autoPaused) g_instance->ScheduleDebouncedEval();
             } else if (hwnd == GetForegroundWindow()) {
                 if (g_instance->_autoPaused) {
                     g_instance->ScheduleDebouncedEval();
-                } else {
+                } else if (g_instance->_settings.pauseOnFullscreen) {
+                    // Only evaluate mid-drag/resize when the foreground window actually approaches
+                    // monitor coverage; ordinary window drags are already caught on MOVESIZEEND.
                     RECT rc{};
-                    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 400 && (rc.bottom - rc.top) >= 300) {
-                        g_instance->ScheduleDebouncedEval();
+                    if (GetWindowRect(hwnd, &rc)) {
+                        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (GetMonitorInfoW(mon, &mi)) {
+                            const LONG mw = mi.rcMonitor.right - mi.rcMonitor.left;
+                            const LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                            if ((rc.right - rc.left) * 10 >= mw * 9 && (rc.bottom - rc.top) * 10 >= mh * 9) {
+                                g_instance->ScheduleDebouncedEval();
+                            }
+                        }
                     }
                 }
             }
@@ -1295,7 +1324,7 @@ private:
     }
 
     static void CALLBACK ProgmanReorderHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
-        if (!g_instance || g_instance->_sessionLocked || g_instance->_systemSuspended || !g_instance->HasActiveWallpaper()) return;
+        if (!g_instance || g_instance->IsQuietState() || !g_instance->HasActiveWallpaper()) return;
         HWND progman = GetCachedProgman();
         if (progman && (hwnd == progman || GetParent(hwnd) == progman) && IsWindowVisible(g_instance->_hostHwnd)) {
             if (EnsureDesktopZOrder(g_instance->_hostHwnd)) g_instance->_player.CommitSurface();
@@ -1370,7 +1399,7 @@ private:
             g_instance->_taskbar.OnTaskbarCreated();
             g_instance->SyncTaskbarKeepAliveTimer();
             g_instance->SyncHealthWatchdog();
-            if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
+            if (g_instance->HasActiveWallpaper() && !g_instance->IsQuietState()) {
                 g_instance->AttachWallpaperWithRetry(true);
             }
             return 0;
@@ -1439,7 +1468,7 @@ private:
             g_instance->_taskbar.OnSettingChange(static_cast<UINT>(wParam), lParam);
             return 0;
         case WM_DISPLAYCHANGE:
-            if (!g_instance->_sessionLocked && !g_instance->_systemSuspended) {
+            if (!g_instance->IsQuietState()) {
                 if (g_instance->HasActiveWallpaper()) {
                     g_instance->AttachWallpaperWithRetry(true);
                 }
@@ -1474,7 +1503,7 @@ private:
                 if (!g_instance->_trayIconAdded) {
                     g_instance->UpdateTrayIconAndTip();
                 }
-                if (g_instance->HasActiveWallpaper() && !g_instance->_sessionLocked && !g_instance->_systemSuspended) {
+                if (g_instance->HasActiveWallpaper() && !g_instance->IsQuietState()) {
                     if (!g_instance->_hostAttached || !IsWallpaperProperlyAttached(g_instance->_hostHwnd)) {
                         if (!g_instance->_reattachTimerActive) {
                             ResetDesktopHostCache();
@@ -1501,26 +1530,44 @@ private:
                     g_instance->EvaluateAutoPause();
                 }
             } else if (wParam == PBT_APMSUSPEND) {
+                const bool wasQuiet = g_instance->IsQuietState();
                 g_instance->_systemSuspended = true;
-                g_instance->EnterQuietState();
+                if (!wasQuiet) g_instance->EnterQuietState();
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                 // Windows can broadcast both resume messages for the same transition.
                 if (g_instance->_systemSuspended) {
                     g_instance->_systemSuspended = false;
-                    if (!g_instance->_sessionLocked) g_instance->LeaveQuietState();
+                    if (!g_instance->IsQuietState()) g_instance->LeaveQuietState();
+                }
+            } else if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+                const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+                if (pbs->PowerSetting == kGuidConsoleDisplayState && pbs->DataLength >= sizeof(DWORD)) {
+                    DWORD state = 1;
+                    std::memcpy(&state, pbs->Data, sizeof(DWORD));
+                    const bool nextOff = (state == 0);
+                    if (nextOff != g_instance->_displayOff) {
+                        const bool wasQuiet = g_instance->IsQuietState();
+                        g_instance->_displayOff = nextOff;
+                        if (nextOff) {
+                            if (!wasQuiet) g_instance->EnterQuietState();
+                        } else if (!g_instance->IsQuietState()) {
+                            g_instance->LeaveQuietState();
+                        }
+                    }
                 }
             }
             return TRUE;
         case WM_WTSSESSION_CHANGE:
             if (wParam == WTS_SESSION_LOCK || wParam == WTS_REMOTE_DISCONNECT || wParam == WTS_CONSOLE_DISCONNECT) {
                 if (!g_instance->_sessionLocked) {
+                    const bool wasQuiet = g_instance->IsQuietState();
                     g_instance->_sessionLocked = true;
-                    g_instance->EnterQuietState();
+                    if (!wasQuiet) g_instance->EnterQuietState();
                 }
             } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT || wParam == WTS_CONSOLE_CONNECT) {
                 if (g_instance->_sessionLocked) {
                     g_instance->_sessionLocked = false;
-                    if (!g_instance->_systemSuspended) g_instance->LeaveQuietState();
+                    if (!g_instance->IsQuietState()) g_instance->LeaveQuietState();
                 }
             }
             return 0;
@@ -1620,6 +1667,8 @@ private:
     bool _pausedByBattery = false;
     bool _sessionLocked = false;
     bool _systemSuspended = false;
+    bool _displayOff = false;
+    HPOWERNOTIFY _displayPowerNotify = nullptr;
     bool _backgroundStarted = false;
     bool _importsCleaned = false;
     bool _sessionRegistered = false;

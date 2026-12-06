@@ -4,7 +4,9 @@
 #include "srw_lock.h"
 #include "codec_checker.h"
 #include <dxgi1_3.h>
+#include <mfidl.h>
 #include <mfreadwrite.h>
+#include <process.h>
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -323,33 +325,43 @@ static bool LookupCropCache(const std::wstring& path, MFVideoNormalizedRect& out
 static void StoreCropCache(const std::wstring& path, const MFVideoNormalizedRect& rect) {
     std::string key = BuildCropCacheKey(path);
     if (key.empty()) return;
-    SrwLockGuard lock(g_cropCacheMtx);
-    EnsureCropCacheLoadedLocked();
-    auto& cache = CropCache();
-    if (auto it = FindCropCacheEntryLocked(key); it != cache.end()) {
-        if (std::fabs(it->second.left - rect.left) < 1e-5f &&
-            std::fabs(it->second.top - rect.top) < 1e-5f &&
-            std::fabs(it->second.right - rect.right) < 1e-5f &&
-            std::fabs(it->second.bottom - rect.bottom) < 1e-5f) {
-            return;
+    {
+        SrwLockGuard lock(g_cropCacheMtx);
+        EnsureCropCacheLoadedLocked();
+        auto& cache = CropCache();
+        if (auto it = FindCropCacheEntryLocked(key); it != cache.end()) {
+            if (std::fabs(it->second.left - rect.left) < 1e-5f &&
+                std::fabs(it->second.top - rect.top) < 1e-5f &&
+                std::fabs(it->second.right - rect.right) < 1e-5f &&
+                std::fabs(it->second.bottom - rect.bottom) < 1e-5f) {
+                return;
+            }
+            it->second = rect;
+        } else {
+            if (cache.size() >= 256) {
+                cache.erase(cache.begin());
+            }
+            cache.emplace_back(std::move(key), rect);
         }
-        it->second = rect;
-    } else {
-        if (cache.size() >= 256) {
-            cache.erase(cache.begin());
-        }
-        cache.emplace_back(std::move(key), rect);
     }
-
+    // Serialize disk flushes under g_cropCacheDiskMtx and snapshot the latest cache under
+    // g_cropCacheMtx inside it so UI-thread LookupCropCache() never waits on disk I/O and
+    // concurrent writers can never overwrite crop_cache.ini with an older snapshot.
+    static SrwLock g_cropCacheDiskMtx;
+    SrwLockGuard diskLock(g_cropCacheDiskMtx);
     std::string out;
-    out.reserve(cache.size() * 72);
-    char buf[96];
-    for (const auto& [k, r] : cache) {
-        if (const size_t n = FormatCropRectCsv(r, buf, sizeof(buf)); n > 0) {
-            out.append(k);
-            out.push_back('=');
-            out.append(buf, n);
-            out.push_back('\n');
+    {
+        SrwLockGuard lock(g_cropCacheMtx);
+        const auto& cache = CropCache();
+        out.reserve(cache.size() * 72);
+        char buf[96];
+        for (const auto& [k, r] : cache) {
+            if (const size_t n = FormatCropRectCsv(r, buf, sizeof(buf)); n > 0) {
+                out.append(k);
+                out.push_back('=');
+                out.append(buf, n);
+                out.push_back('\n');
+            }
         }
     }
     WriteAtomicTextFile(GetDataRoot() / L"config" / L"crop_cache.ini", out, false);
@@ -483,8 +495,13 @@ static bool ProbeVideoBordersInProcess(
         attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     }
 
+    // Open via IMFByteStream so extended-length paths (\\?\) and filenames containing '#' bypass
+    // MF URL fragment/query parsing.
+    ComPtr<IMFByteStream> srcStream;
     ComPtr<IMFSourceReader> reader;
-    if (SUCCEEDED(MFCreateSourceReaderFromURL(jobPath.c_str(), attrs.Get(), &reader)) && reader) {
+    if (SUCCEEDED(MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE,
+                               jobPath.c_str(), &srcStream)) && srcStream &&
+        SUCCEEDED(MFCreateSourceReaderFromByteStream(srcStream.Get(), attrs.Get(), &reader)) && reader) {
         reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
         reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
 
@@ -715,7 +732,7 @@ static bool ProbeVideoBordersViaHelper(
     return ParseCropRectCsv(sv, outRect);
 }
 
-static DWORD WINAPI BorderCropProbeThreadProc(LPVOID param) {
+static unsigned __stdcall BorderCropProbeThreadProc(void* param) {
     std::unique_ptr<CropProbeWorkerArg> arg(reinterpret_cast<CropProbeWorkerArg*>(param));
     if (!arg || !arg->state) return 0;
     auto& state = arg->state;
@@ -1215,7 +1232,6 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
 
     _seamlessLoopForLoad = !SeamlessLoopDisabledByEnv() && !IsSeamlessLoopFallbackPath(path);
     if (_loopExtension) {
-        _loopExtension->ResetLastLoadFlag();
         _loopExtension->SetEnabled(_seamlessLoopForLoad, gen);
     }
 
@@ -1275,7 +1291,9 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
     }
     if (shouldSpawn) {
         auto* arg = new (std::nothrow) CropProbeWorkerArg{ _cropState };
-        HANDLE hThread = arg ? CreateThread(nullptr, 0, BorderCropProbeThreadProc, arg, 0, nullptr) : nullptr;
+        HANDLE hThread = arg
+            ? reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, BorderCropProbeThreadProc, arg, 0, nullptr))
+            : nullptr;
         if (hThread) {
             SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
             _cropProbeThreads.push_back(hThread);
@@ -1373,41 +1391,6 @@ void MediaFoundationPlayer::OnSeekCompleted(uint32_t eventGen) {
     ArmLoopMarker();
 }
 
-void MediaFoundationPlayer::SyncAudioStreamSelection() {
-    if (!_engineEx || !_hasVideo.load() || !_metadataReady) return;
-    DWORD streamCount = 0;
-    if (FAILED(_engineEx->GetNumberOfStreams(&streamCount)) || streamCount == 0) return;
-
-    bool changed = false;
-    bool enabledFirstAudio = false;
-    for (DWORD i = 0; i < streamCount; ++i) {
-        PROPVARIANT var{};
-        PropVariantInit(&var);
-        if (SUCCEEDED(_engineEx->GetStreamAttribute(i, MF_MT_MAJOR_TYPE, &var))) {
-            const bool isAudio = (var.vt == VT_CLSID && var.puuid && *var.puuid == MFMediaType_Audio);
-            PropVariantClear(&var);
-            if (!isAudio) continue;
-
-            const BOOL want = (!_muted && !enabledFirstAudio) ? TRUE : FALSE;
-            if (want) enabledFirstAudio = true;
-            BOOL cur = FALSE;
-            if (SUCCEEDED(_engineEx->GetStreamSelection(i, &cur)) && cur != want) {
-                if (SUCCEEDED(_engineEx->SetStreamSelection(i, want))) {
-                    changed = true;
-                }
-            }
-        }
-    }
-    if (changed) {
-        _engineEx->ApplyStreamSelections();
-        // Applying stream selections can rebuild the engine topology and drop an armed loop marker.
-        if (_presentedFrame.load() && !_paused.load()) {
-            CancelLoopMarker();
-            ArmLoopMarker();
-        }
-    }
-}
-
 void MediaFoundationPlayer::OnMetadataReady(uint32_t eventGen) {
     if (_shuttingDown.load() || IsStaleEventGen(eventGen) || !_engineEx || !_hasVideo.load()) return;
     if (!_engineEx->HasVideo()) {
@@ -1421,7 +1404,6 @@ void MediaFoundationPlayer::OnMetadataReady(uint32_t eventGen) {
         return;
     }
     _metadataReady = true;
-    SyncAudioStreamSelection();
     BindDirectCompositionSurface();
 }
 
@@ -1433,10 +1415,12 @@ void MediaFoundationPlayer::OnFirstFrameReady(uint32_t eventGen) {
     _lastRestartAttemptTick = 0;
     // A decoded frame proves the source is playable (including after device loss).
     _sourceFailed.store(false);
-    // Subsequent first-frame notifications only need a rebind if the
-    // swapchain or geometry actually changed.
-    const bool firstPresentation = !_presentedFrame.exchange(true);
-    BindDirectCompositionSurface(firstPresentation);
+    // Avoid forcing a redundant UpdateVideoStream/Commit if OnMetadataReady already bound the same
+    // swapchain and geometry; any swapchain/size/crop change still rebinds automatically.
+    _presentedFrame.store(true);
+    if (BindDirectCompositionSurface(_cropNeedsBind)) {
+        _cropNeedsBind = false;
+    }
     ArmLoopMarker();
     MaybeStartBorderCropProbe();
 }
@@ -1674,10 +1658,10 @@ void MediaFoundationPlayer::SetPaused(bool paused) {
 void MediaFoundationPlayer::SetMuted(bool muted) {
     if (_muted == muted) return;
     _muted = muted;
-    if (_engineEx) {
-        _engineEx->SetMuted(muted ? TRUE : FALSE);
-        SyncAudioStreamSelection();
-    }
+    // Toggle WASAPI mute gain directly instead of calling ApplyStreamSelections(), which rebuilds
+    // the Media Session topology, flushes the hardware decoder and re-seeks to the previous IDR
+    // keyframe (causing a visible video stutter on every mute/unmute click).
+    if (_engineEx) _engineEx->SetMuted(muted ? TRUE : FALSE);
 }
 
 void MediaFoundationPlayer::SetVolume(int volume) {

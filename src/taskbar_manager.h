@@ -113,11 +113,10 @@ private:
     bool InsertWindow(HWND hwnd, bool refresh);
     bool RemoveWindowFromAll(HWND hwnd, bool refresh);
     static BOOL CALLBACK EnumMaximizedWindowsProc(HWND hwnd, LPARAM lParam);
-    void ScanMaximizedWindows();
+    bool ScanMaximizedWindows();
     bool PruneInvalidMaximizedWindows();
     bool IsTrackedMaximized(HWND hwnd) const;
     bool IsTrackedUserWindow(HWND hwnd) const;
-    HMONITOR GetTaskbarMonitor(HWND taskbarHwnd, bool autoHide) const;
     HMONITOR QueryStartMenuMonitor() const;
 
     void SyncDynamicSubscriptions();
@@ -158,6 +157,7 @@ private:
     uint32_t _tapGeneration = 0;
     uint32_t _tapForceNonce = 0;
     DWORD _tapReadyEvtPid = 0;
+    bool _tapPublishedThisSession = false;
     bool _tapIpcExisted = false;
     bool _tapIpcFailureLogged = false;
     ULONGLONG _nextTapRetryTick = 0;

@@ -15,7 +15,6 @@ class ISeamlessLoopExtension : public IMFMediaEngineExtension {
 public:
     virtual void SetEnabled(bool enabled, uint32_t loadGen) noexcept = 0;
     virtual bool WasWrappedForLoad(uint32_t loadGen) const noexcept = 0;
-    virtual void ResetLastLoadFlag() noexcept = 0;
 };
 
 Microsoft::WRL::ComPtr<ISeamlessLoopExtension> CreateSeamlessLoopExtension();
