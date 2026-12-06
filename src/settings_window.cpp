@@ -1414,7 +1414,9 @@ void SettingsWindow::SyncFromController(bool refreshLibrary) {
         SendMessageW(_trkVol, TBM_SETPOS, TRUE, s.volume);
     }
     SetControlEnabled(_trkVol, !s.mute);
-    SetTextIfChanged(_lblVolVal, (std::to_wstring(s.volume) + L"%").c_str());
+    wchar_t volBuf[16]{};
+    swprintf_s(volBuf, L"%d%%", s.volume);
+    SetTextIfChanged(_lblVolVal, volBuf);
     UpdateMuteLabel();
 
     SetCheckState(_chkTbEnable, s.taskbarEnabled);
@@ -1709,6 +1711,7 @@ void SettingsWindow::OnChooseVideo() {
         struct PickerScope {
             SettingsWindow* self;
             HelperProcessPipe& child;
+            HANDLE job = nullptr;
             bool finished = false;
             ~PickerScope() {
                 if (!finished && child.hProcess) {
@@ -1720,12 +1723,13 @@ void SettingsWindow::OnChooseVideo() {
                 if (child.hThread) { CloseHandle(child.hThread); child.hThread = nullptr; }
                 if (child.hProcess) { CloseHandle(child.hProcess); child.hProcess = nullptr; }
                 if (child.hStdoutRead) { CloseHandle(child.hStdoutRead); child.hStdoutRead = nullptr; }
+                if (job) { CloseHandle(job); job = nullptr; }
                 if (self->_hwnd && IsWindow(self->_hwnd)) {
                     EnableWindow(self->_hwnd, TRUE);
                     if (!self->_sessionEnding) SetForegroundWindow(self->_hwnd);
                 }
             }
-        } pickerScope{ this, child };
+        } pickerScope{ this, child, AttachProcessToKillOnCloseJob(child.hProcess) };
 
         _pickerProcess = child.hProcess;
         _inModalDialog = true;
@@ -2317,7 +2321,9 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (_sessionEnding) return 0;
         if (!_syncing && _app && (HWND)lParam == _trkVol) {
             const int vol = (int)SendMessageW(_trkVol, TBM_GETPOS, 0, 0);
-            SetTextIfChanged(_lblVolVal, (std::to_wstring(vol) + L"%").c_str());
+            wchar_t volBuf[16]{};
+            swprintf_s(volBuf, L"%d%%", vol);
+            SetTextIfChanged(_lblVolVal, volBuf);
             // Keyboard/click moves end with TB_LINEUP/TB_PAGEDOWN/TB_TOP/... and never send
             // TB_ENDTRACK, so persisting only on ENDTRACK used to drop arrow-key volume changes.
             const WORD code = LOWORD(wParam);

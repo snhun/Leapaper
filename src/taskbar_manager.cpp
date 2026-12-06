@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cwchar>
 #include <filesystem>
+#include <new>
 
 namespace fs = std::filesystem;
 
@@ -154,7 +155,7 @@ void TaskbarManager::EnsureTapReadyEventForPid(DWORD explorerPid) {
 bool TaskbarManager::InitTapIpc() {
     if (_tapMap) return true;
     _tapSrcDllPath = GetAppRoot() / L"LeapaperTaskbarTAP.dll";
-    _tapDllHash = ComputeFileFnv64(_tapSrcDllPath.c_str());
+    _tapDllHash = ComputeFileFnv64(NativePath(_tapSrcDllPath).c_str());
     if (_tapDllHash == 0) {
         // Every ResetState() and every keep-alive retry lands here while the DLL is missing, so an
         // unguarded log line repeated for the rest of the session. Report it once, like the IPC
@@ -363,8 +364,10 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
                    arg->ctx->activeAttachToken.load(std::memory_order_acquire) != arg->attachToken;
         };
         const fs::path& srcDll = arg->srcDllPath;
+        const fs::path nativeSrcDll = srcDll.empty() ? fs::path{} : fs::path(NativePath(srcDll));
+        try {
         std::error_code ec;
-        if (srcDll.empty() || !fs::exists(srcDll, ec)) {
+        if (srcDll.empty() || !fs::exists(nativeSrcDll, ec)) {
             arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
             AppendLog(L"TaskbarManager: LeapaperTaskbarTAP.dll not found next to Leapaper.exe.");
             finishToken();
@@ -372,7 +375,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         }
 
         ec.clear();
-        const auto srcSize = fs::file_size(srcDll, ec);
+        const auto srcSize = fs::file_size(nativeSrcDll, ec);
         const bool hasSrcSize = !ec;
         fs::path stageDll = srcDll;
 
@@ -380,21 +383,22 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
         if (tempLen > 0 && tempLen < MAX_PATH) {
             fs::path stageDir = fs::path(tempDir) / L"Leapaper";
-            fs::create_directories(stageDir, ec);
+            fs::create_directories(fs::path(NativePath(stageDir)), ec);
 
             wchar_t hexHash[24]{};
             swprintf_s(hexHash, L"%016llx", static_cast<unsigned long long>(arg->dllHash));
             const std::wstring stagedName = std::wstring(L"LeapaperTaskbarTAP_") + hexHash + L".dll";
             fs::path candidate = stageDir / stagedName;
+            const fs::path nativeCandidate(NativePath(candidate));
 
-            for (fs::directory_iterator it(stageDir, ec), end; !ec && it != end; it.increment(ec)) {
+            for (fs::directory_iterator it(fs::path(NativePath(stageDir)), ec), end; !ec && it != end; it.increment(ec)) {
                 const auto& entry = *it;
                 std::error_code fEc;
                 if (!entry.is_regular_file(fEc) || fEc) continue;
                 const std::wstring fn = entry.path().filename().wstring();
                 if (fn.rfind(L"LeapaperTaskbarTAP", 0) == 0 && entry.path().extension() == L".dll" && fn != stagedName) {
                     std::error_code rmEc;
-                    fs::remove(entry.path(), rmEc);
+                    fs::remove(fs::path(NativePath(entry.path())), rmEc);
                     if (rmEc) {
                         // Expected while an older Explorer still maps the file, but silent failure
                         // left a directory that never gets reclaimed and no trace at all.
@@ -405,13 +409,13 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
             }
 
             ec.clear();
-            if (hasSrcSize && fs::exists(candidate, ec) && !ec &&
-                fs::file_size(candidate, ec) == srcSize && !ec &&
-                ComputeFileFnv64(candidate.c_str()) == arg->dllHash) {
+            if (hasSrcSize && fs::exists(nativeCandidate, ec) && !ec &&
+                fs::file_size(nativeCandidate, ec) == srcSize && !ec &&
+                ComputeFileFnv64(nativeCandidate.c_str()) == arg->dllHash) {
                 stageDll = candidate;
             } else {
                 ec.clear();
-                if (fs::copy_file(srcDll, candidate, fs::copy_options::overwrite_existing, ec)) {
+                if (fs::copy_file(nativeSrcDll, nativeCandidate, fs::copy_options::overwrite_existing, ec)) {
                     stageDll = candidate;
                 }
             }
@@ -503,6 +507,10 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
         } else if (!isStale() && WaitForSingleObject(arg->dupStopEvt, 0) != WAIT_OBJECT_0) {
             arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
             AppendLog(L"TaskbarManager: Timed out waiting for LeapaperTaskbarTAP ready signal.");
+        }
+        } catch (...) {
+            // Never unwind a C++ exception across a Win32 thread entry point.
+            arg->ctx->consecutiveFailures.fetch_add(1, std::memory_order_acq_rel);
         }
         finishToken();
     }
@@ -1159,7 +1167,7 @@ void TaskbarManager::TickKeepAlive() {
             break;
         }
     }
-    if (missingTaskbar && FindWindowW(L"Shell_TrayWnd", nullptr)) {
+    if (missingTaskbar && FindExplorerMainTaskbar()) {
         ResetState(false);
         return;
     }
@@ -1245,7 +1253,11 @@ void TaskbarManager::InitAppVisibility() {
     if (!_ownerHwnd || !_startVisibilityMsg) return;
     IAppVisibility* av = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(AppVisibility), nullptr, CLSCTX_ALL, __uuidof(IAppVisibility), reinterpret_cast<void**>(&av))) && av) {
-        auto* sink = new StartVisibilitySink(_ownerHwnd, _startVisibilityMsg);
+        auto* sink = new (std::nothrow) StartVisibilitySink(_ownerHwnd, _startVisibilityMsg);
+        if (!sink) {
+            av->Release();
+            return;
+        }
         DWORD cookie = 0;
         if (SUCCEEDED(av->Advise(sink, &cookie))) {
             _appVisibility = av;

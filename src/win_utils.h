@@ -52,8 +52,8 @@ inline bool QueryProcessImageBaseName(DWORD pid, wchar_t* outName, size_t outCap
     bool ok = false;
     wchar_t baseBuf[64]{};
     if (proc) {
-        wchar_t path[512]{};
-        DWORD sz = 512;
+        wchar_t path[1024]{};
+        DWORD sz = ARRAYSIZE(path);
         if (QueryFullProcessImageNameW(proc, 0, path, &sz)) {
             const wchar_t* base = wcsrchr(path, L'\\');
             const wchar_t* name = base ? (base + 1) : path;

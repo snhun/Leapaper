@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <filesystem>
+#include <new>
 #include <string_view>
 #include <utility>
 
@@ -85,19 +86,20 @@ static void ReportDCompFailure(HRESULT hr, const wchar_t* op) {
     // One latch per call site (op is a string literal per site). A single shared latch meant one
     // transient CreateSurfaceFromHandle failure silenced the later Commit failures that actually
     // explain a stale desktop.
-    static SRWLOCK lock = SRWLOCK_INIT;
+    static SrwLock lock;
     static const wchar_t* reported[8]{};
     bool log = false;
-    AcquireSRWLockExclusive(&lock);
-    for (const wchar_t*& slot : reported) {
-        if (slot == op) break;
-        if (!slot) {
-            slot = op;
-            log = true;
-            break;
+    {
+        SrwLockGuard guard(lock);
+        for (const wchar_t*& slot : reported) {
+            if (slot == op) break;
+            if (!slot) {
+                slot = op;
+                log = true;
+                break;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&lock);
     if (log) {
         AppendLog(L"DirectComposition: " + std::wstring(op) + L" failed, hr=" +
                   std::to_wstring(static_cast<unsigned long>(hr)) + L"; composition may stay stale.");
@@ -245,9 +247,10 @@ static std::string BuildCropCacheKey(const std::wstring& path) {
     namespace fs = std::filesystem;
     std::error_code ecSz, ecTime;
     fs::path p(path);
-    auto sz = fs::file_size(p, ecSz);
+    const fs::path nativeP(NativePath(p));
+    auto sz = fs::file_size(nativeP, ecSz);
     if (ecSz) return {};
-    auto mtime = fs::last_write_time(p, ecTime);
+    auto mtime = fs::last_write_time(nativeP, ecTime);
     const long long mtimeTicks = ecTime ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
     std::string utf8 = WideToUtf8(p.filename().wstring());
     if (utf8.empty()) return {};
@@ -460,10 +463,8 @@ static ProbeAperture GetProbeAperture(IMFMediaType* type, UINT32 width, UINT32 h
 
 static bool ProbeVideoBordersInProcess(
     const std::wstring& jobPath,
-    MFVideoNormalizedRect& outRect,
-    bool& outHasCrop) {
+    MFVideoNormalizedRect& outRect) {
     outRect = MFVideoNormalizedRect{ 0.0f, 0.0f, 1.0f, 1.0f };
-    outHasCrop = false;
 
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs) {
@@ -626,7 +627,6 @@ static bool ProbeVideoBordersInProcess(
         outRect.top    = static_cast<float>(cropT) / static_cast<float>(sampledH);
         outRect.right  = 1.0f - static_cast<float>(cropR) / static_cast<float>(sampledW);
         outRect.bottom = 1.0f - static_cast<float>(cropB) / static_cast<float>(sampledH);
-        outHasCrop = true;
     }
     return true;
 }
@@ -770,8 +770,7 @@ int RunBorderCropProbeSubprocess(const std::wstring& path) {
     int rc = 1;
     if (SUCCEEDED(mfHr)) {
         MFVideoNormalizedRect nr{ 0.0f, 0.0f, 1.0f, 1.0f };
-        bool hasCrop = false;
-        if (ProbeVideoBordersInProcess(nativePath, nr, hasCrop)) {
+        if (ProbeVideoBordersInProcess(nativePath, nr)) {
             char buf[96];
             const size_t n = FormatCropRectCsv(nr, buf, sizeof(buf) - 1);
             if (n > 0) {
@@ -909,7 +908,8 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     if (FAILED(hr)) return failInit();
 
     _notify.Reset();
-    _notify.Attach(new DCompEngineNotify(_hostHwnd));
+    _notify.Attach(new (std::nothrow) DCompEngineNotify(_hostHwnd));
+    if (!_notify) return failInit();
     attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, _notify.Get());
     attrs->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, _dxgiManager.Get());
     _loopExtension = CreateSeamlessLoopExtension();
@@ -1050,6 +1050,9 @@ bool MediaFoundationPlayer::RebuildPipeline(HWND hostHwnd) {
 
     TearDown();
     if (!Initialize(hostHwnd, savedMuted, savedVol)) {
+        // Restore the desired pause state (TearDown latched _paused=true) so a subsequent retry
+        // does not recover into a permanently paused state after a transient driver/device failure.
+        _paused.store(savedPaused);
         // Not a source failure: nothing was decoded. _currentPath is left in place so the caller can
         // retry this same source once the pipeline is healthy again (Initialize() now also refuses
         // after a real Shutdown(), so a latched exit is not reported as a broken wallpaper either).
@@ -1250,8 +1253,8 @@ void MediaFoundationPlayer::StartBorderCropProbe(const std::wstring& path, uint3
         }
     }
     if (shouldSpawn) {
-        auto* arg = new CropProbeWorkerArg{ _cropState };
-        HANDLE hThread = CreateThread(nullptr, 0, BorderCropProbeThreadProc, arg, 0, nullptr);
+        auto* arg = new (std::nothrow) CropProbeWorkerArg{ _cropState };
+        HANDLE hThread = arg ? CreateThread(nullptr, 0, BorderCropProbeThreadProc, arg, 0, nullptr) : nullptr;
         if (hThread) {
             SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
             _cropProbeThreads.push_back(hThread);

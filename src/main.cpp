@@ -386,7 +386,7 @@ public:
     void ImportWallpaper(const fs::path& source) override {
         const fs::path local = GetWallpapersDir() / source.filename();
         std::error_code ec;
-        if (fs::equivalent(source, local, ec)) {
+        if (fs::equivalent(fs::path(NativePath(source)), fs::path(NativePath(local)), ec)) {
             ApplyWallpaper(local);
         } else if (ApplyWallpaper(source)) {
             // Only the newest accepted selection can update the active path.
@@ -567,8 +567,8 @@ public:
             _importThread = nullptr;
         }
         _importJob.reset();
-        for (HANDLE worker : _abandonedImports) {
-            if (worker) CloseHandle(worker);
+        for (HANDLE& worker : _abandonedImports) {
+            if (worker) CloseHandle(std::exchange(worker, nullptr));
         }
         UnhookUnifiedWinEvents();
         RemoveProgmanReorderHook();
@@ -581,6 +581,7 @@ public:
             _resumePollActive = false;
             KillTimer(_trayHwnd, TIMER_TASKBAR_KEEPALIVE);
             KillTimer(_trayHwnd, TIMER_REATTACH_RETRY);
+            KillTimer(_trayHwnd, TIMER_SAVE_PREFERENCES);
             KillTimer(_trayHwnd, TIMER_IMPORT_COMPLETION);
             KillTimer(_trayHwnd, TIMER_LIBRARY_OPTIMIZE);
             if (_sessionRegistered) {
@@ -630,7 +631,7 @@ private:
     }
 
     void StartQueuedImport() {
-        if (_importJob || _queuedImportSource.empty()) return;
+        if (_shutdownDone || !_trayHwnd || _importJob || _queuedImportSource.empty()) return;
         CleanInterruptedImportsOnce();
         const auto source = std::exchange(_queuedImportSource, fs::path{});
         fs::path destination = ChooseFreeLibraryName(GetWallpapersDir(), source.stem().wstring(),
@@ -819,7 +820,7 @@ private:
         const auto active = ResolvePortablePath(_settings.activeWallpaper);
         if (!HasActiveWallpaper() && !active.empty()) {
             std::error_code ec;
-            if (fs::is_regular_file(active, ec)) {
+            if (fs::is_regular_file(fs::path(NativePath(active)), ec)) {
                 EvaluateAutoPause(false);
                 _wallpaperLoaded = PreparePlayer() && _player.LoadFile(active.wstring(), true);
                 if (_wallpaperLoaded) AttachWallpaperWithRetry(false);

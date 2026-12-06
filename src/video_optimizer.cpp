@@ -9,6 +9,7 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -61,8 +62,9 @@ UINT32 EvenDimension(double v) {
 bool ParseUInt(const wchar_t* text, UINT32 lo, UINT32 hi, UINT32& out) {
     if (!text || *text < L'0' || *text > L'9') return false;
     wchar_t* end = nullptr;
+    errno = 0;
     const unsigned long v = std::wcstoul(text, &end, 10);
-    if (!end || *end != L'\0' || v < lo || v > hi) return false;
+    if (errno == ERANGE || !end || *end != L'\0' || v < lo || v > hi) return false;
     out = static_cast<UINT32>(v);
     return true;
 }
@@ -250,13 +252,17 @@ int TranscodeWithManager(const std::wstring& src, const std::wstring& dst, UINT3
                                 SUCCEEDED(audioNative->GetBlobSize(MF_MT_USER_DATA, &userDataLen)) &&
                                 userDataLen >= 2 &&
                                 SUCCEEDED(reader->SetCurrentMediaType(audioIdx, nullptr, audioNative.Get()));
+        bool copiedAac = false;
         if (canCopyAac) {
-            if (FAILED(writer->AddStream(audioNative.Get(), &audioOut)) ||
-                FAILED(writer->SetInputMediaType(audioOut, audioNative.Get(), nullptr))) {
-                return kRcFailed;
+            if (SUCCEEDED(writer->AddStream(audioNative.Get(), &audioOut))) {
+                if (FAILED(writer->SetInputMediaType(audioOut, audioNative.Get(), nullptr))) {
+                    return kRcFailed;
+                }
+                audioWriterInput = audioNative;
+                copiedAac = true;
             }
-            audioWriterInput = audioNative;
-        } else {
+        }
+        if (!copiedAac) {
             // Request 16-bit PCM without forcing 48 kHz / stereo so the decoder keeps the native
             // sample rate and channel layout (IMFSourceReader does not insert an audio resampler).
             ComPtr<IMFMediaType> pcm;

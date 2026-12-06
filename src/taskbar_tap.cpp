@@ -682,6 +682,14 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override {
+        try {
+            return SetSiteImpl(pUnkSite);
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    HRESULT SetSiteImpl(IUnknown* pUnkSite) {
         if (!pUnkSite) {
             if (_detaching.exchange(true, std::memory_order_acq_rel)) return S_OK;
             if (_ownsSiteClaim) {
@@ -817,9 +825,20 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
-        ParentChildRelation,
+        ParentChildRelation relation,
         VisualElement element,
         VisualMutationType mutationType) override {
+        try {
+            return OnVisualTreeChangeImpl(relation, element, mutationType);
+        } catch (...) {
+            return S_OK;
+        }
+    }
+
+    HRESULT OnVisualTreeChangeImpl(
+        ParentChildRelation,
+        VisualElement element,
+        VisualMutationType mutationType) {
         if (_retired.load(std::memory_order_acquire) || _detaching.load(std::memory_order_acquire)) return S_OK;
         if (mutationType == Remove) {
             const DWORD curTid = GetCurrentThreadId();
@@ -1181,7 +1200,7 @@ public:
             }
         }
         for (auto& f : droppedDeadFills) {
-            if (f) ResetFillResources(*f, factories.get());
+            if (f) ResetFillResources(*f, factories.get(), true, false);
         }
     }
 
@@ -1198,6 +1217,9 @@ public:
 
     static void SignalReadyEvent() {
         leapaper::SrwLockGuard lock(g_readyEvtMtx);
+        // Re-check under the ready-event lock so a concurrent SetSite(nullptr) or retire cannot
+        // have its ResetReadyEvent() undone by an in-flight hook callback.
+        if (!g_siteReady.load(std::memory_order_acquire)) return;
         SignalReadyEventLocked();
     }
 
@@ -1309,8 +1331,6 @@ private:
         uint32_t lastAppliedStyle = UINT32_MAX;
         uint32_t lastForceNonce = 0;
         uint64_t lastSeenTick = 0; // GetTickCount64() of the last touch/liveness probe
-        int lastIsDark = -1;
-        int lastIconStyle = -1;
         int lastDarkFrost = -1;
     };
 
@@ -1452,49 +1472,6 @@ private:
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         auto* site = reinterpret_cast<LeapaperTapSite*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (msg == WM_TIMER) {
-            const UINT_PTR timerId = static_cast<UINT_PTR>(wParam);
-            if (timerId >= kApplyRetryTimerFirst && timerId < kApplyRetryTimerLast) {
-                KillTimer(hwnd, timerId);
-                if (site && !site->_retired.load(std::memory_order_acquire)) {
-                    site->ApplyCurrentOnUiThread(
-                        GetCurrentThreadId(), kApplyNormal,
-                        static_cast<int>(timerId - kApplyRetryTimerFirst) + 1);
-                }
-                return 0;
-            }
-        }
-        if (msg == kMsgApplyTapState) {
-            if (site) {
-                const DWORD tid = GetCurrentThreadId();
-                if (wParam == kApplyDestroyOnly) {
-                    site->CleanupThreadEntriesOnUiThread(tid);
-                    DestroyWindow(hwnd);
-                } else if (wParam == kApplyRestoreAndDestroy) {
-                    site->ApplyCurrentOnUiThread(tid, kApplyRestore);
-                    site->CleanupThreadEntriesOnUiThread(tid);
-                    DestroyWindow(hwnd); // WM_NCDESTROY acks retire and releases the window's site reference
-                } else {
-                    site->ApplyCurrentOnUiThread(tid, wParam);
-                    if (wParam == kApplyRestoreAndAck &&
-                        site->_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        SignalRestoredEvent(static_cast<uint64_t>(lParam));
-                    }
-                }
-            }
-            return 0;
-        }
-        if (msg == kMsgDrainDrops) {
-            if (site) site->DrainPendingDropsOnUiThread(GetCurrentThreadId());
-            return 0;
-        }
-        if (msg == kMsgDestroyDispatch) {
-            // Restore this thread's overrides, then let WM_NCDESTROY ack the SetSite(nullptr)
-            // teardown budget: one ack per marked window, from the teardown that always follows.
-            if (site) site->CleanupThreadEntriesOnUiThread(GetCurrentThreadId());
-            DestroyWindow(hwnd);
-            return 0;
-        }
         if (msg == WM_NCDESTROY) {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             // A pending busy-retry timer must never outlive this window.
@@ -1503,26 +1480,78 @@ private:
             }
             if (site) {
                 const DWORD tid = GetCurrentThreadId();
-                {
-                    leapaper::SrwLockGuard lock(site->_mtx);
-                    if (auto it = site->_uiWindows.find(tid); it != site->_uiWindows.end() && it->second == hwnd) {
-                        site->_uiWindows.erase(it);
+                try {
+                    {
+                        leapaper::SrwLockGuard lock(site->_mtx);
+                        if (auto it = site->_uiWindows.find(tid); it != site->_uiWindows.end() && it->second == hwnd) {
+                            site->_uiWindows.erase(it);
+                        }
                     }
+                    // The owner thread is tearing its window down (thread exit, taskbar re-host): release
+                    // its XAML entries and queued drops here, on that thread, like the posted kMsgDestroyDispatch
+                    // path does. Otherwise those apartment-affine objects stay pinned in this DLL and are
+                    // eventually released from whichever thread drops the last site reference.
+                    // No dependency-property writes on this path: the window was destroyed from the
+                    // outside, so the elements it styled may already be gone (see RestoreDroppedEntries).
+                    site->CleanupThreadEntriesOnUiThread(tid, false);
+                    // Ack any SetSite(nullptr) teardown or hot-swap retirement budget for this window:
+                    // after the cleanup above its overrides are back, so the site claim may go.
+                    site->AckWindowTeardown(hwnd);
+                    site->AckRetireWindow(hwnd);
+                } catch (...) {
+                    // Never unwind out of Explorer's window procedure; still balance AddRef below.
                 }
-                // The owner thread is tearing its window down (thread exit, taskbar re-host): release
-                // its XAML entries and queued drops here, on that thread, like the posted kMsgDestroyDispatch
-                // path does. Otherwise those apartment-affine objects stay pinned in this DLL and are
-                // eventually released from whichever thread drops the last site reference.
-                // No dependency-property writes on this path: the window was destroyed from the
-                // outside, so the elements it styled may already be gone (see RestoreDroppedEntries).
-                site->CleanupThreadEntriesOnUiThread(tid, false);
-                // Ack any SetSite(nullptr) teardown or hot-swap retirement budget for this window:
-                // after the cleanup above its overrides are back, so the site claim may go.
-                site->AckWindowTeardown(hwnd);
-                site->AckRetireWindow(hwnd);
                 site->Release();
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        try {
+            if (msg == WM_TIMER) {
+                const UINT_PTR timerId = static_cast<UINT_PTR>(wParam);
+                if (timerId >= kApplyRetryTimerFirst && timerId < kApplyRetryTimerLast) {
+                    KillTimer(hwnd, timerId);
+                    if (site && !site->_retired.load(std::memory_order_acquire)) {
+                        site->ApplyCurrentOnUiThread(
+                            GetCurrentThreadId(), kApplyNormal,
+                            static_cast<int>(timerId - kApplyRetryTimerFirst) + 1);
+                    }
+                    return 0;
+                }
+            }
+            if (msg == kMsgApplyTapState) {
+                if (site) {
+                    const DWORD tid = GetCurrentThreadId();
+                    if (wParam == kApplyDestroyOnly) {
+                        site->CleanupThreadEntriesOnUiThread(tid);
+                        DestroyWindow(hwnd);
+                    } else if (wParam == kApplyRestoreAndDestroy) {
+                        site->ApplyCurrentOnUiThread(tid, kApplyRestore);
+                        site->CleanupThreadEntriesOnUiThread(tid);
+                        DestroyWindow(hwnd); // WM_NCDESTROY acks retire and releases the window's site reference
+                    } else {
+                        site->ApplyCurrentOnUiThread(tid, wParam);
+                        if (wParam == kApplyRestoreAndAck &&
+                            site->_pendingRestoreAcks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            SignalRestoredEvent(static_cast<uint64_t>(lParam));
+                        }
+                    }
+                }
+                return 0;
+            }
+            if (msg == kMsgDrainDrops) {
+                if (site) site->DrainPendingDropsOnUiThread(GetCurrentThreadId());
+                return 0;
+            }
+            if (msg == kMsgDestroyDispatch) {
+                // Restore this thread's overrides, then let WM_NCDESTROY ack the SetSite(nullptr)
+                // teardown budget: one ack per marked window, from the teardown that always follows.
+                if (site) site->CleanupThreadEntriesOnUiThread(GetCurrentThreadId());
+                DestroyWindow(hwnd);
+                return 0;
+            }
+        } catch (...) {
+            // Never let a C++ exception unwind across Explorer's Win32 message dispatcher.
+            return 0;
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
@@ -2053,8 +2082,6 @@ private:
         }
         entry.lastAppliedStyle = UINT32_MAX;
         entry.lastForceNonce = 0;
-        entry.lastIsDark = -1;
-        entry.lastIconStyle = -1;
         entry.lastDarkFrost = -1;
         return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
     }
@@ -2117,10 +2144,17 @@ private:
         uint32_t effBorder = 1;
         ResolveMonitorAppearance(st, entry.taskbarHwnd, entry.monitorId, effStyle, effBorder);
 
+        const bool isAcrylic = (effStyle == leapaper::TAP_STYLE_ACRYLIC);
+        const bool isDark = (st.isDarkTheme != 0);
+        // Match Acrylic frosted tint polarity to effective icon contrast so icons always stay crisp.
+        const bool darkFrost = (st.iconStyle == leapaper::TAP_ICON_LIGHT)
+            ? true
+            : (st.iconStyle == leapaper::TAP_ICON_DARK ? false : isDark);
+        const int targetFrostKey = isAcrylic ? (darkFrost ? 1 : 0) : -1;
+
         const bool forced = forceRefresh || (st.forceNonce != entry.lastForceNonce);
-        const bool themeChanged = (entry.lastIsDark != static_cast<int>(st.isDarkTheme));
-        const bool iconChanged  = (entry.lastIconStyle != static_cast<int>(st.iconStyle));
-        if (!forced && !themeChanged && !iconChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
+        const bool frostChanged = (isAcrylic && entry.lastDarkFrost != targetFrostKey);
+        if (!forced && !frostChanged && !st.hostExiting && !st.restoreAll && entry.lastAppliedStyle == effStyle) {
             if ((effStyle != leapaper::TAP_STYLE_BLUR && effStyle != leapaper::TAP_STYLE_ACRYLIC) ||
                 (entry.sprite && entry.spriteAttached)) {
                 return true;
@@ -2137,8 +2171,6 @@ private:
             const bool alive = ResetFillResources(entry, &factories, releaseFactories);
             entry.lastAppliedStyle = effStyle;
             entry.lastForceNonce = st.forceNonce;
-            entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-            entry.lastIconStyle = static_cast<int>(st.iconStyle);
             entry.lastDarkFrost = -1;
             return alive;
         }
@@ -2151,26 +2183,15 @@ private:
             if (SUCCEEDED(hrOp)) {
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
-                entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                entry.lastIconStyle = static_cast<int>(st.iconStyle);
                 entry.lastDarkFrost = -1;
             }
             return !IsDeadObjectHr(hrFill) && !IsDeadObjectHr(hrVis) && !IsDeadObjectHr(hrOp);
         }
 
-        const bool isAcrylic = (effStyle == leapaper::TAP_STYLE_ACRYLIC);
-        const bool isDark = (st.isDarkTheme != 0);
-        // Match Acrylic frosted tint polarity to effective icon contrast so icons always stay crisp
-        const bool darkFrost = (st.iconStyle == leapaper::TAP_ICON_LIGHT)
-            ? true
-            : (st.iconStyle == leapaper::TAP_ICON_DARK ? false : isDark);
-        const int targetFrostKey = isAcrylic ? (darkFrost ? 1 : 0) : -1;
-
         // Unified CreateBackdropBrush() pipeline over transparent Fill:
         // - TAP_STYLE_BLUR:    5.0px pure optical glass blur (zero tint overlay)
         // - TAP_STYLE_ACRYLIC: 30.0px deep diffusion + in-shader CLSID_D2D1Flood + CLSID_D2D1Composite frosted tint
-        const bool styleOrTintChanged = (entry.lastAppliedStyle != effStyle ||
-                                         (isAcrylic && entry.lastDarkFrost != targetFrostKey));
+        const bool styleOrTintChanged = (entry.lastAppliedStyle != effStyle || frostChanged);
         if (styleOrTintChanged) {
             // Re-attach a fresh SpriteVisual on style/tint transition so DWM never retains stale backdrop shader state
             DetachAndReleaseSprite(entry, &factories);
@@ -2256,8 +2277,6 @@ private:
                 }
                 entry.lastAppliedStyle = effStyle;
                 entry.lastForceNonce = st.forceNonce;
-                entry.lastIsDark = static_cast<int>(st.isDarkTheme);
-                entry.lastIconStyle = static_cast<int>(st.iconStyle);
                 entry.lastDarkFrost = targetFrostKey;
                 return true;
             }
@@ -2401,16 +2420,18 @@ private:
         if (_watcherThread) return true;
         _stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!_stopEvent) return false;
-        auto args = std::make_unique<WatcherArgs>();
-        args->site = this;
-        if (DuplicateHandle(GetCurrentProcess(), _stopEvent, GetCurrentProcess(), &args->stop, 0,
-                            FALSE, DUPLICATE_SAME_ACCESS)) {
-            AddRef();
-            auto* raw = args.release();
-            _watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, raw, 0, nullptr);
-            if (_watcherThread) return true;
-            delete raw;
-            Release();
+        std::unique_ptr<WatcherArgs> args(new (std::nothrow) WatcherArgs());
+        if (args) {
+            args->site = this;
+            if (DuplicateHandle(GetCurrentProcess(), _stopEvent, GetCurrentProcess(), &args->stop, 0,
+                                FALSE, DUPLICATE_SAME_ACCESS)) {
+                AddRef();
+                auto* raw = args.release();
+                _watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, raw, 0, nullptr);
+                if (_watcherThread) return true;
+                delete raw;
+                Release();
+            }
         }
         CloseHandle(_stopEvent);
         _stopEvent = nullptr;
@@ -2455,6 +2476,7 @@ private:
         uint32_t busyStreak = 0;
         bool restoredAfterExit = false;
 
+        try {
         while (true) {
             // StopWatcher() only waits briefly now, so check the authoritative signal up front:
             // once the site asked this thread to stop, no further read/apply work is useful.
@@ -2604,6 +2626,9 @@ private:
                 }
             }
         }
+        } catch (...) {
+            // Never unwind a C++ exception across a thread boundary inside explorer.exe.
+        }
 
         if (hostProc) CloseHandle(hostProc);
         if (updateEvt) CloseHandle(updateEvt);
@@ -2714,7 +2739,11 @@ static DWORD WINAPI SingleAttemptThreadProc(LPVOID param) {
         auto& ctx = *holder;
         modToFree = ctx->xamlModRef;
         HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        ctx->hr.store(ctx->fn(ctx->endpoint, ctx->pid, nullptr, ctx->dllPath, leapaper::CLSID_LeapaperTaskbarTAP, nullptr));
+        try {
+            ctx->hr.store(ctx->fn(ctx->endpoint, ctx->pid, nullptr, ctx->dllPath, leapaper::CLSID_LeapaperTaskbarTAP, nullptr));
+        } catch (...) {
+            ctx->hr.store(E_FAIL);
+        }
         if (SUCCEEDED(coHr)) CoUninitialize();
     }
     g_inFlightDiagAttempts.fetch_sub(1, std::memory_order_acq_rel);
@@ -2765,6 +2794,7 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         Sleep(25u);
     }
     bool diagAccepted = false;
+    try {
     for (int attempt = 1; attempt <= 12; ++attempt) {
         if (g_siteReady.load(std::memory_order_acquire)) {
             diagAccepted = true;
@@ -2784,15 +2814,20 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         wcscpy_s(ctx->dllPath, selfPath);
         ctx->pid = selfPid;
 
-        auto* threadArg = new std::shared_ptr<DiagAttemptCtx>(ctx);
+        auto* threadArg = new (std::nothrow) std::shared_ptr<DiagAttemptCtx>(ctx);
         DWORD waitRes = WAIT_FAILED;
-        g_inFlightDiagAttempts.fetch_add(1, std::memory_order_acq_rel);
-        HANDLE hAttempt = CreateThread(nullptr, 0, SingleAttemptThreadProc, threadArg, 0, nullptr);
+        HANDLE hAttempt = nullptr;
+        if (threadArg) {
+            g_inFlightDiagAttempts.fetch_add(1, std::memory_order_acq_rel);
+            hAttempt = CreateThread(nullptr, 0, SingleAttemptThreadProc, threadArg, 0, nullptr);
+            if (!hAttempt) {
+                g_inFlightDiagAttempts.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
         if (hAttempt) {
             waitRes = WaitForSingleObject(hAttempt, 3000);
             CloseHandle(hAttempt);
         } else {
-            g_inFlightDiagAttempts.fetch_sub(1, std::memory_order_acq_rel);
             if (ctx->xamlModRef) {
                 FreeLibrary(ctx->xamlModRef);
                 ctx->xamlModRef = nullptr;
@@ -2813,6 +2848,9 @@ static DWORD WINAPI InitXamlDiagnosticsCoordinatorProc(LPVOID) {
         for (int waitIdx = 0; waitIdx < 120 && !g_siteReady.load(std::memory_order_acquire); ++waitIdx) {
             Sleep(25u);
         }
+    }
+    } catch (...) {
+        // Never unwind a C++ exception across a thread boundary inside explorer.exe.
     }
 
     // Every spawned attempt thread holds its own GetModuleHandleExW ref on Windows.UI.Xaml.dll,
