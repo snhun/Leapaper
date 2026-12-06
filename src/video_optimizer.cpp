@@ -293,6 +293,7 @@ int TranscodeWithManager(const std::wstring& src, const std::wstring& dst, UINT3
 
     const LONGLONG frameDuration = std::max<LONGLONG>(1, std::llround(1e7 * outRateDen / outRateNum));
     LONGLONG nextSlot = LLONG_MIN;
+    LONGLONG lastVideoEnd = 0;
     bool hasBaseTs = false;
     LONGLONG baseTs = 0;
     bool videoDone = false;
@@ -352,8 +353,15 @@ int TranscodeWithManager(const std::wstring& src, const std::wstring& dst, UINT3
             if (nextSlot <= adjTs) nextSlot = adjTs + frameDuration;
             sample->SetSampleDuration(frameDuration);
             if (FAILED(writer->WriteSample(videoOut, sample.Get()))) return kRcFailed;
+            if (adjTs + frameDuration > lastVideoEnd) lastVideoEnd = adjTs + frameDuration;
             ++framesWritten;
         } else if (stream == audioIdx && audioOut != MAXDWORD) {
+            // Do not let trailing audio samples/padding extend past the final video frame, which
+            // would freeze the last frame at the loop seam.
+            if (videoDone && lastVideoEnd > 0 && adjTs >= lastVideoEnd) {
+                audioDone = true;
+                continue;
+            }
             if (FAILED(writer->WriteSample(audioOut, sample.Get()))) return kRcFailed;
         }
         const ULONGLONG nowTick = GetTickCount64();

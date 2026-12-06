@@ -1,4 +1,5 @@
 #include "mf_player.h"
+#include "seamless_loop_source.h"
 #include "settings_store.h"
 #include "srw_lock.h"
 #include "codec_checker.h"
@@ -65,6 +66,14 @@ static bool LoopTraceEnabled() {
         return GetEnvironmentVariableW(L"LEAPAPER_TRACE_LOOP", raw, ARRAYSIZE(raw)) == 1 && raw[0] == L'1';
     }();
     return enabled;
+}
+
+static bool SeamlessLoopDisabledByEnv() {
+    static const bool disabled = [] {
+        wchar_t raw[2]{};
+        return GetEnvironmentVariableW(L"LEAPAPER_DISABLE_SEAMLESS_LOOP", raw, ARRAYSIZE(raw)) == 1 && raw[0] == L'1';
+    }();
+    return disabled;
 }
 
 // DirectComposition has no rebuild path of its own here: if Commit()/SetContent() start failing
@@ -896,13 +905,17 @@ bool MediaFoundationPlayer::Initialize(HWND hostHwnd, bool muted, int volume) {
     if (FAILED(hr)) return failInit();
 
     ComPtr<IMFAttributes> attrs;
-    hr = MFCreateAttributes(&attrs, 4);
+    hr = MFCreateAttributes(&attrs, 5);
     if (FAILED(hr)) return failInit();
 
     _notify.Reset();
     _notify.Attach(new DCompEngineNotify(_hostHwnd));
     attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, _notify.Get());
     attrs->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, _dxgiManager.Get());
+    _loopExtension = CreateSeamlessLoopExtension();
+    if (_loopExtension) {
+        attrs->SetUnknown(MF_MEDIA_ENGINE_EXTENSION, _loopExtension.Get());
+    }
 
     // Keep buffered hardware playback; no software rendering or real-time mode.
     ComPtr<IMFMediaEngine> baseEngine;
@@ -1094,12 +1107,37 @@ void MediaFoundationPlayer::OnPlaybackError() {
     // A notification queued during a switch may belong to the previous source.
     ComPtr<IMFMediaError> error;
     if (SUCCEEDED(_engineEx->GetError(&error)) && error && error->GetErrorCode() != MF_MEDIA_ENGINE_ERR_NOERROR) {
+        if (_seamlessLoopForLoad && _loopExtension && _loopExtension->WasWrappedForLastLoad() && !_currentPath.empty()) {
+            // Transparent fallback: if a specific container/codec disagrees with the continuous
+            // looping wrapper, remember it for this session and reload on the stock MF pipeline.
+            AppendLog(L"Seamless loop wrapper hit playback error (code=" + std::to_wstring(error->GetErrorCode()) +
+                      L", hr=" + std::to_wstring(static_cast<unsigned long>(error->GetExtendedErrorCode())) +
+                      L"); retrying clip with native Media Engine looping.");
+            RememberSeamlessLoopFallback(_currentPath);
+            const std::wstring retryPath = _currentPath;
+            const bool retryPaused = _paused.load();
+            LoadFile(retryPath, retryPaused);
+            return;
+        }
         _sourceFailed.store(true);
         // The extended HRESULT is what tells a missing codec from a corrupt file or a decoder/GPU
         // failure; the 1..4 error code alone cannot.
         AppendLog(L"Media Foundation playback error code: " + std::to_wstring(error->GetErrorCode()) +
                   L", hr=" + std::to_wstring(static_cast<unsigned long>(error->GetExtendedErrorCode())));
     }
+}
+
+bool MediaFoundationPlayer::IsSeamlessLoopFallbackPath(const std::wstring& path) const {
+    for (const auto& entry : _seamlessFallbackPaths) {
+        if (_wcsicmp(entry.c_str(), path.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+void MediaFoundationPlayer::RememberSeamlessLoopFallback(const std::wstring& path) {
+    if (path.empty() || IsSeamlessLoopFallbackPath(path)) return;
+    if (_seamlessFallbackPaths.size() >= 64) _seamlessFallbackPaths.erase(_seamlessFallbackPaths.begin());
+    _seamlessFallbackPaths.push_back(path);
 }
 
 void MediaFoundationPlayer::UpdateCurrentPath(const std::wstring& newPath) {
@@ -1150,6 +1188,12 @@ bool MediaFoundationPlayer::LoadFile(const std::wstring& path, bool startPaused)
     _sourceFailed.store(false);
     _engineEx->SetAutoPlay(startPaused ? FALSE : TRUE);
     DiscardQueuedEngineMessages(_hostHwnd);
+
+    _seamlessLoopForLoad = !SeamlessLoopDisabledByEnv() && !IsSeamlessLoopFallbackPath(path);
+    if (_loopExtension) {
+        _loopExtension->ResetLastLoadFlag();
+        _loopExtension->SetEnabled(_seamlessLoopForLoad);
+    }
 
     HRESULT hr = _engineEx->SetSource(bstr);
     SysFreeString(bstr);
@@ -1264,10 +1308,11 @@ void MediaFoundationPlayer::ArmLoopMarker() {
         _loopMarkerTime > 0.0 || _engineEx->IsSeeking()) return;
     const double duration = _engineEx->GetDuration();
     const double position = _engineEx->GetCurrentTime();
-    // One media-time callback per cycle, with no polling. Keep the skipped tail
-    // small on short clips, and fall back to the native loop for sub-second media.
+    // Seamless-wrapped sources omit MF_PD_DURATION so GetDuration() is non-finite and this marker
+    // stays dormant. On the fallback path (native MF source), keep the skipped tail to ~1 frame
+    // instead of 100 ms so seamless loop wallpapers don't jump spatially at the boundary.
     if (!std::isfinite(duration) || duration < 1.0 || !std::isfinite(position)) return;
-    const double marker = duration - std::min(0.100, duration * 0.04);
+    const double marker = duration - std::min(0.035, duration * 0.02);
     if (marker - position < 0.020) return;
     if (SUCCEEDED(_engineEx->SetTimelineMarkerTimer(marker))) _loopMarkerTime = marker;
 }
@@ -1677,6 +1722,8 @@ void MediaFoundationPlayer::TearDown() {
         _engineEx->Shutdown();
         _engineEx.Reset();
     }
+    _loopExtension.Reset();
+    _seamlessLoopForLoad = false;
     // All Media Foundation objects (engine, device manager) must be released before MFShutdown().
     _dcompSurface.Reset();
     _dcompScale.Reset();

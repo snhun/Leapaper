@@ -66,6 +66,7 @@ add_executable(Leapaper WIN32
     src/main.cpp
     src/desktop_host.cpp
     src/mf_player.cpp
+    src/seamless_loop_source.cpp
     src/codec_checker.cpp
     src/settings_store.cpp
     src/localization.cpp

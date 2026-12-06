@@ -21,6 +21,7 @@ static constexpr UINT WM_MF_CROP_READY   = WM_APP + 15;
 static constexpr UINT WM_MF_ERROR        = WM_APP + 16;
 
 class DCompEngineNotify;
+class ISeamlessLoopExtension;
 struct SharedCropResult;
 
 // Short-lived helper entry point invoked via `Leapaper.exe --probe-crop <path>` so mfreadwrite.dll
@@ -80,6 +81,9 @@ private:
     void MaybeStartBorderCropProbe();
     void StartBorderCropProbe(const std::wstring& path, uint32_t generation);
 
+    bool IsSeamlessLoopFallbackPath(const std::wstring& path) const;
+    void RememberSeamlessLoopFallback(const std::wstring& path);
+
     HWND _hostHwnd = nullptr;
     bool _initialized = false;
     bool _metadataReady = false;
@@ -113,6 +117,8 @@ private:
     MFVideoNormalizedRect _contentCrop{ 0.0f, 0.0f, 1.0f, 1.0f };
     std::shared_ptr<SharedCropResult> _cropState;
     std::vector<HANDLE> _cropProbeThreads;
+    std::vector<std::wstring> _seamlessFallbackPaths;
+    bool _seamlessLoopForLoad = false;
 
     Microsoft::WRL::ComPtr<ID3D11Device> _d3dDevice;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> _dxgiManager;
@@ -122,6 +128,7 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionScaleTransform> _dcompScale;
     Microsoft::WRL::ComPtr<IUnknown> _dcompSurface;
     Microsoft::WRL::ComPtr<DCompEngineNotify> _notify;
+    Microsoft::WRL::ComPtr<ISeamlessLoopExtension> _loopExtension;
     Microsoft::WRL::ComPtr<IMFMediaEngineEx> _engineEx;
 };
 
