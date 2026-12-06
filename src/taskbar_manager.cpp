@@ -463,7 +463,7 @@ DWORD WINAPI TaskbarManager::TapAttachThreadProc(LPVOID param) {
                 wchar_t tmpSuffix[48]{};
                 swprintf_s(tmpSuffix, L".%lu.%llu.tmp",
                            static_cast<unsigned long>(GetCurrentThreadId()),
-                           static_cast<unsigned long long>(arg->token));
+                           static_cast<unsigned long long>(arg->attachToken));
                 fs::path tmpPath = candidate;
                 tmpPath += tmpSuffix;
                 const fs::path nativeTmp(NativePath(tmpPath));
